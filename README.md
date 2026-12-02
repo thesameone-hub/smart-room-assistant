@@ -8,22 +8,31 @@ Turn a **Qingping Air Monitor Lite (CGDN1)** into a local-first room monitor. Th
 
 ## Dashboard preview
 
-These screenshots show the **V0.5.0 development build**. The current public source is the V0.4 developer preview. Some controls and pages shown here are still in development.
+These screenshots show the **V0.5.0 development build**. The current public firmware source is the V0.4 developer preview, so some screens and controls shown here are still in development.
 
-![Notifications dashboard with a message composer and OLED preview](docs/images/notifications.png)
+![Overview showing indoor readings, outdoor context, advice, and recent trends](docs/images/overview.png)
 
-**Notifications.** Compose a message and preview how it will look on the monitor.
+**Overview.** See indoor readings, outdoor context, and recent trends at a glance.
 
 <details>
-<summary>See Page Manager and Lighting</summary>
+<summary>See all dashboard screens and the built-in device Web UI</summary>
 
-![Page Manager with page order, visibility controls, and a clock preview](docs/images/page-manager.png)
+| Dashboard screen | What it shows |
+| --- | --- |
+| [Insights](docs/images/insights.png) | Sensor trends, ventilation guidance, and manual action tracking |
+| [Weather](docs/images/weather.png) | Modelled outdoor air quality and forecast data ([Open-Meteo and CAMS credits](docs/CREDITS.md)) |
+| [Display](docs/images/display.png) | Live OLED preview, clock, brightness, and display protection |
+| [Page Manager](docs/images/page-manager.png) | Page order, visibility rules, and OLED preview |
+| [Notifications](docs/images/notifications.png) | Message composer with an OLED preview |
+| [Lighting](docs/images/lighting.png) | Status light modes, brightness, and color presets |
+| [Settings](docs/images/settings.png) | Air-quality thresholds, schedules, and preferences |
+| [Infrastructure](docs/images/infrastructure.png) | Optional downloads, storage, backup, and network monitoring |
+| [System](docs/images/system.png) | Diagnostics and links to the device interface |
+| [Built-in Web UI](docs/images/embedded-web-ui.png) | Readings and controls served directly by the CGDN1 |
 
-**Page Manager.** Arrange the OLED pages, choose when each one appears, and preview the layout.
+![Page Manager showing OLED layouts and visibility controls](docs/images/page-manager.png)
 
-![Lighting dashboard with AQI mode, brightness settings, and color presets](docs/images/lighting.png)
-
-**Lighting.** Set the status light to follow air quality or choose a color and brightness.
+![Notifications showing the message composer and OLED preview](docs/images/notifications.png)
 
 </details>
 

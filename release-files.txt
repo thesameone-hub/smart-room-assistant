@@ -84,9 +84,17 @@ docs/RELEASE_CHECKLIST.md
 docs/STOCK_INSTALLATION.md
 docs/TESTING.md
 docs/WEATHER_AQI.md
+docs/images/display.png
+docs/images/embedded-web-ui.png
+docs/images/infrastructure.png
+docs/images/insights.png
 docs/images/lighting.png
 docs/images/notifications.png
+docs/images/overview.png
 docs/images/page-manager.png
+docs/images/settings.png
+docs/images/system.png
+docs/images/weather.png
 examples/dashboard.example.json
 examples/infrastructure.example.json
 examples/weather.example.json
