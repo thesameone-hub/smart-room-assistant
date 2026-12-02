@@ -4,7 +4,28 @@ Turn a **Qingping Air Monitor Lite (CGDN1)** into a local-first room monitor. Th
 
 > **V0.4 developer preview.** This repository contains source code. You build the firmware on your computer. If you’re new to ESPHome or your monitor still runs Qingping’s original firmware, start with the dashboard demo below. A first-time installation from stock into Smart Room Assistant hasn’t been qualified.
 
-[Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap)
+[Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap)
+
+## Dashboard preview
+
+These screenshots show the **V0.5.0 development build**. The current public source is the V0.4 developer preview. Some controls and pages shown here are still in development.
+
+![Notifications dashboard with a message composer and OLED preview](docs/images/notifications.png)
+
+**Notifications.** Compose a message and preview how it will look on the monitor.
+
+<details>
+<summary>See Page Manager and Lighting</summary>
+
+![Page Manager with page order, visibility controls, and a clock preview](docs/images/page-manager.png)
+
+**Page Manager.** Arrange the OLED pages, choose when each one appears, and preview the layout.
+
+![Lighting dashboard with AQI mode, brightness settings, and color presets](docs/images/lighting.png)
+
+**Lighting.** Set the status light to follow air quality or choose a color and brightness.
+
+</details>
 
 ## What it does
 
