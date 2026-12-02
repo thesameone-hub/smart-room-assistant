@@ -1,0 +1,39 @@
+name: Bug report
+description: Report reproducible behavior using sanitized evidence
+body:
+  - type: markdown
+    attributes:
+      value: "For vulnerabilities use private reporting. Never attach personalized firmware, credentials, coordinates, raw flash dumps or home network inventories."
+  - type: input
+    id: version
+    attributes:
+      label: Public version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Profile
+      options:
+        - Standalone
+        - MQTT
+        - Stock-preserving trial
+        - Optional integration
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and compatibility
+      description: "Model, known architecture/panel and starting stock version. Omit MAC, serial and network addresses. Say unknown when unverified."
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps, expected behavior and actual behavior
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Sanitized evidence and verification level
+      description: "Distinguish host test, build, API/HTTP check and physical observation. Review attachments and metadata."

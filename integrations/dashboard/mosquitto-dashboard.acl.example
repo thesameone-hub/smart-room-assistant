@@ -1,0 +1,18 @@
+# Configure password authentication and bind the broker to your local network.
+# This user is scoped to one firmware instance with the stock SRA topic prefix.
+user dashboard
+topic read cgdn1/status
+topic read cgdn1/telemetry/summary
+topic read cgdn1/control/result
+topic read cgdn1/notify/response
+topic write cgdn1/control/set
+topic read home/outdoor/weather
+topic read home/outdoor/aqi
+topic read home/outdoor/forecast
+
+# Opt in to these exact subscriptions only when using the experimental feeds:
+# topic read home/infra/transmission/status
+# topic read home/infra/nas/status
+# topic read home/infra/backup/status
+# topic read home/infra/routers/status
+# topic read home/infra/network/status

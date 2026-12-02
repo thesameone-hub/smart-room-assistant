@@ -1,0 +1,41 @@
+{
+  "connected": true,
+  "previous": [
+    {"topic": "cgdn1/telemetry/summary", "age_s": 135, "payload": {"v": 1, "ts": 0, "co2": 920, "pm25": 23, "temp": 23.9, "rh": 47, "sev": "MOD", "heap": 119400}},
+    {"topic": "cgdn1/telemetry/summary", "age_s": 75, "payload": {"v": 1, "ts": 0, "co2": 1040, "pm25": 28, "temp": 24, "rh": 48, "sev": "HIGH", "heap": 119200}}
+  ],
+  "records": {
+    "cgdn1/status": {
+      "payload": {"v": 1, "ts": null, "fw": "0.3.3", "state": "online"}
+    },
+    "cgdn1/telemetry/summary": {
+      "age_s": 15,
+      "payload": {"v": 1, "ts": 0, "co2": 1120, "pm25": 32, "temp": 24.1, "rh": 48, "sev": "HIGH", "heap": 119000}
+    },
+    "home/outdoor/weather": {
+      "age_s": 360,
+      "payload": {"v": 1, "ts": 0, "temp_c": 21, "rh": 53, "wmo": 3, "src": "fixture"}
+    },
+    "home/outdoor/aqi": {
+      "age_s": 1500,
+      "payload": {"v": 1, "ts": 0, "pm25": 9, "pm10": 15, "us_aqi": 47, "src": "fixture"}
+    },
+    "home/outdoor/forecast": {
+      "age_s": 600,
+      "payload": {"v": 1, "ts": 0, "base": 1800, "until": 48000, "hi": 23, "lo": 6, "src": "open-meteo",
+                  "hourly": "060001005061010------------062611100058030075054480020051750---049000000048000000047000000046000000047011010049021020053031025055031035057611060059611075061801090062951100063031060061021035057020030054010020052000000"}
+    },
+    "home/infra/transmission/status": {
+      "age_s": 20,
+      "payload": {"v": 1, "ts": 0, "src": "transmission", "avail": true, "err": null, "active": 1, "queued": 1, "down_bps": 1250000, "up_bps": 57000, "progress": 40, "failed": 0, "last_event": "completed", "last_event_ts": 1796000000}
+    },
+    "home/infra/nas/status": {
+      "age_s": 30,
+      "payload": {"v": 1, "ts": 0, "src": "nas", "mounted": true, "disk_ok": true, "power": "active", "smart": "passed", "used_pct": 42, "avail_gb": 1063, "total_gb": 1832, "last_smart_ts": 1796000000, "last_cap_ts": 1796000000, "last_event": null, "last_event_ts": null}
+    },
+    "home/infra/backup/status": {
+      "age_s": 60,
+      "payload": {"v": 1, "ts": 0, "src": "backup", "state": "completed", "last_attempt_ts": 1796009400, "last_success_ts": 1796009424, "duration_s": 24, "next_ts": 1796614200, "r_ok": 4, "r_total": 4, "routers": "r1:ok,r2:ok,r3:ok,r4:ok", "last_event": "completed", "last_event_ts": 1796009424}
+    }
+  }
+}

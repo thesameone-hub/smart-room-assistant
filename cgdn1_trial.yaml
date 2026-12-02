@@ -1,0 +1,427 @@
+# Minimal Zero-Write, Stock-Preserving Trial Configuration for Qingping Air Monitor Lite (CGDN1).
+#
+# Safety & minimalism properties enforced here and verified at compile/link time:
+#  - packages/stock_preserving.yaml -> preserve_stock: true (forbids ESPHome OTA,
+#    browser OTA, captive portal OTA, HA update entities, factory_reset, flash_log,
+#    and blocks writes/erases to ota_0/ota_1 at the esp_partition boundary).
+#  - trial_mode: true               -> marks the other OTA slot (stock 4.8.5) as next boot
+#                                      on every boot (writes only otadata 0xD000+0x2000).
+#  - nvs_read_only: true            -> blocks nvs_flash_init*(), nvs_open*() RW,
+#                                      nvs_flash_erase*(), and ALL esp_partition_write*/erase_range
+#                                      calls overlapping stock `nvs` (0x9000+0x4000).
+#  - Diagnostics use RawNvsScanner over esp_partition_read_raw() (zero writes, never
+#    exposes namespace/key/value contents).
+#  - Experimental hardware behaviors DISABLED (independently configurable later):
+#      hold_power_latch: false, low_battery_cutoff: false, sensor_bus_recovery: false,
+#      touch_bus_recovery: false, no PM fan gating.
+#  - Original upstream hardware drivers retained (scd4x, pmsa003i, sht4x, cgdn1_display,
+#    cgdn1_touch, adc, ledc, gpio); GPIO23/13/18 kept HIGH; stock 4 MB partition table.
+
+substitutions:
+  name: cgdn1-trial
+
+packages:
+  stock_preserving: !include packages/stock_preserving.yaml
+
+esphome:
+  name: ${name}
+
+esp32:
+  board: esp32dev
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    log_level: INFO
+    advanced:
+      enable_ota_rollback: false
+      ignore_efuse_mac_crc: true
+    sdkconfig_options:
+      CONFIG_ESPTOOLPY_FLASHMODE_DIO: "y"
+      CONFIG_ESPTOOLPY_FLASHFREQ_80M: "y"
+      CONFIG_ESPTOOLPY_FLASHSIZE_4MB: "y"
+      CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE: "n"
+      CONFIG_ESP_WIFI_NVS_ENABLED: "n"
+      CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE: "n"
+
+logger:
+  level: INFO
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [cgdn1_boot, cgdn1_display, cgdn1_touch, cgdn1_advisor]
+
+cgdn1_advisor: {}
+
+cgdn1_boot:
+  id: boot
+  trial_mode: true
+  nvs_read_only: true
+  preserve_stock: true
+  hold_power_latch: false
+  low_battery_cutoff: false
+  sensor_bus_recovery: false
+  flash_log: false
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 15min
+
+mdns:
+
+api:
+  reboot_timeout: 15min
+  encryption:
+    key: !secret api_key
+
+button:
+  - platform: restart
+    name: "Restart (Returns to Stock)"
+  - platform: template
+    name: "Boot other firmware slot"
+    entity_category: config
+    on_press:
+      - lambda: id(boot).boot_other_slot();
+
+# --- Original upstream I2C bus layout (no automatic runtime bus resets in Trial) ---
+i2c:
+  - id: bus_a
+    sda: GPIO26
+    scl: GPIO27
+    frequency: 20kHz
+    scan: true
+  - id: bus_b
+    sda:
+      number: GPIO12
+      ignore_strapping_warning: true
+    scl: GPIO14
+    frequency: 400kHz
+    timeout: 5ms
+    scan: false
+
+sensor:
+  # Read-only raw NVS capacity & guard counters (never invokes nvs_flash_init()
+  # and never exposes any key names, namespace names, or values).
+  - platform: template
+    name: "NVS used entries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: |-
+      id(boot).refresh_nvs_stats();
+      return (float) id(boot).nvs_used_entries();
+  - platform: template
+    name: "NVS available entries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_available_entries();
+  - platform: template
+    name: "NVS free entries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_free_entries();
+  - platform: template
+    name: "NVS total entries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_total_entries();
+  - platform: template
+    name: "NVS namespaces"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_namespace_count();
+  - platform: template
+    name: "NVS inits blocked"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_init_blocked_count();
+  - platform: template
+    name: "NVS erases blocked"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_erase_blocked_count();
+  - platform: template
+    name: "NVS RW opens blocked"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_rw_open_blocked_count();
+  - platform: template
+    name: "Protected flash writes blocked"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return (float) id(boot).nvs_flash_write_blocked_count();
+
+  # Original upstream sensor drivers (no PM fan gating, no runtime bus reset)
+  - platform: scd4x
+    i2c_id: bus_a
+    address: 0x62
+    update_interval: 60s
+    co2:
+      id: co2
+      name: "CO2"
+    temperature:
+      name: "CO2 sensor temperature"
+      entity_category: diagnostic
+    humidity:
+      name: "CO2 sensor humidity"
+      entity_category: diagnostic
+
+  - platform: pmsa003i
+    i2c_id: bus_a
+    address: 0x12
+    update_interval: 60s
+    pm_1_0:
+      id: pm1
+      name: "PM1.0"
+    pm_2_5:
+      id: pm25
+      name: "PM2.5"
+    pm_10_0:
+      id: pm10
+      name: "PM10"
+
+  - platform: sht4x
+    i2c_id: bus_a
+    address: 0x44
+    update_interval: 30s
+    temperature:
+      id: t_raw
+      name: "Temperature (raw)"
+    humidity:
+      id: rh_raw
+      name: "Humidity (raw)"
+
+  # Battery voltage (GPIO39, 1:2 divider) — read-only telemetry in initial Trial
+  - platform: adc
+    id: battery_voltage
+    pin: GPIO39
+    name: "Battery voltage"
+    attenuation: 12db
+    samples: 8
+    update_interval: 60s
+    device_class: voltage
+    unit_of_measurement: V
+    accuracy_decimals: 2
+    filters:
+      - multiply: 2.0
+
+  - platform: adc
+    id: charge_current
+    pin: GPIO35
+    name: "Charge current"
+    attenuation: 2.5db
+    samples: 8
+    update_interval: 60s
+    device_class: current
+    unit_of_measurement: mA
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    filters:
+      - multiply: 500.0
+      - lambda: |-
+          static constexpr float ADC_FLOOR_MA = 39.0f;
+          return std::isnan(x) ? x : std::max(0.0f, x - ADC_FLOOR_MA);
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi signal"
+    update_interval: 60s
+  - platform: uptime
+    id: uptime_s
+    name: "Uptime"
+    update_interval: 60s
+
+binary_sensor:
+  - platform: template
+    name: "NVS write headroom OK"
+    entity_category: diagnostic
+    lambda: return id(boot).nvs_safe_for_writes();
+
+  - platform: gpio
+    id: usb_power
+    pin:
+      number: GPIO34
+      mode: INPUT
+      inverted: true
+    name: "Charging"
+    device_class: battery_charging
+
+  - platform: gpio
+    id: power_button
+    name: "Power button"
+    pin:
+      number: GPIO36
+      mode: INPUT
+      inverted: true
+    use_interrupt: false
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      min_length: 30ms
+      max_length: 1s
+      then:
+        - switch.toggle: display_switch
+    on_press:
+      - script.execute: power_button_hold
+    on_release:
+      - script.stop: power_button_hold
+
+script:
+  - id: power_button_hold
+    mode: restart
+    then:
+      - delay: 2s
+      - if:
+          condition:
+            binary_sensor.is_on: power_button
+          then:
+            - lambda: id(boot).power_off_long_press();
+
+event:
+  - platform: template
+    id: touch_event
+    name: "Touch"
+    icon: mdi:gesture-swipe-horizontal
+    event_types:
+      - swipe_left
+      - swipe_right
+      - tap_left
+      - tap_centre
+      - tap_right
+      - long_touch
+
+# Original upstream touch driver (automatic touch bus reset disabled in initial Trial)
+cgdn1_touch:
+  id: touch
+  i2c_id: bus_b
+  touch_bus_recovery: false
+  data_ready_pin:
+    number: GPIO32
+    mode: INPUT_PULLUP
+    inverted: true
+  on_gesture:
+    - event.trigger:
+        id: touch_event
+        event_type: !lambda return gesture;
+
+text_sensor:
+  - platform: template
+    name: "NVS diagnostics"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(boot).nvs_summary();
+  - platform: template
+    name: "Running OTA slot"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(boot).running_slot_summary();
+  - platform: template
+    name: "Other OTA slot"
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(boot).other_slot_summary();
+  - platform: template
+    name: "Display panel"
+    icon: mdi:monitor
+    entity_category: diagnostic
+    update_interval: 60s
+    lambda: return id(oled).variant_summary();
+
+# --- Original upstream OLED driver (minimal diagnostic Trial screen) ---
+spi:
+  id: oled_spi
+  interface: hardware
+  clk_pin:
+    number: GPIO5
+    ignore_strapping_warning: true
+  mosi_pin: GPIO4
+
+font:
+  - file: "assets/fonts/RobotoCondensed-700.ttf"
+    id: f_trial
+    size: 14
+    glyphs: ' !%()+,-./0123456789:=?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz'
+
+display:
+  - platform: cgdn1_display
+    id: oled
+    cs_pin:
+      number: GPIO15
+      ignore_strapping_warning: true
+    dc_pin:
+      number: GPIO2
+      ignore_strapping_warning: true
+    reset_pin: GPIO22
+    variant: AUTO
+    test_pattern: "off"
+    rotation: 90
+    contrast: 0xD0
+    update_interval: 1s
+    lambda: |-
+      char buf[48];
+      auto ip4 = [&buf]() -> const char * {
+        for (auto &ip : network::get_ip_addresses())
+          if (ip.is_set() && ip.is_ip4()) return ip.str_to(buf);
+        return "--";
+      };
+      it.print(2, 2, id(f_trial), "CGDN1 ZERO-WRITE TRIAL");
+      it.printf(2, 20, id(f_trial), "IP: %s", ip4());
+      it.printf(2, 38, id(f_trial), "NVS avail: %u / %u",
+                (unsigned) id(boot).nvs_available_entries(),
+                (unsigned) id(boot).nvs_total_entries());
+      it.printf(2, 56, id(f_trial), "Blk I:%u E:%u RW:%u",
+                (unsigned) id(boot).nvs_init_blocked_count(),
+                (unsigned) id(boot).nvs_erase_blocked_count(),
+                (unsigned) id(boot).nvs_rw_open_blocked_count());
+      it.printf(2, 74, id(f_trial), "CO2: %.0f  PM2.5: %.0f", id(co2).state, id(pm25).state);
+      it.printf(2, 92, id(f_trial), "T: %.1fC  RH: %.0f%%", id(t_raw).state, id(rh_raw).state);
+      it.printf(2, 110, id(f_trial), "Bat: %.2fV  Touch: %s", id(battery_voltage).state, id(touch).last_gesture());
+
+output:
+  - platform: ledc
+    id: led_r
+    pin: GPIO25
+    frequency: 5000Hz
+  - platform: ledc
+    id: led_g
+    pin: GPIO21
+    frequency: 5000Hz
+  - platform: ledc
+    id: led_b
+    pin: GPIO19
+    frequency: 5000Hz
+
+select:
+  - platform: template
+    id: display_test_pattern
+    name: "Display test pattern"
+    icon: mdi:test-tube
+    entity_category: config
+    options: ["off", "orientation", "checkerboard", "white"]
+    initial_option: "off"
+    optimistic: true
+    restore_value: false
+    set_action:
+      - lambda: id(oled).set_test_pattern(x.c_str());
+
+switch:
+  - platform: template
+    id: display_switch
+    name: "Display"
+    icon: mdi:monitor
+    restore_mode: DISABLED
+    lambda: return id(oled).is_on();
+    turn_on_action:
+      - lambda: id(oled).turn_on();
+    turn_off_action:
+      - lambda: id(oled).turn_off();

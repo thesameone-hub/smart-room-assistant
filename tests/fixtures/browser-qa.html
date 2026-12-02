@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Web UI QA fixture</title>
+  <style>
+    body { margin: 0; font: 1rem system-ui, sans-serif; background: #f1f4f5; color: #17252b; }
+    main { max-width: 56rem; margin: auto; padding: 1rem; }
+    .readings { display: grid; gap: 1rem; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    article { padding: 1rem; border: 1px solid #b3c2c7; border-radius: 0.5rem; background: white; }
+    article h2 { margin-top: 0; }
+    @media (max-width: 600px) { .readings { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Local Web UI QA fixture</h1>
+    <section class="readings" aria-label="Sample readings">
+      <article><h2>CO₂</h2><p>640 ppm</p></article>
+      <article><h2>PM2.5</h2><p>12 µg/m³</p></article>
+    </section>
+  </main>
+</body>
+</html>

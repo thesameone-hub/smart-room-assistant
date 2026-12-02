@@ -1,0 +1,3058 @@
+# CGDN1 Smart Room Assistant V0.3.7 (Production Firmware)
+#
+# Built on nemethhh/esphome-qingping-cgdn1 + verified safety foundation:
+#   - Verified hardware: CGDN1 Direct-I2C, OLED Panel Variant B (4-bpp, 8 MHz)
+#   - Native authenticated ESPHome OTA + RTC-backed Safe Mode + Fallback AP / Captive Portal
+#   - Authenticated Local Browser Web UI (v3, HTTP Digest Auth, offline local assets, log: false, ota: false)
+#   - Curated 24-icon OLED design system (ui_icons.h), redesigned Air Assistant & 12h/24h Clock
+#   - Centralized OLED Longevity & Burn-In Protection (20s default +-2px shift, configurable 10-60s, dim, sleep, test-pattern expiry)
+#   - Navigation: default home page, auto return-to-home, page visibility mask, configurable rotation
+#   - Standalone operation without Home Assistant (api.reboot_timeout: 0s + SNTP clock)
+#   - BLE proxy & BTHome disabled by default; stock NVS erase & flash protections active
+
+substitutions:
+  name: cgdn1-prod
+  friendly_name: "Smart Room Assistant"
+  fw_version: "0.4.0"
+  dashboard_url: ""
+  mqtt_device_namespace: "cgdn1"
+  # Local timezone for SNTP clock & night mode (IANA or POSIX TZ; works without Home Assistant)
+  timezone: "UTC"
+  # SCD40 Automatic Self-Calibration (ASC): true by default, overridable via `-s co2_asc false`
+  co2_asc: "true"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  project:
+    name: "cgdn1.assistant"
+    version: ${fw_version}
+  on_boot:
+    priority: -100
+    then:
+      - script.execute: ui_prefs_restore
+  on_shutdown:
+    - lambda: |-
+        if (id(ui_prefs_ready)) id(ui_prefs).flush(millis());
+        if (id(tc_engine).ready()) {
+          id(tc_saved) = id(tc_engine).snapshot();
+          id(tc_heat_saved) = id(tc_engine).heat_snapshot();
+        }
+
+esp32:
+  board: esp32dev
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+    log_level: INFO
+    advanced:
+      # Stock IDF 4.0.3 bootloader is retained (no hardware disassembly / no bootloader replacement).
+      enable_ota_rollback: false
+      ignore_efuse_mac_crc: true
+    sdkconfig_options:
+      CONFIG_ESPTOOLPY_FLASHMODE_DIO: "y"
+      CONFIG_ESPTOOLPY_FLASHFREQ_80M: "y"
+      CONFIG_ESPTOOLPY_FLASHSIZE_4MB: "y"
+      CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE: "n"
+      # Keep IDF Wi-Fi/PHY drivers from writing into NVS (budgeted ESPHome prefs only).
+      CONFIG_ESP_WIFI_NVS_ENABLED: "n"
+      CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE: "n"
+
+# Coalesced NVS preference writes (5 min) + RTC storage backend for zero-wear Safe Mode counter.
+preferences:
+  flash_write_interval: 5min
+  rtc_storage: true
+
+# Wireless recovery backstop for post-setup crash loops; boot counter lives in RTC RAM (zero NVS wear).
+safe_mode:
+  num_attempts: 5
+  boot_is_good_after: 60s
+  reboot_timeout: 5min
+  storage: rtc
+
+logger:
+  level: INFO
+
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [cgdn1_boot, cgdn1_tcomp, cgdn1_display, cgdn1_touch, cgdn1_led, cgdn1_night, cgdn1_notify, cgdn1_advisor]
+
+# Power latch + stock partition table + NVS erase & immutable stock flash protection.
+cgdn1_boot:
+  id: boot
+  trial_mode: false
+  nvs_read_only: false
+  preserve_stock: false
+  hold_power_latch: false
+  low_battery_cutoff: false
+  sensor_bus_recovery: false
+  flash_log: false
+
+cgdn1_tcomp:
+cgdn1_led:
+cgdn1_night:
+cgdn1_notify:
+cgdn1_advisor:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "${name} Fallback"
+    password: !secret ap_password
+    ap_timeout: 1min
+
+captive_portal:
+
+mdns:
+
+# Local Browser Configuration & Assistant Console (offline LAN; Digest Auth; browser log stream & OTA disabled).
+web_server:
+  port: 80
+  version: 3
+  local: true
+  js_include: integrations/embedded/page_manager_link.js
+  log: false
+  ota: false
+  auth:
+    username: !secret web_username
+    password: !secret web_password
+    type: digest
+  sorting_groups:
+    - id: grp_air
+      name: "Air Quality & Assistant"
+      sorting_weight: 10
+    - id: grp_notify
+      name: "Messages & Notifications"
+      sorting_weight: 20
+    - id: grp_display
+      name: "Display & Clock"
+      sorting_weight: 30
+    - id: grp_led
+      name: "RGB Status LED"
+      sorting_weight: 40
+    - id: grp_cal
+      name: "Calibration & Thresholds"
+      sorting_weight: 50
+    - id: grp_diag
+      name: "Diagnostics & Service"
+      sorting_weight: 60
+
+# Native authenticated ESPHome OTA (sole firmware update path).
+ota:
+  - platform: esphome
+    password: !secret ota_password
+    on_begin:
+      - lambda: id(led_ota) = true;
+      - script.execute: led_refresh
+      - script.execute: oled_protect_sync
+    on_error:
+      - lambda: id(led_ota) = false;
+      - script.execute: led_refresh
+      - script.execute: oled_protect_sync
+    on_abort:
+      - lambda: id(led_ota) = false;
+      - script.execute: led_refresh
+      - script.execute: oled_protect_sync
+
+# Encrypted Home Assistant API + actions for interactive OLED messages & outdoor context.
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret api_key
+  actions:
+    - action: configure_pages
+      variables:
+        order: string
+        visible: int
+        rotate: int
+        home: int
+        return_minutes: int
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            if (visible < 1 || visible > ALL_PAGES_V4 ||
+                rotate < 0 || rotate > ALL_PAGES_V4 || home < 0 || home >= PAGE_COUNT ||
+                return_minutes < 0 || return_minutes > 15) return;
+            auto p = id(ui_prefs).settings();
+            if (order.size() == PAGE_COUNT) {
+              constexpr std::string_view hex14 = "0123456789abcd";
+              for (size_t i = 0; i < PAGE_COUNT; ++i) {
+                const auto pos = hex14.find(order[i]);
+                if (pos == std::string_view::npos) return;
+                p.order[i] = static_cast<uint8_t>(pos);
+              }
+            } else if (order.size() == LEGACY_PAGE_COUNT && visible <= ALL_PAGES_V2 &&
+                       rotate <= ALL_PAGES_V2 && home < LEGACY_PAGE_COUNT) {
+              std::array<uint8_t, LEGACY_PAGE_COUNT> legacy{};
+              for (size_t i = 0; i < LEGACY_PAGE_COUNT; ++i) {
+                const char ch = order[i];
+                if (ch < '0' || ch > '9') return;
+                legacy[i] = ch - '0';
+              }
+              p.order = migrate_legacy_order(legacy);
+            } else {
+              return;
+            }
+            p.page_mask = visible;
+            p.rotation_mask = rotate;
+            p.home_page = home;
+            p.home_return_min = return_minutes;
+            if (!valid_page_settings(p)) return;
+            id(ui_prefs).update(p, millis());
+            id(apply_page_layout).execute(-1);
+    - action: configure_smart_pages
+      variables:
+        sensors: string
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            if (!id(ui_prefs_ready)) return;
+            auto p = id(ui_prefs).settings();
+            if (!smart_wire::parse_extension({sensors.c_str(), sensors.size()}, p) ||
+                !id(ui_prefs).update(p, millis())) return;
+            id(apply_page_layout).execute(-1);
+    - action: restore_display_blob
+      variables:
+        blob: string
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            if (!id(ui_prefs_ready)) return;
+            SmartSettings settings;
+            smart_wire::Record bytes{};
+            if (!smart_wire::from_hex({blob.c_str(), blob.size()}, bytes) ||
+                !smart_wire::decode(bytes.data(), blob.size() / 2, settings) ||
+                !id(ui_prefs).update(settings, millis(), true)) return;
+            id(clock_format).publish_state(settings.clock_24h ? "24-hour" : "12-hour (AM/PM)");
+            id(clock_style).publish_state(CLOCK_STYLE_NAMES[settings.style]);
+            id(oled_shift_sec).publish_state(settings.shift_interval_s);
+            id(oled_dim_pct).publish_state(settings.dim_ratio_pct);
+            id(apply_page_layout).execute(settings.home_page);
+    - action: show_oled_page
+      variables:
+        page: int
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            if (!id(ui_prefs_ready) || !id(pages).begun() ||
+                !id(smart_navigation).show(id(ui_prefs).settings(), page, millis()))
+              return;
+            id(apply_page_layout).execute(page);
+    - action: restore_oled_pages
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            auto p = id(ui_prefs).settings();
+            const SmartSettings defaults;
+            p.conditional = defaults.conditional;
+            p.layouts = defaults.layouts;
+            p.targets = defaults.targets;
+            p.smart_rotation = defaults.smart_rotation;
+            p.attention_visit = defaults.attention_visit;
+            p.assistant_conditional = defaults.assistant_conditional;
+            p.forecast_conditional = defaults.forecast_conditional;
+            p.infra_modes = defaults.infra_modes;
+            p.order = defaults.order;
+            p.page_mask = defaults.page_mask;
+            p.rotation_mask = defaults.rotation_mask;
+            p.home_page = defaults.home_page;
+            p.home_return_min = defaults.home_return_min;
+            p.auto_rotate = defaults.auto_rotate;
+            p.rotate_interval_s = defaults.rotate_interval_s;
+            id(ui_prefs).update(p, millis());
+            id(apply_page_layout).execute(p.home_page);
+    - action: configure_clock
+      variables:
+        style: int
+        fields: int
+        row: int
+        battery: int
+      then:
+        - lambda: |-
+            using namespace cgdn1_display;
+            if (style < 0 || style > AIR_CLOCK || fields < 0 || fields > 31 ||
+                row < 0 || row > NO_ROW || battery < 0 || battery > BATTERY_HIDDEN) return;
+            auto p = id(ui_prefs).settings();
+            p.style = style;
+            p.clock_fields = fields;
+            p.bottom_row = row;
+            p.battery_icon = battery;
+            id(ui_prefs).update(p, millis());
+            id(clock_style).publish_state(CLOCK_STYLE_NAMES[p.style]);
+            if (id(oled).is_on()) id(oled).update();
+    - action: notify_push
+      variables:
+        title: string
+        body: string
+        ttl_s: int
+        wake: bool
+        left_label: string
+        right_label: string
+        urgent: bool
+      then:
+        - lambda: |-
+            if (!id(notify_enabled).state) return;
+            if (id(notify_quiet_night).state && id(night_engine).active() && !urgent) return;
+            cgdn1_notify::Message m;
+            m.id = "custom";
+            m.title = title.str().substr(0, 48);
+            m.text = body.str().substr(0, 180);
+            if (m.text.empty()) return;
+            const int def_ttl = (int) lroundf(id(notify_default_ttl).state);
+            const int raw_ttl = ttl_s > 0 ? ttl_s : (def_ttl > 0 ? def_ttl : 20);
+            m.timeout_s = std::max(5, std::min(120, raw_ttl));
+            m.urgent = urgent;
+            m.wake = wake && id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
+            if (!left_label.empty()) m.labels[cgdn1_notify::TAP_LEFT] = left_label.str().substr(0, 20);
+            if (!right_label.empty()) m.labels[cgdn1_notify::TAP_RIGHT] = right_label.str().substr(0, 20);
+            if (id(notify_q).push(std::move(m))) {
+              id(notify_sync).execute();
+            }
+    - action: set_outdoor_context
+      variables:
+        outdoor_pm25: float
+        outdoor_temp: float
+      then:
+        - lambda: |-
+            id(outdoor_pm25_val) = outdoor_pm25;
+            id(outdoor_temp_val) = outdoor_temp;
+            id(outdoor_weather_code) = -1;
+            id(outdoor_updated_ms) = millis() ? millis() : 1u;
+    - action: set_outdoor_weather
+      variables:
+        outdoor_pm25: float
+        outdoor_temp: float
+        weather_code: int
+      then:
+        - lambda: |-
+            id(outdoor_pm25_val) = outdoor_pm25;
+            id(outdoor_temp_val) = outdoor_temp;
+            id(outdoor_weather_code) = weather_code;
+            id(outdoor_updated_ms) = millis() ? millis() : 1u;
+
+# Standalone SNTP time synchronization (works with or without Home Assistant).
+time:
+  - platform: sntp
+    id: wall_clock
+    timezone: ${timezone}
+    servers:
+      - 0.pool.ntp.org
+      - 1.pool.ntp.org
+      - time.cloudflare.com
+
+# --- I2C buses (exact verified stock pinout & speeds) --------------------------------------
+i2c:
+  - id: bus_a
+    sda: GPIO26
+    scl: GPIO27
+    frequency: 20kHz
+    scan: true
+  - id: bus_b
+    sda:
+      number: GPIO12
+      ignore_strapping_warning: true
+    scl: GPIO14
+    frequency: 400kHz
+    timeout: 5ms
+    scan: false
+
+# --- Sensors -------------------------------------------------------------------------------
+sensor:
+  - platform: scd4x
+    id: scd40_sensor
+    i2c_id: bus_a
+    address: 0x62
+    update_interval: 60s
+    automatic_self_calibration: ${co2_asc}
+    co2:
+      id: co2
+      name: "CO2"
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: grp_air
+        sorting_weight: 10
+      on_value:
+        - lambda: 'if (!std::isnan(x)) id(co2_last_ms) = millis() ? millis() : 1;'
+    temperature:
+      name: "CO2 sensor temperature"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_diag
+    humidity:
+      name: "CO2 sensor humidity"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_diag
+
+  - platform: pmsa003i
+    i2c_id: bus_a
+    address: 0x12
+    update_interval: 60s
+    pm_1_0:
+      id: pm1
+      name: "PM1.0"
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: grp_air
+        sorting_weight: 30
+      on_value:
+        - lambda: 'if (std::isfinite(x)) id(pm1_last_ms) = millis() ? millis() : 1;'
+    pm_2_5:
+      id: pm25
+      name: "PM2.5"
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: grp_air
+        sorting_weight: 20
+      on_value:
+        - lambda: 'if (!std::isnan(x)) id(pm25_last_ms) = millis() ? millis() : 1;'
+    pm_10_0:
+      id: pm10
+      name: "PM10"
+      accuracy_decimals: 0
+      web_server:
+        sorting_group_id: grp_air
+        sorting_weight: 40
+
+      on_value:
+        - lambda: 'if (std::isfinite(x)) id(pm10_last_ms) = millis() ? millis() : 1;'
+  - platform: sht4x
+    i2c_id: bus_a
+    address: 0x44
+    update_interval: 10s
+    temperature:
+      id: t_raw
+      name: "Temperature (raw)"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_diag
+      filters:
+        - throttle: 60s
+      on_raw_value:
+        - lambda: 'id(t_raw_last_ms) = std::isfinite(x) ? (millis() ? millis() : 1) : 0;'
+    humidity:
+      id: rh_raw
+      name: "Humidity (raw)"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_diag
+      filters:
+        - throttle: 60s
+      on_raw_value:
+        - lambda: 'id(rh_raw_last_ms) = std::isfinite(x) ? (millis() ? millis() : 1) : 0;'
+
+  - platform: template
+    id: temp_comp
+    name: "Temperature"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 50
+  - platform: template
+    id: rh_comp
+    name: "Humidity"
+    unit_of_measurement: "%"
+    device_class: humidity
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 60
+
+  - platform: adc
+    id: battery_voltage
+    pin: GPIO39
+    name: "Battery voltage"
+    attenuation: 12db
+    samples: 8
+    update_interval: 60s
+    device_class: voltage
+    unit_of_measurement: V
+    accuracy_decimals: 2
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 50
+    filters:
+      - multiply: 2.0
+    on_value:
+      - lambda: id(boot).check_battery_voltage(x);
+
+  - platform: copy
+    source_id: battery_voltage
+    id: battery_level
+    name: "Battery level"
+    device_class: battery
+    unit_of_measurement: "%"
+    accuracy_decimals: 0
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 45
+    filters:
+      - lambda: |-
+          static const uint16_t MV[101] = {
+            4200, 4150, 4140, 4102, 4080, 4062, 4050, 4042, 4034, 4028, 4023, 4018, 4014, 4009,
+            4004, 3998, 3991, 3982, 3973, 3963, 3951, 3940, 3929, 3916, 3914, 3907, 3892, 3882,
+            3872, 3861, 3852, 3844, 3834, 3826, 3817, 3808, 3799, 3790, 3780, 3771, 3761, 3751,
+            3741, 3731, 3721, 3710, 3700, 3689, 3679, 3669, 3659, 3649, 3639, 3630, 3622, 3613,
+            3605, 3598, 3590, 3583, 3577, 3570, 3565, 3566, 3556, 3550, 3544, 3537, 3531, 3526,
+            3519, 3513, 3508, 3502, 3495, 3489, 3482, 3475, 3468, 3460, 3452, 3444, 3434, 3425,
+            3415, 3403, 3392, 3380, 3366, 3353, 3342, 3330, 3319, 3308, 3295, 3281, 3266, 3243,
+            3213, 3100, 2900};
+          if (std::isnan(x)) return x;
+          const int mv = (int) lroundf(x * 1000.0f);
+          if (mv > 4199) return 100.0f;
+          if (mv <= 2900) return 0.0f;
+          int pct = 0;
+          for (int k = 0; k < 100; k++)
+            if (MV[k] >= mv && MV[k + 1] <= mv) pct = 100 - k;
+          return (float) pct;
+
+  - platform: adc
+    id: charge_current
+    pin: GPIO35
+    name: "Charge current"
+    attenuation: 2.5db
+    samples: 8
+    update_interval: 60s
+    device_class: current
+    unit_of_measurement: mA
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+    filters:
+      - multiply: 500.0
+      - lambda: |-
+          static constexpr float ADC_FLOOR_MA = 39.0f;
+          return std::isnan(x) ? x : std::max(0.0f, x - ADC_FLOOR_MA);
+
+  - platform: template
+    id: hc_display_heat
+    name: "Display heat estimate"
+    unit_of_measurement: "°C"
+    accuracy_decimals: 2
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+
+  - platform: template
+    name: "NVS available entries"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: |-
+      id(boot).refresh_nvs_stats();
+      return (float) id(boot).nvs_available_entries();
+  - platform: template
+    name: "NVS erases blocked"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return (float) id(boot).nvs_erase_blocked_count();
+  - platform: template
+    name: "Blocked flash writes"
+    entity_category: diagnostic
+    accuracy_decimals: 0
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return (float) id(boot).nvs_flash_write_blocked_count();
+
+  - platform: wifi_signal
+    id: wifi_rssi
+    name: "WiFi signal"
+    accuracy_decimals: 0
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+  - platform: uptime
+    id: uptime_s
+    name: "Uptime"
+    accuracy_decimals: 0
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+  - platform: template
+    id: free_heap_sensor
+    name: "Free heap"
+    unit_of_measurement: "B"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return (float) esp_get_free_heap_size();
+  - platform: template
+    id: min_free_heap_sensor
+    name: "Min free heap"
+    unit_of_measurement: "B"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return (float) esp_get_minimum_free_heap_size();
+  - platform: template
+    id: largest_free_block_sensor
+    name: "Largest free block"
+    unit_of_measurement: "B"
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return (float) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+
+# --- Binary Sensors ------------------------------------------------------------------------
+binary_sensor:
+  - platform: gpio
+    id: usb_power
+    pin:
+      number: GPIO34
+      mode: INPUT
+      inverted: true
+    name: "Charging"
+    device_class: battery_charging
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 40
+    on_release:
+      - lambda: id(battery_idle_ms) = millis();
+
+  - platform: gpio
+    id: power_button
+    name: "Power button"
+    pin:
+      number: GPIO36
+      mode: INPUT
+      inverted: true
+    use_interrupt: false
+    web_server:
+      sorting_group_id: grp_diag
+    filters:
+      - delayed_on_off: 30ms
+    on_click:
+      min_length: 30ms
+      max_length: 1s
+      then:
+        - lambda: |-
+            const uint32_t now = millis();
+            id(night_activity_ms) = now;
+            id(battery_idle_ms) = now;
+            if (id(oled).is_on()) {
+              id(oled_protect).set_manual_off(true, now);
+              id(display_switch).turn_off();
+            } else {
+              id(oled_protect).set_manual_off(false, now);
+              id(display_switch).turn_on();
+            }
+        - script.execute: oled_protect_sync
+        - event.trigger:
+            id: power_button_event
+            event_type: click
+    on_press:
+      - lambda: |-
+          const uint32_t now = millis();
+          id(night_activity_ms) = now;
+          id(battery_idle_ms) = now;
+      - script.execute: power_button_hold
+    on_release:
+      - script.stop: power_button_hold
+
+# --- Custom OLED Message Inputs (RAM-only, Web UI + HA) ------------------------------------
+text:
+  - platform: template
+    id: custom_msg_title
+    name: "Message title (max 48)"
+    icon: mdi:message-text-outline
+    mode: text
+    max_length: 48
+    initial_value: "Notice"
+    optimistic: true
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 10
+  - platform: template
+    id: custom_msg_text
+    name: "Message text (max 180)"
+    icon: mdi:message-draw
+    mode: text
+    max_length: 180
+    initial_value: ""
+    optimistic: true
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 15
+
+# --- Buttons -------------------------------------------------------------------------------
+button:
+  - platform: template
+    id: send_custom_msg_btn
+    name: "Send custom message"
+    icon: mdi:send
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 20
+    on_press:
+      - lambda: |-
+          if (!id(notify_enabled).state) {
+            id(last_notify_outcome).publish_state("Rejected: notifications are disabled");
+            return;
+          }
+          std::string body = id(custom_msg_text).state;
+          while (!body.empty() && (body.front() == ' ' || body.front() == '\t' || body.front() == '\r' || body.front() == '\n')) body.erase(body.begin());
+          while (!body.empty() && (body.back() == ' ' || body.back() == '\t' || body.back() == '\r' || body.back() == '\n')) body.pop_back();
+          if (body.empty()) {
+            id(last_notify_outcome).publish_state("Rejected: message text is empty (max 180 chars)");
+            return;
+          }
+          if (body.size() > 180) body.resize(180);
+          std::string title = id(custom_msg_title).state;
+          if (title.size() > 48) title.resize(48);
+          cgdn1_notify::Message m;
+          m.id = "web_custom";
+          m.title = title;
+          m.text = body;
+          const int ttl = std::max(5, std::min(120, (int) lroundf(id(notify_default_ttl).state)));
+          m.timeout_s = ttl;
+          m.wake = id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
+          m.labels[cgdn1_notify::TAP_RIGHT] = "OK";
+          if (id(notify_q).push(std::move(m))) {
+            char st[64];
+            snprintf(st, sizeof(st), "Queued custom message (%ds, %u chars)", ttl, (unsigned) body.size());
+            id(last_notify_outcome).publish_state(st);
+            id(notify_sync).execute();
+          } else {
+            id(last_notify_outcome).publish_state("Dropped: notification queue full");
+          }
+  - platform: template
+    id: clear_msgs_btn
+    name: "Clear messages"
+    icon: mdi:notification-clear-all
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 25
+    on_press:
+      - lambda: |-
+          id(notify_q).clear("");
+          id(last_notify_outcome).publish_state("Cleared active and queued messages");
+          id(notify_sync).execute();
+  - platform: template
+    id: ack_advisory_btn
+    name: "Snooze advice (30 min)"
+    icon: mdi:check-circle-outline
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 90
+    on_press:
+      - lambda: |-
+          id(advisor_engine).acknowledge(millis());
+          id(advisor_refresh).execute();
+
+  # Guarded calibration, restart & rollback buttons (require 'Arm calibration / restart / rollback (30s)')
+  - platform: template
+    id: co2_frc_button
+    name: "Calibrate CO2 (armed)"
+    icon: mdi:molecule-co2
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 35
+    on_press:
+      - if:
+          condition:
+            switch.is_on: maint_armed
+          then:
+            - switch.turn_off: maint_armed
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "CO2 forced calibration triggered"
+            - scd4x.perform_forced_calibration:
+                id: scd40_sensor
+                value: !lambda 'return (uint16_t) id(co2_cal_target).state;'
+          else:
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Blocked: enable 'Arm calibration, restart & rollback (30s)' first"
+
+  - platform: restart
+    id: raw_restart_btn
+    internal: true
+  - platform: safe_mode
+    id: raw_safe_mode_btn
+    internal: true
+
+  - platform: template
+    id: guarded_restart_btn
+    name: "Restart (armed)"
+    icon: mdi:restart
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 80
+    on_press:
+      - if:
+          condition:
+            switch.is_on: maint_armed
+          then:
+            - switch.turn_off: maint_armed
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Restarting device..."
+            - button.press: raw_restart_btn
+          else:
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Blocked: enable 'Arm calibration, restart & rollback (30s)' first"
+  - platform: template
+    id: guarded_safe_mode_btn
+    name: "Safe Mode (armed)"
+    icon: mdi:shield-refresh-outline
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 85
+    on_press:
+      - if:
+          condition:
+            switch.is_on: maint_armed
+          then:
+            - switch.turn_off: maint_armed
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Rebooting into Safe Mode..."
+            - button.press: raw_safe_mode_btn
+          else:
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Blocked: enable 'Arm calibration, restart & rollback (30s)' first"
+  - platform: template
+    id: guarded_rollback_btn
+    name: "Switch slot (armed)"
+    icon: mdi:backup-restore
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 90
+    on_press:
+      - if:
+          condition:
+            switch.is_on: maint_armed
+          then:
+            - switch.turn_off: maint_armed
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Switching to alternate OTA slot..."
+            - lambda: id(boot).boot_other_slot();
+          else:
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Blocked: enable 'Arm calibration, restart & rollback (30s)' first"
+
+# --- Events --------------------------------------------------------------------------------
+event:
+  - platform: template
+    id: power_button_event
+    name: "Power button press"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 100
+    event_types:
+      - click
+      - long_press
+  - platform: template
+    id: touch_event
+    name: "Touch"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 100
+    icon: mdi:gesture-swipe-horizontal
+    event_types:
+      - swipe_left
+      - swipe_right
+      - tap_left
+      - tap_centre
+      - tap_right
+      - long_touch
+  - platform: template
+    id: notify_response_event
+    name: "Notification response"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 100
+    icon: mdi:message-reply-text
+    event_types:
+      - tap_left
+      - tap_centre
+      - tap_right
+      - swipe_left
+      - swipe_right
+      - dismissed
+      - timeout
+      - cleared
+
+# --- Touch Strip (ATtiny814 @ 0x0C on bus_b) -----------------------------------------------
+cgdn1_touch:
+  id: touch
+  i2c_id: bus_b
+  data_ready_pin:
+    number: GPIO32
+    mode: INPUT_PULLUP
+    inverted: true
+  on_touch:
+    - lambda: |-
+        const uint32_t now = millis();
+        id(night_activity_ms) = now;
+        id(battery_idle_ms) = now;
+        id(smart_navigation).cancel_attention_return();
+        const bool was_on = id(oled).is_on();
+        id(touch_wake) = id(oled_protect).on_touch(now, was_on);
+        if (id(touch_wake) && !was_on) id(display_switch).turn_on();
+    - script.execute: oled_protect_sync
+  on_release:
+    - lambda: |-
+        const uint32_t now = millis();
+        id(night_activity_ms) = now;
+        id(battery_idle_ms) = now;
+        if (id(oled).is_on()) id(oled_protect).note_user_activity(now);
+  on_gesture:
+    - event.trigger:
+        id: touch_event
+        event_type: !lambda return gesture;
+    - lambda: |-
+        if (id(touch_wake)) return;
+        if (gesture == "long_touch") {
+          id(net_status_popup).execute();
+          return;
+        }
+        if (id(notify_q).active()) {
+          id(notify_q).gesture(gesture);
+          id(notify_sync).execute();
+          return;
+        }
+        const uint32_t now = millis();
+        using namespace cgdn1_display;
+        if (!id(pages).begun()) return;
+        const auto &layout = id(active_page_layout);
+        if (gesture == "tap_centre" && layout.ids[id(pages).page()] == ASSISTANT_PAGE) {
+          id(advisor_engine).acknowledge(now);
+          id(advisor_refresh).execute();
+          if (id(oled).is_on()) id(oled).update();
+          return;
+        }
+        if (gesture == "swipe_left" || gesture == "tap_left") {
+          id(pages).next(now);
+        } else if (gesture == "swipe_right" || gesture == "tap_right") {
+          id(pages).prev(now);
+        }
+
+# --- Globals (2 NVS blobs for tcomp state; all others RAM-only) ----------------------------
+globals:
+  - id: tc_engine
+    type: tcomp::Engine
+  - id: tc_saved
+    type: tcomp::Saved
+    restore_value: true
+  - id: tc_heat_saved
+    type: tcomp::heat::Saved
+    restore_value: true
+  - id: ui_prefs_ready
+    type: bool
+    restore_value: false
+    initial_value: 'false'
+  # PagePreferences owns the existing esphome/ui_prefs NVS key.
+  - id: ui_prefs
+    type: cgdn1_display::PagePreferences
+  - id: smart_navigation
+    type: cgdn1_display::SmartNavigation
+  - id: active_page_layout
+    type: cgdn1_display::VisiblePages
+    initial_value: 'cgdn1_display::visible_pages(cgdn1_display::PageSettings{})'
+  - id: outdoor_weather_code
+    type: int
+    initial_value: "-1"
+  - id: tc_display_on
+    type: bool
+    initial_value: "true"
+  - id: pages
+    type: cgdn1_display::PageSlider
+  - id: touch_wake
+    type: bool
+    initial_value: "false"
+  - id: led_ctrl
+    type: cgdn1_led::Controller
+  - id: led_shown
+    type: cgdn1_led::Sensor
+    initial_value: cgdn1_led::SENSOR_NONE
+  - id: led_ota
+    type: bool
+    initial_value: "false"
+  - id: led_manual_r
+    type: float
+    initial_value: "0.0"
+  - id: led_manual_g
+    type: float
+    initial_value: "0.0"
+  - id: led_manual_b
+    type: float
+    initial_value: "0.0"
+  - id: night_engine
+    type: cgdn1_night::Engine
+  - id: notify_q
+    type: cgdn1_notify::Queue
+  - id: trend_tracker
+    type: cgdn1_advisor::TrendTracker
+  - id: advisor_engine
+    type: cgdn1_advisor::AdvisorEngine
+  - id: outdoor_pm25_val
+    type: float
+    initial_value: "NAN"
+  - id: outdoor_temp_val
+    type: float
+    initial_value: "NAN"
+  - id: outdoor_updated_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: night_activity_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: battery_idle_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: co2_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: pm1_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: pm10_last_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: pm25_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: temp_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: t_raw_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: rh_raw_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: humi_last_ms
+    type: uint32_t
+    initial_value: "0"
+  - id: oled_protect
+    type: cgdn1_display::OledProtectionEngine
+  - id: oled_eff_brightness
+    type: float
+    initial_value: "-1.0"
+  - id: oled_preset_applied
+    type: bool
+    initial_value: "false"
+
+# --- Scripts -------------------------------------------------------------------------------
+script:
+  - id: maint_arm_timer
+    mode: restart
+    then:
+      - delay: 30s
+      - if:
+          condition:
+            switch.is_on: maint_armed
+          then:
+            - switch.turn_off: maint_armed
+            - text_sensor.template.publish:
+                id: maint_status_text
+                state: "Disarmed (30s timeout)"
+
+  - id: sync_page_ring
+    parameters:
+      requested_page: int
+    then:
+      - lambda: |-
+          using namespace cgdn1_display;
+          const uint32_t now = millis();
+          auto &nav = id(smart_navigation);
+          const auto &settings = id(ui_prefs).settings();
+          const auto &recommendation = id(advisor_engine).current();
+          NavigationContext context;
+          context.snoozed = recommendation.snoozed;
+          context.advisory = recommendation.severity >= cgdn1_advisor::Severity::ADVISORY;
+          #ifdef USE_MQTT
+          const auto wall = id(wall_clock).now();
+          const uint32_t epoch = wall.is_valid() ? wall.timestamp : 0;
+          if (settings.forecast_conditional) {
+            context.forecast = epoch && cgdn1_mqtt::context().forecast(epoch) != nullptr;
+          }
+          static bool mqtt_seen_connected = false;
+          static uint32_t mqtt_lost_ms = 0;
+          auto *broker = ::esphome::mqtt::global_mqtt_client;
+          const bool mqtt_up = broker != nullptr && broker->is_connected();
+          if (mqtt_up) {
+            mqtt_seen_connected = true;
+            mqtt_lost_ms = 0;
+          } else if (mqtt_seen_connected && mqtt_lost_ms == 0) {
+            mqtt_lost_ms = now ? now : 1;
+          }
+          const bool mqtt_outage = mqtt_seen_connected && !mqtt_up && (now - mqtt_lost_ms > 180000u);
+
+          const auto tx = cgdn1_mqtt::context().transmission(epoch);
+          context.infra_known[0] = mqtt_up && tx.ts != 0;
+          context.infra_active[0] = context.infra_known[0] && tx.avail && (tx.active > 0 || tx.queued > 0);
+          context.infra_attention[0] = context.infra_known[0] && (!tx.avail || tx.failed > 0);
+
+          const auto nas = cgdn1_mqtt::context().nas(epoch);
+          context.infra_known[1] = mqtt_up && nas.ts != 0;
+          context.infra_attention[1] = context.infra_known[1] &&
+              (!nas.mounted || !nas.disk_ok || nas.smart == cgdn1_mqtt::NasSmart::FAILED || nas.used_pct >= 85);
+
+          const auto bkp = cgdn1_mqtt::context().backup(epoch);
+          context.infra_known[2] = mqtt_up && bkp.ts != 0;
+          context.infra_active[2] = context.infra_known[2] && bkp.state == cgdn1_mqtt::BackupState::RUNNING;
+          context.infra_attention[2] = context.infra_known[2] &&
+              (bkp.state == cgdn1_mqtt::BackupState::FAILED || bkp.state == cgdn1_mqtt::BackupState::OVERDUE);
+
+          const auto net_st = cgdn1_mqtt::context().network(epoch);
+          const auto rtr = cgdn1_mqtt::context().routers(epoch);
+          context.infra_known[3] = mqtt_up && (net_st.ts != 0 || rtr.ts != 0);
+          const bool rtr_down = rtr.ts != 0 &&
+              (rtr.state[0] == cgdn1_mqtt::LinkState::DOWN || rtr.state[1] == cgdn1_mqtt::LinkState::DOWN ||
+               rtr.state[2] == cgdn1_mqtt::LinkState::DOWN || rtr.state[3] == cgdn1_mqtt::LinkState::DOWN);
+          const bool link_down = net_st.ts != 0 &&
+              (net_st.gw == cgdn1_mqtt::LinkState::DOWN || net_st.inet == cgdn1_mqtt::LinkState::DOWN ||
+               net_st.dns == cgdn1_mqtt::LinkState::DOWN || net_st.restarted || net_st.svc_down > 0 ||
+               net_st.ts_state == cgdn1_mqtt::TailscaleState::STOPPED ||
+               net_st.ts_state == cgdn1_mqtt::TailscaleState::NEEDS_LOGIN || !net_st.mqtt_ok);
+          context.infra_attention[3] = mqtt_outage || rtr_down || link_down;
+          #endif
+          nav.refresh(settings, {{
+              {id(pm1).state, id(pm1_last_ms)}, {id(pm25).state, id(pm25_last_ms)},
+              {id(pm10).state, id(pm10_last_ms)}, {id(co2).state, id(co2_last_ms)},
+              {id(temp_comp).state, id(temp_last_ms)}, {id(rh_comp).state, id(humi_last_ms)},
+          }}, now, context);
+          const auto &effective = nav.effective();
+          const auto next = visible_pages(effective);
+          auto &layout = id(active_page_layout);
+          auto &slider = id(pages);
+          const bool settled = slider.begun() && !slider.animating();
+          const bool may_visit = requested_page < 0 && settled && !nav.showing_lease() && !context.snoozed &&
+              !id(night_engine).active() && !id(led_ota) && !id(notify_q).active() && id(notify_q).size() == 0 &&
+              !id(touch).is_touched() && id(oled).is_on() &&
+              id(oled_protect).state() == OledPowerState::ON_ACTIVE &&
+              id(oled).get_test_pattern() == TEST_PATTERN_OFF && id(oled_protect).idle_ms(now) >= 30000u;
+          const int attention = nav.attention_page(now, may_visit);
+          if (attention >= 0) {
+            nav.show_attention(settings, attention, layout.ids[slider.page()], now);
+            requested_page = attention;
+          } else if (requested_page < 0) {
+            requested_page = nav.take_attention_return();
+          }
+          if (slider.begun() && (requested_page >= 0 || next.size != layout.size || next.ids != layout.ids)) {
+            const int prior = layout.ids[slider.target_page()];
+            int destination = next.index_of(requested_page >= 0 ? requested_page : prior);
+            if (destination < 0) destination = next.index_of(layout.ids[slider.page()]);
+            slider.begin(next.size, now, destination >= 0 ? destination : next.index_of(effective.home_page));
+          }
+          layout = next;
+          const int info = layout.index_of(INFO_PAGE);
+          const bool dwell = !nav.showing_lease() && !nav.attention() && effective.auto_rotate &&
+              (effective.rotation_mask & INFO_MASK)
+              && nav.next_rotation(info) == (info + 1) % layout.size;
+          slider.set_dwell(dwell ? info : -1, dwell ? 10000u : 0u);
+          char state[192];
+          snprintf(state, sizeof(state), "{\"sensors\":\"%s\",\"effective\":%u,\"effective_home\":%u,"
+                   "\"attention\":%u,\"storage\":\"%s\"}", smart_wire::extension_hex(id(ui_prefs).settings()).data(),
+                   unsigned(effective.page_mask), unsigned(effective.home_page), unsigned(nav.attention()),
+                   id(ui_prefs).status());
+          if (id(smart_page_state).state != state) id(smart_page_state).publish_state(state);
+          const auto &p = id(ui_prefs).settings();
+          const auto encoded = smart_wire::encode(p);
+          const auto snapshot = smart_wire::to_hex(encoded.bytes, encoded.size);
+          if (id(display_snapshot_state).state != snapshot.data())
+            id(display_snapshot_state).publish_state(snapshot.data());
+          snprintf(state, sizeof(state), "{\"style\":%u,\"fields\":%u,\"row\":%u,\"battery\":%u,\"format24\":%s}",
+                   unsigned(p.style), unsigned(p.clock_fields), unsigned(p.bottom_row), unsigned(p.battery_icon),
+                   p.clock_24h ? "true" : "false");
+          if (id(clock_settings_state).state != state) id(clock_settings_state).publish_state(state);
+
+  - id: apply_page_layout
+    parameters:
+      requested_page: int
+    then:
+      - lambda: |-
+          using namespace cgdn1_display;
+          const auto &prefs = id(ui_prefs).settings();
+          id(sync_page_ring).execute(requested_page);
+          id(nav_home_page).publish_state(PAGE_NAMES[prefs.home_page]);
+          const char *preset = page_preset_label(prefs.page_mask);
+          id(nav_page_set).publish_state(std::strcmp(preset, "Custom (dashboard)") == 0 ? "Choose a preset" : preset);
+          id(nav_return_min).publish_state((float) prefs.home_return_min);
+          id(oled_auto_rotate).publish_state(prefs.auto_rotate != 0);
+          id(oled_rotate_sec).publish_state((float) prefs.rotate_interval_s);
+          char order[PAGE_COUNT + 1];
+          for (int i = 0; i < PAGE_COUNT; ++i) order[i] = "0123456789abcd"[prefs.order[i]];
+          order[PAGE_COUNT] = '\0';
+          char state[160];
+          snprintf(state, sizeof(state), "{\"order\":\"%s\",\"visible\":%u,\"rotate\":%u,"
+                   "\"home\":%u,\"return_minutes\":%u}", order, (unsigned) prefs.page_mask,
+                   (unsigned) prefs.rotation_mask, (unsigned) prefs.home_page, (unsigned) prefs.home_return_min);
+          id(page_settings_state).publish_state(state);
+          id(oled_customization_help).publish_state(
+              std::string("${dashboard_url}").empty() ? "Set dashboard_url to link the local Page Manager." :
+              "${dashboard_url}");
+          if (id(oled).is_on()) id(oled).update();
+      - script.execute: oled_protect_sync
+
+  - id: ui_prefs_restore
+    then:
+      - lambda: |-
+          using namespace cgdn1_display;
+          id(ui_prefs).load();
+          const auto &p = id(ui_prefs).settings();
+          id(ui_prefs_ready) = true;
+          id(clock_format).publish_state(p.clock_24h ? "24-hour" : "12-hour (AM/PM)");
+          id(oled_shift_sec).publish_state((float) p.shift_interval_s);
+          id(oled_dim_pct).publish_state((float) p.dim_ratio_pct);
+          id(clock_style).publish_state(CLOCK_STYLE_NAMES[p.style]);
+          id(oled_preset_applied) = false;
+          id(apply_page_layout).execute(p.home_page);
+          id(maint_status_text).publish_state("Disarmed (safe)");
+      - script.execute: oled_protect_sync
+
+  - id: power_button_hold
+    mode: restart
+    then:
+      - delay: 2s
+      - if:
+          condition:
+            binary_sensor.is_on: power_button
+          then:
+            - event.trigger:
+                id: power_button_event
+                event_type: long_press
+            - lambda: id(boot).power_off_long_press();
+
+  - id: net_status_popup
+    then:
+      - lambda: |-
+          auto *wf = wifi::global_wifi_component;
+          cgdn1_notify::Message m;
+          m.id = "net_info";
+          m.title = "Network";
+          if (wf->is_connected()) {
+            char ssid[wifi::SSID_BUFFER_SIZE];
+            char ipbuf[48] = "--";
+            for (auto &ip : network::get_ip_addresses()) {
+              if (ip.is_set() && ip.is_ip4()) { ip.str_to(ipbuf); break; }
+            }
+            m.text = std::string(wf->wifi_ssid_to(ssid)) + " (" + ipbuf + ")";
+          } else {
+            m.text = "WiFi disconnected — Fallback AP: ${name} Fallback";
+          }
+          m.timeout_s = 12;
+          id(notify_q).push(std::move(m));
+      - script.execute: notify_sync
+
+  - id: notify_sync
+    then:
+      - lambda: |-
+          auto &nq = id(notify_q);
+          static size_t last_size = 0;
+          const uint32_t now = millis();
+          const bool fresh = nq.take_new_current();
+          bool changed = fresh || nq.size() != last_size;
+          last_size = nq.size();
+          if (fresh && nq.current().wake) {
+            const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+            const uint32_t dur_ms = (uint32_t) std::max<int32_t>(5, std::min<int32_t>(120, nq.current().timeout_s)) * 1000u;
+            id(oled_protect).request_notify_wake(now, dur_ms, nq.current().urgent, quiet);
+          }
+          if (!nq.active()) {
+            id(oled_protect).clear_notify_wake();
+          }
+          for (const auto &o : nq.take_outcomes()) {
+            changed = true;
+            const bool control_note = o.id.compare(0, 4, "ctl:") == 0;
+            const bool mqtt_note = control_note || o.id.compare(0, 5, "mqtt:") == 0;
+            if (!mqtt_note) ESP_LOGI("notify", "outcome %s", o.json().c_str());
+            #ifdef USE_MQTT
+            auto *broker = ::esphome::mqtt::global_mqtt_client;
+            const auto clock = id(wall_clock).now();
+            if (mqtt_note && broker->is_connected() && clock.is_valid()) {
+              JsonDocument result;
+              result["v"] = 1;
+              result["ts"] = clock.timestamp;
+              result["id"] = o.id.substr(control_note ? 4 : 5);
+              result["response"] = o.response;
+              std::string payload;
+              serializeJson(result, payload);
+              broker->publish("${mqtt_device_namespace}/notify/response", payload, control_note ? 1 : 0, false);
+            }
+            #endif
+            if (o.id == "advisory" && o.response == "tap_left") {
+              id(advisor_engine).acknowledge(now);
+              id(advisor_refresh).execute();
+            }
+            const char *src = mqtt_note ? "MQTT message" : o.id == "advisory" ? "Air advisory"
+                            : (o.id == "web_custom" ? "Custom message"
+                            : (o.id == "net_info" ? "Network status" : o.id.c_str()));
+            std::string summary = std::string(src) + ": ";
+            if (o.response == "timeout") summary += "duration or lease elapsed";
+            else if (o.response == "expired_before_display") summary += "expired before display";
+            else if (o.response == "completed") summary += "display duration completed";
+            else if (o.response == "dismissed") summary += "dismissed by touch";
+            else if (o.response == "cleared") summary += "cleared";
+            else if (o.response == "dropped") summary += "dropped (queue full)";
+            else if (!o.label.empty()) summary += o.label + " (" + o.response + ")";
+            else summary += o.response;
+            id(last_notify_outcome).publish_state(summary);
+            if (o.response == "tap_left" || o.response == "tap_centre" || o.response == "tap_right" ||
+                o.response == "swipe_left" || o.response == "swipe_right" || o.response == "dismissed" ||
+                o.response == "timeout" || o.response == "cleared") {
+              id(notify_response_event).trigger(o.response);
+            }
+          }
+          if (changed) {
+            id(oled_protect_sync).execute();
+            if (id(oled).is_on()) id(oled).update();
+          }
+
+  - id: oled_protect_sync
+    then:
+      - lambda: |-
+          using namespace cgdn1_display;
+          const uint32_t now = millis();
+          const size_t mode_i = id(oled_protect_mode).active_index().value_or(0);
+          const ProtectionMode pm = mode_i == 1 ? ProtectionMode::MAX_PROTECTION
+                                  : (mode_i == 2 ? ProtectionMode::ALWAYS_ON : ProtectionMode::BALANCED);
+          OledProtectionConfig cfg = preset_config(pm);
+          const auto prefs = id(ui_prefs).settings();
+          if (!id(oled_preset_applied)) {
+            id(oled_preset_applied) = true;
+            id(oled_dim_min).publish_state((float) (cfg.dim_after_ms / 60000u));
+            id(oled_sleep_min).publish_state((float) (cfg.sleep_after_ms / 60000u));
+          } else {
+            const float dm = id(oled_dim_min).state;
+            const float sm = id(oled_sleep_min).state;
+            if (!std::isnan(dm)) cfg.dim_after_ms = (uint32_t) std::max(0L, lroundf(dm)) * 60000u;
+            if (!std::isnan(sm)) cfg.sleep_after_ms = (uint32_t) std::max(0L, lroundf(sm)) * 60000u;
+          }
+          cfg.shift_interval_ms = (uint32_t) prefs.shift_interval_s * 1000u;
+          cfg.dim_ratio_pct = (float) prefs.dim_ratio_pct;
+          const auto &nav = id(smart_navigation);
+          cfg.auto_rotate = prefs.auto_rotate != 0 && nav.has_rotation() && !nav.showing_lease();
+          cfg.rotate_interval_ms = (uint32_t) prefs.rotate_interval_s * 1000u;
+          cfg.home_page = id(active_page_layout).index_of(nav.effective().home_page);
+          cfg.home_return_ms = nav.showing_lease() ? 0 : (uint32_t) prefs.home_return_min * 60000u;
+          cfg.touch_to_wake = id(oled_touch_wake).state;
+          id(oled_protect).set_config(cfg);
+
+          OledProtectionInputs pin;
+          pin.now_ms = now;
+          const float lvl = id(display_level).state;
+          pin.configured_brightness_pct = std::isnan(lvl) ? 100.0f : (lvl - 1.0f) * 20.0f;
+          pin.powering_off = id(boot).powering_off();
+          pin.ota_active = id(led_ota);
+          pin.night_dark = id(night_engine).active();
+          pin.notify_active = id(notify_q).active();
+          pin.test_pattern_active = id(oled).get_test_pattern() != TEST_PATTERN_OFF;
+          pin.pages_begun = id(pages).begun();
+          pin.page_animating = id(pages).animating();
+          pin.current_page = id(pages).page();
+
+          const auto dec = id(oled_protect).tick(pin);
+          if (dec.request_clear_test_pattern) {
+            id(oled).set_test_pattern(TEST_PATTERN_OFF);
+            id(display_test_pattern).publish_state("off");
+            ESP_LOGW("oled", "test pattern expired automatically after 2 min for OLED longevity");
+          }
+          if (dec.panel_on != id(oled).is_on()) {
+            if (dec.panel_on) id(oled).turn_on();
+            else id(oled).turn_off();
+            id(display_switch).publish_state(dec.panel_on);
+          }
+          if (dec.panel_on && fabsf(dec.effective_brightness_pct - id(oled_eff_brightness)) >= 1.0f) {
+            id(oled_eff_brightness) = dec.effective_brightness_pct;
+            id(oled).set_brightness(dec.effective_brightness_pct);
+          }
+          if (dec.request_page_advance) {
+            const int nxt = nav.next_rotation(id(pages).target_page());
+            id(pages).goto_page(nxt, now, false);
+          } else if (dec.request_home_return) {
+            id(pages).goto_page(cfg.home_page, now, false);
+          }
+          static OledPowerState last_pub_state = OledPowerState::OFF_POWERING_DOWN;
+          if (dec.state != last_pub_state) {
+            last_pub_state = dec.state;
+            id(oled_status_text).publish_state(OledProtectionEngine::state_label(dec.state));
+          }
+
+  - id: advisor_refresh
+    then:
+      - lambda: |-
+          const uint32_t now = millis();
+          id(advisor_engine).configure_user_thresholds(
+              id(advisor_pm25_elevated).state,
+              id(advisor_co2_high).state);
+          cgdn1_advisor::AdvisorInputs ai;
+          ai.co2 = id(co2).state;
+          ai.pm25 = id(pm25).state;
+          ai.temp = id(temp_comp).state;
+          ai.humi = id(rh_comp).state;
+          ai.co2_age_ms = id(co2_last_ms) ? (now - id(co2_last_ms)) : 0u;
+          ai.pm25_age_ms = id(pm25_last_ms) ? (now - id(pm25_last_ms)) : 0u;
+          ai.temp_age_ms = id(temp_last_ms) ? (now - id(temp_last_ms)) : 0u;
+          ai.humi_age_ms = id(humi_last_ms) ? (now - id(humi_last_ms)) : 0u;
+          ai.uptime_ms = now;
+          // Expire external outdoor context after 2 hours without refresh.
+          const bool out_fresh = id(outdoor_updated_ms) != 0 && (now - id(outdoor_updated_ms) < 7200000u);
+          if (out_fresh) {
+            ai.outdoor_pm25 = id(outdoor_pm25_val);
+            ai.outdoor_temp = id(outdoor_temp_val);
+          }
+          #ifdef USE_MQTT
+          const auto clock = id(wall_clock).now();
+          if (clock.is_valid()) {
+            const auto air = cgdn1_mqtt::context().air(clock.timestamp);
+            const auto weather = cgdn1_mqtt::context().weather(clock.timestamp);
+            if (air.ts) ai.outdoor_pm25 = air.pm25;
+            if (weather.ts) ai.outdoor_temp = weather.temp;
+          }
+          #endif
+          ai.trends = id(trend_tracker).snapshot();
+          const auto rec = id(advisor_engine).evaluate(ai, now);
+
+          static std::string last_rec_str;
+          static std::string last_sev_str;
+          std::string rec_str = rec.headline + " — " + rec.detail;
+          if (rec.guidance[0]) rec_str += std::string(". ") + rec.guidance;
+          if (rec.snoozed) rec_str += " [snoozed]";
+          const std::string sev_str = cgdn1_advisor::severity_tag(rec.severity);
+          if (rec_str != last_rec_str) {
+            last_rec_str = rec_str;
+            id(advisor_text).publish_state(rec_str);
+          }
+          if (sev_str != last_sev_str) {
+            last_sev_str = sev_str;
+            id(advisor_severity).publish_state(sev_str);
+          }
+
+          // Interactive advisory popup when air quality degrades to ADVISORY/ALERT.
+          const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+          if (id(notify_enabled).state && id(notify_advisories).state && !quiet &&
+              id(advisor_engine).should_popup()) {
+            cgdn1_notify::Message m;
+            m.id = "advisory";
+            m.urgent = rec.severity == cgdn1_advisor::Severity::ALERT;
+            m.title = rec.headline;
+            m.text = rec.detail;
+            const int ttl = (int) lroundf(id(notify_default_ttl).state);
+            m.timeout_s = ttl > 0 ? ttl : 20;
+            m.wake = id(notify_wake).state;
+            m.labels[cgdn1_notify::TAP_LEFT] = "Snooze 30m";
+            m.labels[cgdn1_notify::TAP_RIGHT] = "Dismiss";
+            if (id(notify_q).push(std::move(m))) {
+              id(advisor_engine).mark_popped();
+              id(notify_sync).execute();
+            }
+          }
+
+  # Multi-mode RGB LED arbiter (single owner of GPIO25/21/19 LEDC pins)
+  - id: led_refresh
+    then:
+      - lambda: |-
+          using namespace cgdn1_led;
+          ControllerInputs ci;
+          auto &in = ci.auto_in;
+          in.enabled = true;
+          in.powering_off = id(boot).powering_off();
+          in.display_on = id(oled).is_on();
+          in.test_pattern = id(oled).get_test_pattern() != cgdn1_display::TEST_PATTERN_OFF;
+          in.ota = id(led_ota);
+          in.sensor = id(led_shown);
+          switch (in.sensor) {
+            case SENSOR_PM1: in.value = id(pm1).state; break;
+            case SENSOR_PM25: in.value = id(pm25).state; break;
+            case SENSOR_PM10: in.value = id(pm10).state; break;
+            case SENSOR_CO2: in.value = id(co2).state; break;
+            case SENSOR_TEMP: in.value = id(temp_comp).state; break;
+            case SENSOR_HUMI: in.value = id(rh_comp).state; break;
+            default: break;
+          }
+          in.warming_up = millis() < cgdn1_display::LOADING_MAX_MS;
+          in.standard = static_cast<PmStandard>(id(led_pm_standard).active_index().value_or(0));
+
+          const size_t mode_idx = id(led_mode).active_index().value_or(0);
+          ci.mode = mode_idx == 1 ? LedMode::MANUAL : (mode_idx == 2 ? LedMode::OFF : LedMode::AUTO_AQI);
+          const float ab = id(led_auto_brightness).state;
+          ci.auto_brightness = std::isnan(ab) ? 1.0f : (ab / 100.0f);
+
+          ci.manual.on = id(manual_led).current_values.is_on();
+          ci.manual.r = id(led_manual_r);
+          ci.manual.g = id(led_manual_g);
+          ci.manual.b = id(led_manual_b);
+
+          const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+          ci.notify_pulse = id(notify_q).active() && id(notify_led_pulse).state && !quiet;
+          ci.notify_urgent = ci.notify_pulse && id(notify_q).current().urgent;
+          ci.tick_ms = millis();
+
+          const FloatRgb out = id(led_ctrl).tick(ci);
+          id(led_r).set_level(out.r);
+          id(led_g).set_level(out.g);
+          id(led_b).set_level(out.b);
+
+# --- Numbers (6 restored in NVS; co2_cal_target RAM-only) ----------------------------------
+number:
+  - platform: template
+    id: tc_temp_offset
+    name: "Temperature offset"
+    entity_category: config
+    unit_of_measurement: "°C"
+    min_value: -10
+    max_value: 10
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 10
+  - platform: template
+    id: tc_rh_offset
+    name: "Humidity offset"
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: -20
+    max_value: 20
+    step: 0.1
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 15
+  - platform: template
+    id: co2_cal_target
+    name: "CO2 calibration target"
+    icon: mdi:molecule-co2
+    entity_category: config
+    unit_of_measurement: "ppm"
+    min_value: 400
+    max_value: 2000
+    step: 10
+    initial_value: 400
+    optimistic: true
+    restore_value: false
+    mode: box
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 25
+  - platform: template
+    id: display_level
+    name: "Display brightness"
+    icon: mdi:brightness-6
+    entity_category: config
+    min_value: 1
+    max_value: 6
+    step: 1
+    initial_value: 6
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 20
+    on_value:
+      - lambda: |-
+          id(oled_eff_brightness) = -1.0f;
+          id(oled_protect).note_user_activity(millis());
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: led_auto_brightness
+    name: "Auto LED brightness"
+    icon: mdi:brightness-percent
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 100
+    step: 5
+    initial_value: 100
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: grp_led
+      sorting_weight: 30
+  - platform: template
+    id: battery_auto_off_min
+    name: "Battery auto-off timeout"
+    icon: mdi:battery-clock
+    entity_category: config
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 120
+    step: 5
+    initial_value: 0
+    optimistic: true
+    restore_value: true
+    mode: box
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 60
+  - platform: template
+    id: notify_default_ttl
+    name: "Notification duration"
+    icon: mdi:timer-outline
+    entity_category: config
+    unit_of_measurement: "s"
+    min_value: 5
+    max_value: 120
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 70
+  - platform: template
+    id: advisor_pm25_elevated
+    name: "PM2.5 elevated threshold"
+    icon: mdi:blur
+    entity_category: config
+    unit_of_measurement: "µg/m³"
+    min_value: 15
+    max_value: 50
+    step: 5
+    initial_value: 25
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 5
+  - platform: template
+    id: advisor_co2_high
+    name: "CO2 advisory threshold"
+    icon: mdi:molecule-co2
+    entity_category: config
+    unit_of_measurement: "ppm"
+    min_value: 800
+    max_value: 1400
+    step: 50
+    initial_value: 1000
+    optimistic: true
+    restore_value: true
+    mode: slider
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 8
+  - platform: template
+    id: oled_shift_sec
+    name: "OLED shift interval"
+    icon: mdi:arrow-all
+    entity_category: config
+    unit_of_measurement: "s"
+    min_value: 10
+    max_value: 60
+    step: 5
+    initial_value: 20
+    optimistic: true
+    restore_value: false
+    mode: slider
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 23
+    on_value:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = std::clamp(lroundf(x), 10L, 60L);
+          if (!id(ui_prefs_ready) || p.shift_interval_s == value) return;
+          p.shift_interval_s = value;
+          id(ui_prefs).update(p, millis());
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: oled_dim_pct
+    name: "OLED dimmed brightness"
+    icon: mdi:brightness-5
+    entity_category: config
+    unit_of_measurement: "%"
+    min_value: 10
+    max_value: 60
+    step: 5
+    initial_value: 25
+    optimistic: true
+    restore_value: false
+    mode: slider
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 24
+    on_value:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = std::clamp(lroundf(x), 10L, 60L);
+          if (!id(ui_prefs_ready) || p.dim_ratio_pct == value) return;
+          p.dim_ratio_pct = value;
+          id(ui_prefs).update(p, millis());
+          id(oled_eff_brightness) = -1.0f;
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: oled_dim_min
+    name: "OLED dim after"
+    icon: mdi:brightness-4
+    entity_category: config
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 30
+    step: 1
+    initial_value: 2
+    optimistic: true
+    restore_value: false
+    mode: box
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 25
+    on_value:
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: oled_sleep_min
+    name: "OLED sleep after"
+    icon: mdi:monitor-off
+    entity_category: config
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 60
+    step: 1
+    initial_value: 15
+    optimistic: true
+    restore_value: false
+    mode: box
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 26
+    on_value:
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: nav_return_min
+    name: "Auto-return to home page"
+    icon: mdi:home-clock-outline
+    entity_category: config
+    unit_of_measurement: "min"
+    min_value: 0
+    max_value: 15
+    step: 1
+    initial_value: 2
+    optimistic: true
+    restore_value: false
+    mode: box
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 18
+    on_value:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = std::clamp(lroundf(x), 0L, 15L);
+          if (!id(ui_prefs_ready) || p.home_return_min == value) return;
+          p.home_return_min = value;
+          id(ui_prefs).update(p, millis());
+      - script.execute: oled_protect_sync
+  - platform: template
+    id: oled_rotate_sec
+    name: "OLED rotation interval"
+    icon: mdi:timer-cog-outline
+    entity_category: config
+    unit_of_measurement: "s"
+    min_value: 15
+    max_value: 300
+    step: 15
+    initial_value: 60
+    optimistic: true
+    restore_value: false
+    mode: box
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 28
+    on_value:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = std::clamp(lroundf(x), 15L, 300L);
+          if (!id(ui_prefs_ready) || p.rotate_interval_s == value) return;
+          p.rotate_interval_s = value;
+          id(ui_prefs).update(p, millis());
+      - script.execute: oled_protect_sync
+
+# --- RGB LED Hardware Outputs & Independent Manual RGB Light -------------------------------
+output:
+  - platform: ledc
+    id: led_r
+    pin: GPIO25
+    frequency: 5000Hz
+  - platform: ledc
+    id: led_g
+    pin: GPIO21
+    frequency: 5000Hz
+  - platform: ledc
+    id: led_b
+    pin: GPIO19
+    frequency: 5000Hz
+  - platform: template
+    id: manual_out_r
+    type: float
+    write_action:
+      - lambda: 'id(led_manual_r) = state;'
+  - platform: template
+    id: manual_out_g
+    type: float
+    write_action:
+      - lambda: 'id(led_manual_g) = state;'
+  - platform: template
+    id: manual_out_b
+    type: float
+    write_action:
+      - lambda: 'id(led_manual_b) = state;'
+
+light:
+  - platform: rgb
+    id: manual_led
+    name: "Status LED (Manual)"
+    red: manual_out_r
+    green: manual_out_g
+    blue: manual_out_b
+    restore_mode: RESTORE_DEFAULT_OFF
+    default_transition_length: 0s
+    web_server:
+      sorting_group_id: grp_led
+      sorting_weight: 20
+    on_turn_on:
+      - lambda: |-
+          if (millis() > 15000 && id(led_mode).active_index().value_or(0) != 1) {
+            auto call = id(led_mode).make_call();
+            call.set_option("Manual");
+            call.perform();
+          }
+
+# --- Selects (3 restored in NVS) -----------------------------------------------------------
+select:
+  - platform: template
+    id: hc_model
+    name: "Heat model"
+    icon: mdi:thermometer-lines
+    entity_category: config
+    options: ["Stock", "Measured"]
+    initial_option: "Measured"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: grp_cal
+      sorting_weight: 20
+
+  - platform: template
+    id: led_pm_standard
+    name: "PM LED scale"
+    icon: mdi:air-filter
+    entity_category: config
+    options: ["China", "US", "EU", "India (CPCB-inspired)"]
+    initial_option: "China"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: grp_led
+      sorting_weight: 40
+
+  - platform: template
+    id: led_mode
+    name: "LED mode"
+    icon: mdi:led-variant-on
+    entity_category: config
+    options: ["Auto AQI", "Manual", "Off"]
+    initial_option: "Auto AQI"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: grp_led
+      sorting_weight: 10
+
+  - platform: template
+    id: clock_format
+    name: "Clock time format"
+    icon: mdi:clock-outline
+    entity_category: config
+    options: ["12-hour (AM/PM)", "24-hour"]
+    initial_option: "12-hour (AM/PM)"
+    optimistic: true
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 14
+    on_value:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = i == 1;
+          if (!id(ui_prefs_ready) || p.clock_24h == value) return;
+          p.clock_24h = value;
+          id(ui_prefs).update(p, millis());
+          if (id(oled).is_on()) id(oled).update();
+
+  - platform: template
+    id: clock_style
+    name: "Clock style"
+    options: ["Weather", "Classic", "Minimal", "Air quality"]
+    initial_option: "Weather"
+    optimistic: false
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 15
+    set_action:
+      - lambda: |-
+          using namespace cgdn1_display;
+          auto p = id(ui_prefs).settings();
+          for (int n = 0; n < 4; ++n) {
+            if (x == CLOCK_STYLE_NAMES[n]) {
+              set_style_defaults(p, n);
+              id(ui_prefs).update(p, millis());
+              id(clock_style).publish_state(x);
+              if (id(oled).is_on()) id(oled).update();
+              return;
+            }
+          }
+
+  - platform: template
+    id: nav_home_page
+    name: "Default home page"
+    icon: mdi:home-outline
+    entity_category: config
+    options: ["Clock", "Air Assistant", "PM1.0", "PM2.5", "PM10", "CO2", "Temperature", "Humidity", "Info", "Forecast", "Downloads", "NAS Storage", "Backups", "Network"]
+    initial_option: "Clock"
+    optimistic: false
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 16
+    set_action:
+      - lambda: |-
+          using namespace cgdn1_display;
+          auto p = id(ui_prefs).settings();
+          const auto layout = visible_pages(p);
+          for (const auto page : p.order) {
+            if (x == PAGE_NAMES[page] && layout.index_of(page) >= 0) {
+              p.home_page = page;
+              id(ui_prefs).update(p, millis());
+              id(apply_page_layout).execute(-1);
+              return;
+            }
+          }
+
+  - platform: template
+    id: nav_page_set
+    name: "Apply OLED page preset"
+    icon: mdi:view-carousel-outline
+    entity_category: config
+    options: ["Choose a preset", "All pages", "Core pages", "Without forecast", "Essentials", "Compact", "Minimal"]
+    initial_option: "Choose a preset"
+    optimistic: false
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 19
+    set_action:
+      - lambda: |-
+          using namespace cgdn1_display;
+          auto p = id(ui_prefs).settings();
+          for (const auto mask : {PAGE_MASK_ALL, PAGE_MASK_ESSENTIAL, PAGE_MASK_COMPACT, PAGE_MASK_MINIMAL, ALL_PAGES_V2, ALL_PAGES_V4}) {
+            if (x == page_preset_label(mask)) {
+              p.page_mask = mask | (1u << p.home_page);
+              p.rotation_mask &= p.page_mask;
+              id(ui_prefs).update(p, millis());
+              id(apply_page_layout).execute(-1);
+              return;
+            }
+          }
+
+  - platform: template
+    id: oled_protect_mode
+    name: "OLED protection"
+    icon: mdi:shield-sun-outline
+    entity_category: config
+    options: ["Balanced", "Maximum Protection", "Always-on"]
+    initial_option: "Balanced"
+    optimistic: true
+    restore_value: true
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 22
+    on_value:
+      - lambda: |-
+          using namespace cgdn1_display;
+          if (!id(ui_prefs_ready)) return;
+          const ProtectionMode pm = i == 1 ? ProtectionMode::MAX_PROTECTION
+                                  : (i == 2 ? ProtectionMode::ALWAYS_ON : ProtectionMode::BALANCED);
+          const auto cfg = preset_config(pm);
+          auto p = id(ui_prefs).settings();
+          p.shift_interval_s = (uint8_t) (cfg.shift_interval_ms / 1000u);
+          p.dim_ratio_pct = (uint8_t) lroundf(cfg.dim_ratio_pct);
+          id(ui_prefs).update(p, millis());
+          id(oled_preset_applied) = true;
+          id(oled_shift_sec).publish_state((float) p.shift_interval_s);
+          id(oled_dim_pct).publish_state((float) p.dim_ratio_pct);
+          id(oled_dim_min).publish_state((float) (cfg.dim_after_ms / 60000u));
+          id(oled_sleep_min).publish_state((float) (cfg.sleep_after_ms / 60000u));
+          id(oled_eff_brightness) = -1.0f;
+      - script.execute: oled_protect_sync
+
+  - platform: template
+    id: display_test_pattern
+    name: "OLED test (2 min)"
+    icon: mdi:test-tube
+    entity_category: diagnostic
+    options: ["off", "orientation", "checkerboard", "white"]
+    initial_option: "off"
+    optimistic: true
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 70
+    set_action:
+      - lambda: id(oled).set_test_pattern(x.c_str());
+
+# --- Night Mode Schedule (2 restored in NVS) -----------------------------------------------
+datetime:
+  - platform: template
+    id: night_start
+    type: time
+    name: "Night mode start"
+    icon: mdi:weather-night
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "22:00:00"
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 40
+  - platform: template
+    id: night_end
+    type: time
+    name: "Night mode end"
+    icon: mdi:weather-sunny
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_value: "07:00:00"
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 45
+
+# --- Switches (6 restored in NVS; display_switch non-restored) -----------------------------
+switch:
+  - platform: template
+    id: night_switch
+    name: "Night mode"
+    icon: mdi:weather-night
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 30
+
+  - platform: template
+    id: display_switch
+    name: "Display"
+    icon: mdi:monitor
+    restore_mode: DISABLED
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 10
+    lambda: return id(oled).is_on();
+    turn_on_action:
+      - lambda: |-
+          id(oled_protect).set_manual_off(false, millis());
+          id(oled).turn_on();
+      - script.execute: oled_protect_sync
+    turn_off_action:
+      - lambda: |-
+          id(oled_protect).set_manual_off(true, millis());
+          id(oled).turn_off();
+      - script.execute: oled_protect_sync
+
+  - platform: template
+    id: oled_auto_rotate
+    name: "OLED auto-rotate"
+    icon: mdi:autorenew
+    entity_category: config
+    optimistic: true
+    restore_mode: DISABLED
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 27
+    on_turn_on:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = 1;
+          if (!id(ui_prefs_ready) || p.auto_rotate == value) return;
+          p.auto_rotate = value;
+          id(ui_prefs).update(p, millis());
+      - script.execute: oled_protect_sync
+    on_turn_off:
+      - lambda: |-
+          auto p = id(ui_prefs).settings();
+          const auto value = 0;
+          if (!id(ui_prefs_ready) || p.auto_rotate == value) return;
+          p.auto_rotate = value;
+          id(ui_prefs).update(p, millis());
+      - script.execute: oled_protect_sync
+
+  - platform: template
+    id: oled_touch_wake
+    name: "OLED touch-to-wake"
+    icon: mdi:gesture-tap
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_ON
+    turn_on_action:
+      - script.execute: oled_protect_sync
+    turn_off_action:
+      - script.execute: oled_protect_sync
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 29
+
+  - platform: template
+    id: maint_armed
+    name: "Arm maintenance (30s)"
+    icon: mdi:lock-open-alert-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: ALWAYS_OFF
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 75
+    on_turn_on:
+      - text_sensor.template.publish:
+          id: maint_status_text
+          state: "Armed for 30s — calibration, restart & rollback unlocked"
+      - script.execute: maint_arm_timer
+    on_turn_off:
+      - script.stop: maint_arm_timer
+      - text_sensor.template.publish:
+          id: maint_status_text
+          state: "Disarmed (safe)"
+
+  # Configurable notification behaviour (5 restored keys)
+  - platform: template
+    id: notify_enabled
+    name: "Notifications enabled"
+    icon: mdi:bell-outline
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 40
+  - platform: template
+    id: notify_advisories
+    name: "Auto air advisories"
+    icon: mdi:air-purifier
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 45
+  - platform: template
+    id: notify_wake
+    name: "Notify wake display"
+    icon: mdi:monitor-eye
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 50
+  - platform: template
+    id: notify_quiet_night
+    name: "Quiet during night mode"
+    icon: mdi:bell-sleep
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 55
+  - platform: template
+    id: notify_led_pulse
+    name: "Notify LED alert"
+    icon: mdi:led-on
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 60
+
+# --- Text Sensors (Assistant, Trends, Notifications & Diagnostics) -------------------------
+text_sensor:
+  - platform: template
+    id: display_snapshot_state
+    name: "OLED preference snapshot"
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 98
+  - platform: template
+    id: smart_page_state
+    name: "OLED smart page state"
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 98
+  - platform: template
+    id: clock_settings_state
+    name: "OLED clock settings state"
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 98
+  - platform: template
+    id: page_settings_state
+    name: "OLED Page Manager state"
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 98
+  - platform: template
+    id: oled_customization_help
+    name: "OLED customization help"
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 2
+  - platform: template
+    id: advisor_text
+    name: "Room recommendation"
+    icon: mdi:lightbulb-on-outline
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 5
+  - platform: template
+    id: advisor_severity
+    name: "Air status"
+    icon: mdi:shield-check-outline
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 6
+  - platform: template
+    id: co2_trend_text
+    name: "CO2 trend"
+    icon: mdi:trending-up
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 70
+  - platform: template
+    id: pm25_trend_text
+    name: "PM2.5 trend"
+    icon: mdi:trending-up
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 72
+  - platform: template
+    id: temp_trend_text
+    name: "Temperature trend"
+    icon: mdi:thermometer-chevron-up
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 74
+  - platform: template
+    id: humi_trend_text
+    name: "Humidity trend"
+    icon: mdi:water-percent
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_air
+      sorting_weight: 76
+  - platform: template
+    id: last_notify_outcome
+    name: "Last message result"
+    icon: mdi:message-check-outline
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 30
+
+  - platform: template
+    id: oled_status_text
+    name: "OLED protection state"
+    icon: mdi:monitor-shimmer
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_display
+      sorting_weight: 21
+  - platform: template
+    name: "Firmware version"
+    icon: mdi:tag
+    entity_category: diagnostic
+    update_interval: 300s
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 5
+    lambda: return std::string("${fw_version} (ESPHome " ESPHOME_VERSION ")");
+  - platform: template
+    name: "Display panel"
+    icon: mdi:monitor
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return id(oled).variant_summary();
+  - platform: template
+    id: maint_status_text
+    name: "Maintenance status"
+    icon: mdi:shield-lock-outline
+    entity_category: diagnostic
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 74
+  - platform: template
+    name: "Running OTA slot"
+    icon: mdi:memory
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 10
+    lambda: return std::string("v${fw_version} | ") + id(boot).running_slot_summary();
+  - platform: template
+    name: "Alternate OTA slot"
+    icon: mdi:memory
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 12
+    lambda: return id(boot).other_slot_summary();
+  - platform: template
+    name: "NVS diagnostics"
+    icon: mdi:database-check
+    entity_category: diagnostic
+    update_interval: 60s
+    web_server:
+      sorting_group_id: grp_diag
+    lambda: return id(boot).nvs_summary();
+
+# --- Periodic Intervals --------------------------------------------------------------------
+interval:
+  - interval: 100ms
+    then:
+      - script.execute: led_refresh
+  - interval: 100ms
+    then:
+      - lambda: id(notify_q).tick(millis());
+      - script.execute: notify_sync
+  - interval: 20ms
+    then:
+      - lambda: 'if (id(pages).animating()) id(oled).update();'
+  - interval: 60s
+    then:
+      - lambda: |-
+          id(trend_tracker).sample(id(co2).state, id(pm25).state, id(temp_comp).state, id(rh_comp).state);
+          const auto ts = id(trend_tracker).snapshot();
+          auto fmt = [](cgdn1_advisor::TrendDir d, bool rdy, float delta, const char *unit) -> std::string {
+            if (!rdy || std::isnan(delta)) return "Warming";
+            char b[32];
+            snprintf(b, sizeof(b), "%s (%+.1f%s)", cgdn1_advisor::trend_label(d, true), delta, unit);
+            return b;
+          };
+          id(co2_trend_text).publish_state(fmt(ts.co2, ts.co2_ready, ts.co2_delta, " ppm"));
+          id(pm25_trend_text).publish_state(fmt(ts.pm25, ts.pm25_ready, ts.pm25_delta, ""));
+          id(temp_trend_text).publish_state(fmt(ts.temp, ts.temp_ready, ts.temp_delta, "°C"));
+          id(humi_trend_text).publish_state(fmt(ts.humi, ts.humi_ready, ts.humi_delta, "%"));
+  - interval: 10s
+    then:
+      - script.execute: advisor_refresh
+  - interval: 1s
+    then:
+      - lambda: |-
+          // 1. Night mode tick (stock 4.8.5 window logic; repeated notifications do NOT reset user idle)
+          cgdn1_night::Inputs nin;
+          nin.enabled = id(night_switch).state;
+          nin.pages_shown = id(pages).begun();
+          const ESPTime t = id(wall_clock).now();
+          nin.clock_valid = t.is_valid();
+          nin.hour = t.hour;
+          nin.minute = t.minute;
+          nin.start = id(night_start).hour * 60 + id(night_start).minute;
+          nin.end = id(night_end).hour * 60 + id(night_end).minute;
+          nin.display_on = id(oled).is_on();
+          nin.idle_s = id(touch).is_touched() ? 0 : (millis() - id(night_activity_ms)) / 1000;
+          auto &ne = id(night_engine);
+          const bool was_night = ne.active();
+          const cgdn1_night::Action act = ne.tick(nin);
+          if (ne.active() != was_night)
+            ESP_LOGI("night", "%s (%02u:%02u)", ne.active() ? "start" : "end", nin.hour, nin.minute);
+          if (act == cgdn1_night::Action::DISPLAY_ON) {
+            id(oled_protect).note_user_activity(millis());
+          }
+          if (id(ui_prefs_ready)) {
+            id(sync_page_ring).execute(-1);
+            if (!id(led_ota) && !id(boot).powering_off()) id(ui_prefs).tick(millis());
+          }
+          // Centralized OLED longevity arbiter (manages sleep, dim, pixel shift, night, manual-off, OTA)
+          id(oled_protect_sync).execute();
+
+          // 2. Battery-only idle auto-off (disabled by default: battery_auto_off_min == 0)
+          const float auto_off_f = id(battery_auto_off_min).state;
+          cgdn1_battery::AutoOffInputs aoi;
+          aoi.timeout_min = (std::isnan(auto_off_f) || auto_off_f <= 0.0f) ? 0u : (uint32_t) lroundf(auto_off_f);
+          aoi.usb_present = id(usb_power).state;
+          aoi.power_off_armed = id(boot).power_off_armed();
+          aoi.touch_active = id(touch).is_touched();
+          aoi.ota_active = id(led_ota);
+          aoi.idle_ms = millis() - id(battery_idle_ms);
+          if (cgdn1_battery::should_auto_power_off(aoi)) {
+            ESP_LOGI("power", "battery idle auto-off reached (%u min); powering off", (unsigned) aoi.timeout_min);
+            id(boot).power_off_long_press();
+          }
+
+          // 3. Temperature/humidity self-heating compensation (exact 1s step)
+          auto &tc = id(tc_engine);
+          const bool was_ready = tc.ready();
+          tcomp::Inputs in;
+          in.t_raw = id(t_raw).get_raw_state();
+          in.rh_raw = id(rh_raw).get_raw_state();
+          in.usb = id(usb_power).state;
+          in.vbat_mv = id(battery_voltage).state * 1000.0f;
+          in.ichg_ma = id(charge_current).state;
+          in.batt_pct = id(battery_level).state;
+          id(tc_display_on) = id(oled).is_on();
+          // Feed actual effective dimmed brightness into existing measured contrast model (zero calibration changes).
+          in.level = (id(oled_eff_brightness) >= 0.0f) ? (1.0f + id(oled_eff_brightness) / 20.0f) : id(display_level).state;
+          in.ble = false;
+          in.heat.bt_comp = false;
+          auto idx = id(hc_model).active_index();
+          in.measured = !idx.has_value() || *idx == 1;
+          in.bright_target = id(tc_display_on) ? 100 : 0;
+          const float toff = id(tc_temp_offset).state, rhoff = id(tc_rh_offset).state;
+          in.cal.t_off_c100 = std::isnan(toff) ? 0 : (int) lroundf(toff * 100.0f);
+          in.cal.rh_off_d10 = std::isnan(rhoff) ? 0 : (int) lroundf(rhoff * 100.0f);
+          const bool ok = tc.tick(in, id(tc_saved), &id(tc_heat_saved));
+          if (tc.ticks() % 10 == 0 || (ok && !was_ready)) {
+            if (ok) {
+              id(temp_last_ms) = id(t_raw_last_ms);
+              id(humi_last_ms) = id(rh_raw_last_ms);
+              id(temp_comp).publish_state(tc.out().t);
+              id(rh_comp).publish_state(tc.out().rh);
+              id(hc_display_heat).publish_state(tc.display_heat());
+            } else if (!std::isnan(id(temp_comp).state)) {
+              id(temp_comp).publish_state(NAN);
+              id(rh_comp).publish_state(NAN);
+              id(hc_display_heat).publish_state(NAN);
+            }
+          }
+          if (ok && tc.ticks() % 300 == 0) {
+            id(tc_saved) = tc.snapshot();
+            id(tc_heat_saved) = tc.heat_snapshot();
+          }
+
+# --- On-Board OLED (160x128 landscape, verified Panel Variant B 4-bpp @ 8 MHz) -------------
+spi:
+  id: oled_spi
+  interface: hardware
+  clk_pin:
+    number: GPIO5
+    ignore_strapping_warning: true
+  mosi_pin: GPIO4
+
+font:
+  - file: "assets/fonts/RobotoCondensed-900.ttf"
+    id: f_clock
+    size: 46
+    glyphs: '0123456789:.-'
+  - file: "assets/fonts/RobotoCondensed-900.ttf"
+    id: f_text
+    size: 18
+    glyphs: ' !%()+,-./0123456789:=?ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz°µ³'
+  - file: "assets/fonts/RobotoCondensed-900.ttf"
+    id: f_small
+    size: 16
+    glyphs: &ascii_glyphs ' !"#$%&''()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~°µ³'
+  - file: "assets/fonts/RobotoCondensed-700.ttf"
+    id: f_info
+    size: 14
+    glyphs: *ascii_glyphs
+  - file: "assets/fonts/RobotoCondensed-900.ttf"
+    id: f_title
+    size: 18
+    glyphs: *ascii_glyphs
+  - file: "assets/fonts/RobotoCondensed-700.ttf"
+    id: f_msg20
+    size: 20
+    glyphs: *ascii_glyphs
+
+display:
+  - platform: cgdn1_display
+    id: oled
+    cs_pin:
+      number: GPIO15
+      ignore_strapping_warning: true
+    dc_pin:
+      number: GPIO2
+      ignore_strapping_warning: true
+    reset_pin: GPIO22
+    variant: AUTO
+    test_pattern: "off"
+    rotation: 90
+    contrast: 0xD0
+    update_interval: 125ms
+    lambda: |-
+      const int W = it.get_width(), H = it.get_height();
+      const uint32_t now = millis();
+      const bool net = network::is_connected();
+      char buf[48];
+      auto ip4 = [&buf]() -> const char * {
+        for (auto &ip : network::get_ip_addresses())
+          if (ip.is_set() && ip.is_ip4()) return ip.str_to(buf);
+        return "--";
+      };
+
+      // Centralized bounded pixel shift (sx, sy in [-2, +2]) applied to EVERY page, header,
+      // indicator, icon, and notification card within safe 2 px layout margins (zero clipping).
+      const int sx = id(oled_protect).last().shift_x;
+      const int sy = id(oled_protect).last().shift_y;
+      static constexpr int SAFE_MARGIN = 2;
+
+      // ---- Boot splash (until Wi-Fi connected for 3s, max 15s)
+      static uint32_t net_t0 = 0;
+      if (!net) net_t0 = 0; else if (net_t0 == 0) net_t0 = now ? now : 1;
+      if (now < 15000 && (net_t0 == 0 || now - net_t0 < 3000)) {
+        id(led_shown) = cgdn1_led::SENSOR_NONE;
+        it.print(W / 2 + sx, 36 + sy, id(f_text), TextAlign::BASELINE_CENTER, "CGDN1 Assistant");
+        it.print(W / 2 + sx, 56 + sy, id(f_small), TextAlign::BASELINE_CENTER, "v${fw_version}");
+        if (net) {
+          it.print(W / 2 + sx, 88 + sy, id(f_small), TextAlign::BASELINE_CENTER, "Wi-Fi connected");
+          it.print(W / 2 + sx, 110 + sy, id(f_text), TextAlign::BASELINE_CENTER, ip4());
+        } else {
+          it.printf(W / 2 + sx, 88 + sy, id(f_small), TextAlign::BASELINE_CENTER, "starting%.*s", (int) (now / 500 % 4), "...");
+          it.print(W / 2 + sx, 110 + sy, id(f_small), TextAlign::BASELINE_CENTER, "connecting Wi-Fi");
+        }
+        return;
+      }
+
+      // ---- Interactive notification / custom message overlay (bounded inside [2, W-2) x [2, H-2))
+      auto &nq = id(notify_q);
+      nq.tick(now);
+      if (nq.active()) {
+        using namespace cgdn1_notify;
+        nq.shown(now);
+        id(led_shown) = cgdn1_led::SENSOR_NONE;
+        const Message &m = nq.current();
+        auto width_in = [&it](font::Font *f) -> Measure {
+          return [&it, f](const std::string &s) {
+            int x1, y1, w, h;
+            it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+            return w;
+          };
+        };
+        const Measure m_title = width_in(id(f_title)), m_small = width_in(id(f_small));
+        auto fit = [](const std::string &s, int w, const Measure &mw) { return mw(s) <= w ? s : ellipsize(s, w, mw); };
+        constexpr int inset = SAFE_MARGIN + 2;
+        const int inner_w = W - 2 * inset;
+        int top = inset + 1, bottom = H - inset - 4;
+        if (!m.title.empty()) {
+          it.print(W / 2 + sx, top + sy, id(f_title), TextAlign::TOP_CENTER, fit(m.title, inner_w - 4, m_title).c_str());
+          it.horizontal_line(inset + sx, top + 20 + sy, inner_w);
+          top += 23;
+        }
+        const Hints hn = hints(m);
+        if (!hn.empty()) {
+          bottom = H - inset - 22;
+          it.horizontal_line(inset + sx, bottom + sy, inner_w);
+          const int slot = hn.centre.empty() ? inner_w / 2 - 4 : inner_w / 3 - 4, y = bottom + 2;
+          if (!hn.left.empty()) it.print(inset + 2 + sx, y + sy, id(f_small), TextAlign::TOP_LEFT, fit(hn.left, slot, m_small).c_str());
+          if (!hn.centre.empty())
+            it.print(W / 2 + sx, y + sy, id(f_small), TextAlign::TOP_CENTER, fit(hn.centre, slot, m_small).c_str());
+          if (!hn.right.empty())
+            it.print(W - inset - 2 + sx, y + sy, id(f_small), TextAlign::TOP_RIGHT, fit(hn.right, slot, m_small).c_str());
+          bottom -= 2;
+        }
+        const struct { font::Font *f; int pitch; } sizes[] = {
+            {id(f_msg20), 21}, {id(f_info), 15}};
+        std::vector<std::string> lines;
+        font::Font *bf = nullptr;
+        int pitch = 0;
+        for (const auto &sz : sizes) {
+          bool cut = false;
+          lines = wrap(m.text, inner_w - 4, std::max(1, (bottom - top) / sz.pitch), width_in(sz.f), &cut);
+          bf = sz.f;
+          pitch = sz.pitch;
+          if (!cut) break;
+        }
+        int y = top + ((bottom - top) - (int) lines.size() * pitch) / 2;
+        for (const auto &l : lines) {
+          it.print(W / 2 + sx, y + sy, bf, TextAlign::TOP_CENTER, l.c_str());
+          y += pitch;
+        }
+        const int bar = (int) (inner_w * nq.remaining(now) + 0.5f);
+        if (bar > 0) it.filled_rectangle(inset + sx, H - inset - 2 + sy, bar, 2);
+        return;
+      }
+
+      // ---- Main 9-page ring: Clock -> Assistant -> PM1.0 -> PM2.5 -> PM10 -> CO2 -> TEMP -> HUMI -> Info
+      {
+        using namespace cgdn1_display;
+        struct Entry {
+          PageKind kind;
+          float value;
+          cgdn1_led::Sensor led;
+        };
+        const Entry sensor_pg[] = {
+            {PageKind::PM1, id(pm1).state, cgdn1_led::SENSOR_PM1},
+            {PageKind::PM25, id(pm25).state, cgdn1_led::SENSOR_PM25},
+            {PageKind::PM10, id(pm10).state, cgdn1_led::SENSOR_PM10},
+            {PageKind::CO2, id(co2).state, cgdn1_led::SENSOR_CO2},
+            {PageKind::TEMP, id(temp_comp).state, cgdn1_led::SENSOR_TEMP},
+            {PageKind::HUMI, id(rh_comp).state, cgdn1_led::SENSOR_HUMI},
+        };
+        static constexpr int SENSOR_BASE = PM1_PAGE, STEP_MS = 125;
+        const auto &prefs = id(ui_prefs).settings();
+        const auto &layout = id(active_page_layout);
+        if (!id(pages).begun()) {
+          id(pages).begin(layout.size, now, layout.index_of(id(smart_navigation).effective().home_page));
+        }
+        id(pages).update(now);
+        const int shown = layout.ids[id(pages).page()];
+        if (shown >= INFO_PAGE) {
+          id(led_shown) = cgdn1_led::SENSOR_NONE;
+        } else if (shown == CLOCK_PAGE || shown == ASSISTANT_PAGE) {
+          id(led_shown) = cgdn1_led::SENSOR_PM25;
+        } else {
+          id(led_shown) = sensor_pg[shown - SENSOR_BASE].led;
+        }
+
+        const int target = layout.ids[id(pages).target_page()];
+        const int s_tgt = (target >= SENSOR_BASE && target < INFO_PAGE) ? (target - SENSOR_BASE) : 1;
+        // Inset bounce range by SAFE_MARGIN so adding centralized (sx, sy) never clips sensor artwork.
+        const BounceRange bounce = bounce_range(page_ink(make_page(sensor_pg[s_tgt].kind, sensor_pg[s_tgt].value, now)),
+                                               W, H, SAFE_MARGIN);
+        static Bouncer pos;
+        pos.step_range(now, bounce.min_x, bounce.max_x, bounce.min_y, bounce.max_y, STEP_MS,
+                       id(pages).animating() ? BOUNCE_SLIDE_PULL : 0);
+        // Shifted plot callback automatically shifts stock pages AND page indicator dots uniformly.
+        auto plot = [&it, sx, sy](int x, int y) { it.draw_pixel_at(x + sx, y + sy, display::COLOR_ON); };
+
+        auto measure_font = [&it](font::Font *f) {
+          return [&it, f](const std::string &s) -> int {
+            int x1, y1, w, h;
+            it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+            return w;
+          };
+        };
+        auto m_info = measure_font(id(f_info));
+        auto m_title = measure_font(id(f_title));
+
+        for (int i = 0; i < layout.size; ++i) {
+          const int k = layout.ids[i];
+          const int px = id(pages).page_x(i);
+          if (px <= -W || px >= W) continue;
+
+          if (k == CLOCK_PAGE) {
+            // ---- Redesigned Clock Page (12h AM/PM default + 24h option, compact T/RH icons,
+            //      battery hidden on USB, outdoor weather icon/temp hook hidden when stale/unavailable)
+            ESPTime t = id(wall_clock).now();
+            const bool api_fresh = id(outdoor_updated_ms) != 0 && (now - id(outdoor_updated_ms) < 7200000u);
+            float outdoor_temp = api_fresh ? id(outdoor_temp_val) : NAN;
+            float outdoor_pm = api_fresh ? id(outdoor_pm25_val) : NAN;
+            int weather_code = id(outdoor_weather_code);
+            int outdoor_aqi = -1;
+            #ifdef USE_MQTT
+            const auto weather = cgdn1_mqtt::context().weather(t.is_valid() ? t.timestamp : 0);
+            if (weather.ts) {
+              outdoor_temp = weather.temp;
+              weather_code = weather.wmo;
+            }
+            const auto air = cgdn1_mqtt::context().air(t.is_valid() ? t.timestamp : 0);
+            if (air.ts) {
+              outdoor_pm = air.pm25;
+              outdoor_aqi = air.us_aqi;
+            }
+            #endif
+            char date[24] = "";
+            if (t.is_valid()) t.strftime(date, sizeof(date), "%a %d %b");
+            const bool indoor_pm_fresh = id(pm25_last_ms) && now - id(pm25_last_ms) < 180000u;
+            ClockReadings readings;
+            readings.date = date;
+            readings.synced = t.is_valid();
+            readings.usb = id(usb_power).state;
+            readings.hour = t.hour;
+            readings.minute = t.minute;
+            readings.wmo = weather_code;
+            readings.aqi = outdoor_aqi;
+            readings.outdoor = outdoor_temp;
+            readings.temperature = id(temp_comp).state;
+            readings.humidity = id(rh_comp).state;
+            readings.battery = id(battery_level).state;
+            readings.co2 = id(co2).state;
+            readings.indoor_pm = indoor_pm_fresh ? id(pm25).state : NAN;
+            readings.outdoor_pm = outdoor_pm;
+            #ifdef USE_MQTT
+            readings.modeled_weather = weather.ts != 0;
+            readings.modeled_air = air.ts != 0;
+            #endif
+            draw_clock(prefs, readings, SAFE_MARGIN + 2, m_info, measure_font(id(f_clock)),
+                       [&](int x, int y, bool center, bool large, const char *text) {
+                         it.print(px + x + sx, y + sy, large ? id(f_clock) : id(f_info),
+                                  center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT, text);
+                       },
+                       [&](int x, int y) { plot(px + x, y); });
+            continue;
+          }
+
+          if (k == ASSISTANT_PAGE) {
+            // ---- Redesigned Uncluttered Air Assistant Page:
+            //      1. Compact header + severity tag (no divider clutter)
+            //      2. 16x16 contextual icon + single prominent non-truncated recommendation
+            //      3. Single driving sensor reading + 12x12 trend icon (no duplicated 2x2 grid)
+            //      4. Brief secondary context
+            //      5. Contextual touch hint ONLY when an unsnoozed advisory is actionable
+            using namespace cgdn1_advisor;
+            const auto &rec = id(advisor_engine).current();
+            const auto ts = id(trend_tracker).snapshot();
+            const auto hdr = layout_two_col("ASSISTANT", severity_tag(rec.severity), W, SAFE_MARGIN + 2, 6, m_info);
+            it.print(px + hdr.left_x + sx, 16 + sy, id(f_info), TextAlign::TOP_LEFT, hdr.left.c_str());
+            it.print(px + hdr.right_x + sx, 16 + sy, id(f_info), TextAlign::TOP_RIGHT, hdr.right.c_str());
+
+            const auto copy = assistant_copy(rec.code, rec.outdoor_air);
+            draw_ui_icon(rec.snoozed ? UI_ICON_SNOOZE : *copy.icon, px + SAFE_MARGIN + 2, 37, plot);
+            const int hl_x = SAFE_MARGIN + 22;
+            const int hl_max = W - SAFE_MARGIN - 2 - hl_x;
+            auto m_small = measure_font(id(f_small));
+            const bool large_headline = m_title(copy.headline) <= hl_max;
+            const auto headline = fit_text_width(copy.headline, hl_max, large_headline ? m_title : m_small);
+            it.print(px + hl_x + sx, 37 + sy, large_headline ? id(f_title) : id(f_small),
+                     TextAlign::TOP_LEFT, headline.c_str());
+
+            // Primary driving metric + 12x12 trend icon (y=63)
+            char metric[32] = "";
+            const UiIcon *t_icon = nullptr;
+            auto pick_trend = [](TrendDir d, bool ready) -> const UiIcon * {
+              if (!ready) return nullptr;
+              if (d == TrendDir::RISING) return &UI_ICON_TREND_UP;
+              if (d == TrendDir::FALLING) return &UI_ICON_TREND_DOWN;
+              return &UI_ICON_TREND_FLAT;
+            };
+            const bool is_co2 = (rec.code == AdviceCode::CO2_VERY_HIGH || rec.code == AdviceCode::CO2_HIGH || rec.code == AdviceCode::CO2_ELEVATED);
+            const bool is_pm = (rec.code == AdviceCode::PM25_ALERT || rec.code == AdviceCode::PM25_HIGH_PURIFY ||
+                                rec.code == AdviceCode::PM25_HIGH_OPEN_WINDOW || rec.code == AdviceCode::PM25_HIGH_CLOSE_WINDOW ||
+                                rec.code == AdviceCode::PM25_ELEVATED);
+            const bool is_temp = (rec.code == AdviceCode::TEMP_HIGH || rec.code == AdviceCode::TEMP_LOW);
+            const bool is_humi = (rec.code == AdviceCode::HUMI_HIGH || rec.code == AdviceCode::HUMI_LOW);
+
+            if (is_co2 && !std::isnan(id(co2).state)) {
+              snprintf(metric, sizeof(metric), "CO2 %.0f ppm", id(co2).state);
+              t_icon = pick_trend(ts.co2, ts.co2_ready);
+            } else if (is_pm && !std::isnan(id(pm25).state)) {
+              snprintf(metric, sizeof(metric), "%.0f µg/m³", id(pm25).state);
+              t_icon = pick_trend(ts.pm25, ts.pm25_ready);
+            } else if (is_temp && !std::isnan(id(temp_comp).state)) {
+              snprintf(metric, sizeof(metric), "Temp %.1f°C", id(temp_comp).state);
+              t_icon = pick_trend(ts.temp, ts.temp_ready);
+            } else if (is_humi && !std::isnan(id(rh_comp).state)) {
+              snprintf(metric, sizeof(metric), "Humidity %.0f%%", id(rh_comp).state);
+              t_icon = pick_trend(ts.humi, ts.humi_ready);
+            } else if (rec.severity == Severity::GOOD && !std::isnan(id(co2).state) && !std::isnan(id(pm25).state)) {
+              snprintf(metric, sizeof(metric), "CO2 %.0f  PM2.5 %.0f", id(co2).state, id(pm25).state);
+            } else if (!std::isnan(id(pm25).state)) {
+              snprintf(metric, sizeof(metric), "PM2.5 %.0f ug/m3", id(pm25).state);
+              t_icon = pick_trend(ts.pm25, ts.pm25_ready);
+            }
+
+            if (metric[0] != '\0') {
+              const std::string m_fit = fit_text_width(metric, W - 2 * (SAFE_MARGIN + 2) - (t_icon ? 16 : 0), m_small);
+              const int mw = m_small(m_fit);
+              const int total_mw = mw + (t_icon ? 15 : 0);
+              const int mx = std::max(SAFE_MARGIN + 2, (W - total_mw) / 2);
+              it.print(px + mx + sx, 62 + sy, id(f_small), TextAlign::TOP_LEFT, m_fit.c_str());
+              if (t_icon != nullptr)
+                draw_ui_icon(*t_icon, px + mx + mw + 3, 64, plot);
+            }
+
+            // Brief secondary context
+            const std::string sec_txt = copy.detail;
+            it.print(px + W / 2 + sx, 81 + sy, id(f_info), TextAlign::TOP_CENTER, fit_text_width(sec_txt, W - 2 * (SAFE_MARGIN + 2), m_info).c_str());
+
+            #ifdef USE_MQTT
+            const auto wall_time = id(wall_clock).now();
+            const auto air = cgdn1_mqtt::context().air(wall_time.is_valid() ? wall_time.timestamp : 0);
+            if (air.ts && rec.outdoor_air != OutdoorAir::UNKNOWN &&
+                (is_co2 || rec.code == AdviceCode::PM25_HIGH_OPEN_WINDOW ||
+                 rec.code == AdviceCode::PM25_HIGH_CLOSE_WINDOW)) {
+              it.print(px + W / 2 + sx, 95 + sy, id(f_info), TextAlign::TOP_CENTER, "Open-Meteo / CAMS");
+            }
+            #endif
+
+            // Contextual touch hint for actionable advice
+            if (rec.severity >= Severity::NOTICE) {
+              it.print(px + W / 2 + sx, 109 + sy, id(f_info), TextAlign::TOP_CENTER,
+                       assistant_hint(rec.snoozed));
+            }
+            continue;
+          }
+
+          if (k >= SENSOR_BASE && k < INFO_PAGE) {
+            const auto &e = sensor_pg[k - SENSOR_BASE];
+            if (prefs.layouts[k - SENSOR_BASE] == SENSOR_CLASSIC) {
+              draw_page(make_page(e.kind, e.value, now), pos.x + px, pos.y, plot);
+            } else {
+              const uint32_t sample_times[]{id(pm1_last_ms), id(pm25_last_ms), id(pm10_last_ms),
+                                            id(co2_last_ms), id(temp_last_ms), id(humi_last_ms)};
+              const auto stamp = sample_times[k - SENSOR_BASE];
+              const bool fresh = stamp && now - stamp <= sensor_sample_max_age(k - SENSOR_BASE) &&
+                                 std::isfinite(e.value);
+              const auto measure_value = measure_font(id(f_clock));
+              const auto trends = id(trend_tracker).snapshot();
+              const char *trend = nullptr;
+              using cgdn1_advisor::trend_label;
+              if (k == CO2_PAGE && trends.co2_ready) trend = trend_label(trends.co2);
+              if (k == PM25_PAGE && trends.pm25_ready) trend = trend_label(trends.pm25);
+              if (k == TEMP_PAGE && trends.temp_ready) trend = trend_label(trends.temp);
+              if (k == RH_PAGE && trends.humi_ready) trend = trend_label(trends.humi);
+              draw_sensor_layout(k, prefs, e.value, fresh,
+                                 [&](bool large, const std::string &label) {
+                                   return large ? measure_value(label) : m_info(label);
+                                 },
+                                 [&](int y, bool large, const char *label) {
+                                   it.print(px + W / 2 + sx, y + sy, large ? id(f_clock) : id(f_info),
+                                            TextAlign::TOP_CENTER, label);
+                                 }, trend);
+            }
+            continue;
+          }
+
+          if (k == FORECAST_PAGE) {
+            std::array<ForecastRow, 4> rows{};
+            float current = NAN;
+            int wmo = -1, high = 0, low = 0;
+            bool night = false, daily = false;
+            #ifdef USE_MQTT
+            const auto t = id(wall_clock).now();
+            const uint32_t epoch = t.is_valid() ? t.timestamp : 0;
+            const auto forecast = cgdn1_mqtt::context().forecast(epoch);
+            if (forecast) {
+              const auto weather = cgdn1_mqtt::context().weather(epoch);
+              current = weather.temp;
+              wmo = weather.wmo;
+              night = t.hour < 6 || t.hour >= 19;
+              daily = forecast->until > epoch;
+              high = forecast->high;
+              low = forecast->low;
+              size_t available = 0;
+              for (size_t n = 0; n < forecast->hours.size() && available < rows.size(); ++n) {
+                const uint32_t valid = forecast->base + n * 3600u;
+                const auto &period = forecast->hours[n];
+                if (valid <= epoch || period.wmo == 255) continue;
+                auto &row = rows[available++];
+                const auto local = ESPTime::from_epoch_local(valid);
+                snprintf(row.time, sizeof(row.time), "%02u:%02u", (unsigned) local.hour, (unsigned) local.minute);
+                row.temp = period.temp;
+                row.wmo = period.wmo;
+                row.night = period.daylight == 0;
+                row.rain = period.rain == 255 ? -1 : period.rain;
+              }
+            }
+            #endif
+            draw_forecast(rows, current, wmo, night, daily, high, low, m_info,
+                          [&](int x, int y, bool center, const char *text) {
+                            it.print(px + x + sx, y + sy, id(f_info),
+                                     center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT, text);
+                          },
+                          [&](int x, int y) { plot(px + x, y); });
+            continue;
+          }
+
+          if (k >= DOWNLOADS_PAGE && k <= NETWORK_PAGE) {
+            auto infra_print = [&](int x, int y, int align, bool title_font, const char *text) {
+              const auto ta = align == 1 ? TextAlign::TOP_RIGHT
+                            : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
+              it.print(px + x + sx, y + sy, title_font ? id(f_title) : id(f_info), ta, text);
+            };
+            auto infra_plot = [&](int x, int y) { plot(px + x, y); };
+            const auto t = id(wall_clock).now();
+            const uint32_t epoch = t.is_valid() ? t.timestamp : 0;
+            bool mqtt_on = false;
+            #ifdef USE_MQTT
+            auto *broker = ::esphome::mqtt::global_mqtt_client;
+            mqtt_on = broker != nullptr && broker->is_connected();
+            #endif
+            if (k == DOWNLOADS_PAGE) {
+              DownloadsView dv;
+              dv.mqtt_online = mqtt_on;
+              #ifdef USE_MQTT
+              const auto tx = cgdn1_mqtt::context().transmission(epoch);
+              if (tx.ts != 0) {
+                dv.fresh = true;
+                dv.avail = tx.avail;
+                dv.err = static_cast<uint8_t>(tx.err);
+                dv.active = tx.active;
+                dv.queued = tx.queued;
+                dv.failed = tx.failed;
+                dv.down_bps = tx.down_bps;
+                dv.up_bps = tx.up_bps;
+                dv.progress = tx.progress;
+              }
+              #endif
+              draw_downloads_page(dv, m_info, m_title, infra_print, infra_plot);
+            } else if (k == NAS_PAGE) {
+              NasView nv;
+              nv.mqtt_online = mqtt_on;
+              #ifdef USE_MQTT
+              const auto nas = cgdn1_mqtt::context().nas(epoch);
+              if (nas.ts != 0) {
+                nv.fresh = true;
+                nv.mounted = nas.mounted;
+                nv.disk_ok = nas.disk_ok;
+                nv.power = static_cast<uint8_t>(nas.power);
+                nv.smart = static_cast<uint8_t>(nas.smart);
+                nv.used_pct = nas.used_pct;
+                nv.avail_gb = nas.avail_gb;
+                nv.total_gb = nas.total_gb;
+                if (nas.last_smart_ts && epoch >= nas.last_smart_ts) {
+                  nv.has_smart_age = true;
+                  nv.smart_age_s = epoch - nas.last_smart_ts;
+                }
+                if (nas.last_cap_ts && epoch >= nas.last_cap_ts) {
+                  nv.has_cap_age = true;
+                  nv.cap_age_s = epoch - nas.last_cap_ts;
+                }
+              }
+              #endif
+              draw_nas_page(nv, m_info, m_title, infra_print, infra_plot);
+            } else if (k == BACKUP_PAGE) {
+              BackupView bv;
+              bv.mqtt_online = mqtt_on;
+              #ifdef USE_MQTT
+              const auto bkp = cgdn1_mqtt::context().backup(epoch);
+              if (bkp.ts != 0) {
+                bv.fresh = true;
+                bv.state = static_cast<uint8_t>(bkp.state);
+                bv.r_ok = bkp.r_ok;
+                bv.r_total = bkp.r_total;
+                bv.duration_s = bkp.duration_s;
+                const uint32_t ref_ts = bkp.last_success_ts ? bkp.last_success_ts : bkp.last_attempt_ts;
+                if (ref_ts && epoch >= ref_ts) {
+                  bv.has_last_age = true;
+                  bv.last_age_s = epoch - ref_ts;
+                }
+                if (bkp.next_ts > epoch) {
+                  bv.has_next_in = true;
+                  bv.next_in_s = bkp.next_ts - epoch;
+                }
+                std::memcpy(bv.routers, bkp.routers.data(), sizeof(bv.routers));
+              }
+              #endif
+              draw_backup_page(bv, m_info, m_title, infra_print, infra_plot);
+            } else {
+              NetworkView nwv;
+              nwv.mqtt_online = mqtt_on;
+              #ifdef USE_MQTT
+              const auto net_st = cgdn1_mqtt::context().network(epoch);
+              const auto rtr = cgdn1_mqtt::context().routers(epoch);
+              if (net_st.ts != 0 || rtr.ts != 0) {
+                nwv.fresh = true;
+                if (net_st.ts != 0) {
+                  nwv.gw = static_cast<uint8_t>(net_st.gw);
+                  nwv.inet = static_cast<uint8_t>(net_st.inet);
+                  nwv.dns = static_cast<uint8_t>(net_st.dns);
+                  nwv.ts_state = static_cast<uint8_t>(net_st.ts_state);
+                  nwv.ts_online = net_st.ts_online;
+                  nwv.router_mqtt_ok = net_st.mqtt_ok;
+                  nwv.maint = net_st.maint;
+                  nwv.restarted = net_st.restarted;
+                  nwv.svc_down = net_st.svc_down;
+                  nwv.up_s = net_st.up_s;
+                  nwv.load = net_st.load;
+                  nwv.ram_pct = net_st.ram_pct;
+                  nwv.temp_c = net_st.temp_c;
+                  nwv.rx_kbs = net_st.rx_kbs;
+                  nwv.tx_kbs = net_st.tx_kbs;
+                }
+                if (rtr.ts != 0) {
+                  nwv.routers_online = rtr.online;
+                  nwv.routers_total = rtr.total;
+                  nwv.maint = nwv.maint || rtr.maint;
+                  for (size_t ri = 0; ri < 4; ++ri)
+                    nwv.r_state[ri] = static_cast<uint8_t>(rtr.state[ri]);
+                }
+              }
+              #endif
+              draw_network_page(nwv, m_info, m_title, infra_print, infra_plot);
+            }
+            continue;
+          }
+
+          // ---- System Info (title and six measured-width rows)
+          it.print(px + W / 2 + sx, SYSTEM_INFO_TITLE_Y + sy, id(f_small),
+                   TextAlign::TOP_CENTER, "SYSTEM INFO");
+          int row = 0;
+          auto line = [&](const char *left, const char *right = "") {
+            const int y = system_info_row_y(row++);
+            const auto lay = layout_two_col(left ? left : "", right ? right : "", W, SAFE_MARGIN + 2, 6, m_info);
+            if (!lay.left.empty())
+              it.print(px + lay.left_x + sx, y + sy, id(f_info), TextAlign::TOP_LEFT, lay.left.c_str());
+            if (!lay.right.empty())
+              it.print(px + lay.right_x + sx, y + sy, id(f_info), TextAlign::TOP_RIGHT, lay.right.c_str());
+          };
+          char l[48], r[24];
+          line("CGDN1 v${fw_version}", "IDF 5.5");
+          line("ESPHome " ESPHOME_VERSION);
+          auto *wf = wifi::global_wifi_component;
+          if (net) {
+            snprintf(l, sizeof(l), "%s", ip4());
+            snprintf(r, sizeof(r), "%d dBm", (int) wf->wifi_rssi());
+            line(l, r);
+          } else {
+            line("WiFi offline");
+          }
+          format_battery_compact(id(battery_voltage).state, id(battery_level).state, l, sizeof(l));
+          line(l, id(usb_power).state ? "USB" : "BAT");
+          snprintf(l, sizeof(l), "NVS avail %u", (unsigned) id(boot).nvs_available_entries());
+          snprintf(r, sizeof(r), "E:%u W:%u", (unsigned) id(boot).nvs_erase_blocked_count(),
+                   (unsigned) id(boot).nvs_flash_write_blocked_count());
+          line(l, r);
+          format_uptime_compact((uint32_t) (millis_64() / 60000), r, sizeof(r));
+          line("Uptime", r);
+        }
+        if (id(pages).indicator_visible(now)) draw_page_dots(id(pages).page(), layout.size, plot);
+        return;
+      }

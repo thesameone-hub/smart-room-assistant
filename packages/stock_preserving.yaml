@@ -1,0 +1,15 @@
+# Reusable stock-preserving build profile for Qingping Air Monitor Lite (CGDN1).
+#
+# Including this package enforces both compile-time (cgdn1_boot FINAL_VALIDATE_SCHEMA)
+# and link-time (esp_partition_write*/erase_range wrapping) preservation of stock
+# firmware in the inactive OTA slot and stock NVS/factory partitions:
+#  - Disables/forbids ESPHome OTA, browser OTA, captive portal OTA, HA update
+#    entities, factory_reset actions, and flash_log.
+#  - Blocks flash writes/erases to ota_0, ota_1, factory_nvs, nvs_keys, minvs,
+#    and test low (0x3D0000..0x3D2FFF) while permitting otadata (0xD000..0xEFFF)
+#    for slot switching (`boot_other_slot` and `trial_mode`).
+
+cgdn1_boot:
+  id: boot
+  preserve_stock: true
+  flash_log: false

@@ -1,0 +1,15 @@
+{
+  "enabled": false,
+  "latitude": null,
+  "longitude": null,
+  "broker": "broker.example.invalid",
+  "username": null,
+  "password": null,
+  "interval_seconds": 1200,
+  "provider": "open-meteo",
+  "modules": {
+    "weather": true,
+    "aqi": true,
+    "forecast": true
+  }
+}

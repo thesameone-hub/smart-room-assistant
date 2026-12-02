@@ -1,0 +1,16 @@
+[
+  {
+    "path": "RobotoCondensed-700.ttf",
+    "sha256": "35140bfdde80295fbcd04dad086f51688abca96cb8c87529daf781c4462b6e33",
+    "license": "Apache-2.0",
+    "version": "3.008",
+    "copyright": "Copyright 2011 Google Inc. All Rights Reserved."
+  },
+  {
+    "path": "RobotoCondensed-900.ttf",
+    "sha256": "95729fc1ce53fbd5ea47811c9df92c176762868c09a0f3366c76028ce2a06895",
+    "license": "Apache-2.0",
+    "version": "3.008",
+    "copyright": "Copyright 2011 Google Inc. All Rights Reserved."
+  }
+]

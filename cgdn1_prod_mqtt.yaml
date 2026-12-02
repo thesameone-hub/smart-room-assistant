@@ -1,0 +1,7 @@
+# Opt-in production MQTT build, with its own build directory and the same device name.
+packages:
+  production: !include cgdn1_prod.yaml
+  mqtt_foundation: !include packages/prod_mqtt.yaml
+
+esphome:
+  build_path: build/cgdn1-prod-mqtt

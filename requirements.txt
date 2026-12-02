@@ -1,0 +1,4 @@
+esphome==2026.10.2
+paho-mqtt==1.6.1
+pytest==9.2.0
+pyelftools==0.33

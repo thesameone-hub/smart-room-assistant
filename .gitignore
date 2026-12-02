@@ -1,0 +1,26 @@
+/.esphome/
+/secrets.yaml
+/secrets.local.yaml
+/.venv/
+__pycache__/
+*.pyc
+*.bin
+*.crc.bin
+*.elf
+*.map
+/.pytest_cache/
+/.cgdn1_ota_state*.json
+*firmware-archive*/
+*private-backup*/
+deployment_registry.json
+*.key
+*.pem
+
+# Local browser QA and npm artifacts
+/.playwright-cli/
+/.playwright/
+/output/playwright/
+/playwright/.auth/
+/playwright-report/
+/test-results/
+/node_modules/

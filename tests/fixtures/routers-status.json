@@ -1,0 +1,25 @@
+{
+  "now": 1796016600,
+  "routers_status": {
+    "v": 1,
+    "ts": 1796016585,
+    "ttl": 180,
+    "src": "routers",
+    "online": 4,
+    "total": 4,
+    "r1": "ok",
+    "r2": "ok",
+    "r3": "ok",
+    "r4": "ok",
+    "r1_ms": 1,
+    "r2_ms": 2,
+    "r3_ms": 0,
+    "r4_ms": 2,
+    "r1_f": 0,
+    "r2_f": 0,
+    "r3_f": 0,
+    "r4_f": 0,
+    "maint": false,
+    "err": null
+  }
+}

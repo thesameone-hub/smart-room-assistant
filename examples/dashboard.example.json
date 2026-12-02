@@ -1,0 +1,24 @@
+{
+  "dashboard": {
+    "username": null,
+    "password": null,
+    "bind": "127.0.0.1",
+    "port": 8768,
+    "base_url": null,
+    "tls_cert": null,
+    "tls_key": null
+  },
+  "mqtt": {
+    "broker": "broker.example.invalid",
+    "port": 1883,
+    "username": null,
+    "password": null,
+    "device_namespace": "sra/example-device"
+  },
+  "modules": {
+    "weather": false,
+    "aqi": false,
+    "forecast": false,
+    "infrastructure": false
+  }
+}

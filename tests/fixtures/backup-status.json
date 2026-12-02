@@ -1,0 +1,45 @@
+{
+  "running_fresh": {
+    "state": "running",
+    "started_ts": 1796009400,
+    "pid": 12345
+  },
+  "running_stale": {
+    "state": "running",
+    "started_ts": 1796005000,
+    "pid": 12345
+  },
+  "completed_ok": {
+    "state": "completed",
+    "started_ts": 1796009400,
+    "finished_ts": 1796009424,
+    "duration_s": 24,
+    "last_success_ts": 1796009424,
+    "r_ok": 4,
+    "r_total": 4,
+    "routers": "r1:ok,r2:ok,r3:ok,r4:ok",
+    "reason": "ok"
+  },
+  "failed_partial": {
+    "state": "failed",
+    "started_ts": 1796009400,
+    "finished_ts": 1796009430,
+    "duration_s": 30,
+    "last_success_ts": 1795404620,
+    "r_ok": 3,
+    "r_total": 4,
+    "routers": "r1:ok,r2:fail,r3:ok,r4:ok",
+    "reason": "router_failed"
+  },
+  "failed_unmounted": {
+    "state": "failed",
+    "started_ts": 1796009400,
+    "finished_ts": 1796009401,
+    "duration_s": 1,
+    "last_success_ts": 1795404620,
+    "r_ok": 0,
+    "r_total": 4,
+    "routers": "r1:skip,r2:skip,r3:skip,r4:skip",
+    "reason": "mount_unavailable"
+  }
+}

@@ -1,0 +1,19 @@
+name: Feature request
+description: Propose a focused improvement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: User problem and intended behavior
+    validations:
+      required: true
+  - type: textarea
+    id: dependencies
+    attributes:
+      label: Dependencies and failure behavior
+      description: "Explain any optional broker, host, internet or hardware requirement. Keep personal infrastructure details out."
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance and compatibility
+      description: "Consider memory, persistence, offline use and supported profiles."

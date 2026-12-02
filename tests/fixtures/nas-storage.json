@@ -1,0 +1,17 @@
+{
+  "proc_mounts_mounted": "rootfs / rootfs rw 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n/dev/sda1 /mnt/fixture-nas ext4 rw,relatime 0 0\n",
+  "proc_mounts_sdb1": "rootfs / rootfs rw 0 0\n/dev/sdb1 /mnt/fixture-nas ext4 rw,relatime 0 0\n",
+  "proc_mounts_unmounted": "rootfs / rootfs rw 0 0\ntmpfs /tmp tmpfs rw,nosuid,nodev,relatime 0 0\n",
+  "smart_passed": "smartctl 7.5 2025-04-30 r5714 [aarch64-linux-6.18.60]\n=== START OF READ SMART DATA SECTION ===\nSMART overall-health self-assessment test result: PASSED\n",
+  "smart_standby": "smartctl 7.5 2025-04-30 r5714 [aarch64-linux-6.18.60]\nDevice is in STANDBY mode, exit(3)\n",
+  "smart_unsupported_power": "smartctl 7.5 2025-04-30 r5714 [aarch64-linux-6.18.60]\nCHECK POWER MODE not implemented, exit(5)\n",
+  "smart_perm_denied": "Smartctl open device: /dev/sda failed: Permission denied\n",
+  "smart_disconnected": "Smartctl open device: /dev/sda failed: No such device or address\n",
+  "smart_unknown_bridge": "/dev/sda: Unknown USB bridge [0x1058:0x2620 (0x1023)]\nPlease specify device type with the -d option.\n",
+  "smart_failed": "smartctl 7.5 2025-04-30 r5714 [aarch64-linux-6.18.60]\n=== START OF READ SMART DATA SECTION ===\nSMART overall-health self-assessment test result: FAILED!\nDrive failure expected in less than 24 hours. SAVE ALL DATA.\n",
+  "df_healthy": "Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/sda1            1921802496 807157048 1114645448      42% /mnt/fixture-nas\n",
+  "df_warn": "Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/sda1            1921802496 1671968171 249834325      87% /mnt/fixture-nas\n",
+  "df_crit": "Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/sda1            1921802496 1844930396 76872100      96% /mnt/fixture-nas\n",
+  "df_hysteresis_hold": "Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/sda1            1921802496 1595096071 326706425      83% /mnt/fixture-nas\n",
+  "df_hysteresis_clear": "Filesystem           1024-blocks    Used Available Capacity Mounted on\n/dev/sda1            1921802496 1499005946 422796550      78% /mnt/fixture-nas\n"
+}

@@ -1,0 +1,57 @@
+{
+  "enabled": false,
+  "broker": "broker.example.invalid",
+  "port": 1883,
+  "username": null,
+  "password": null,
+  "targets": [],
+  "services": [],
+  "mounts": [],
+  "maintenance_windows": [],
+  "modules": {
+    "transmission": false,
+    "nas": false,
+    "backup": false,
+    "network": false
+  },
+  "collectors": {
+    "transmission": {
+      "rpc_host": "127.0.0.1",
+      "rpc_port": 9091,
+      "rpc_path": "/transmission/rpc",
+      "rpc_username": "replace-with-rpc-user",
+      "rpc_password": "replace-with-separate-rpc-password",
+      "status_topic": "home/infra/transmission/status",
+      "event_topic": "home/infra/transmission/event",
+      "notify_topic": "cgdn1/notify/push"
+    },
+    "nas": {
+      "mount_point": "",
+      "expected_vendor": "",
+      "expected_model": "",
+      "smart_type": "sat",
+      "status_topic": "home/infra/nas/status",
+      "event_topic": "home/infra/nas/event",
+      "notify_topic": "cgdn1/notify/push"
+    },
+    "backup": {
+      "run_marker_path": "",
+      "last_run_marker_path": "",
+      "schedule_dow": null,
+      "schedule_hour": null,
+      "schedule_minute": null,
+      "tz_offset_s": 0,
+      "status_topic": "home/infra/backup/status",
+      "event_topic": "home/infra/backup/event",
+      "notify_topic": "cgdn1/notify/push"
+    },
+    "network": {
+      "targets": [],
+      "probes": {},
+      "network_topic": "home/infra/network/status",
+      "routers_topic": "home/infra/routers/status",
+      "event_topic": "home/infra/network/event",
+      "notify_topic": "cgdn1/notify/push"
+    }
+  }
+}

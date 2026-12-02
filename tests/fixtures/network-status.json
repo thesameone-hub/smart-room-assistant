@@ -1,0 +1,27 @@
+{
+  "now": 1796016600,
+  "network_status": {
+    "v": 1,
+    "ts": 1796016585,
+    "ttl": 180,
+    "src": "net",
+    "gw": "ok",
+    "inet": "ok",
+    "dns": "ok",
+    "ts_state": "running",
+    "ts_online": true,
+    "mqtt": "ok",
+    "up_s": 43210,
+    "load": 0.42,
+    "ram_pct": 54,
+    "ram_mb": 214,
+    "temp_c": 61,
+    "rx_kbs": 128.4,
+    "tx_kbs": 24.1,
+    "iface": "br-lan",
+    "maint": false,
+    "restarted": false,
+    "svc_down": 0,
+    "err": null
+  }
+}
