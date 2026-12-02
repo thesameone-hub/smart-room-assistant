@@ -28,9 +28,15 @@ jobs:
           python-version: '3.12'
       - name: Install locked build and test tools
         run: |
-          python -m pip install --no-deps -r requirements-lock.txt
+          python -m venv .venv
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m pip check
+          $SraScripts = Join-Path $PWD.Path '.venv\Scripts'
+          $SraPython = Join-Path $SraScripts 'python.exe'
+          & $SraPython -m pip install --no-deps -r requirements-lock.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $SraPython -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_PATH -Value $SraScripts -Encoding utf8
       - name: Write synthetic build credentials
         run: |
           $FixtureText=@'
