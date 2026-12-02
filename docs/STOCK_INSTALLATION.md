@@ -1,6 +1,8 @@
-# Smallest lawful stock installation route
+# Installing from factory firmware
 
-The goal is stock-owner usability without publishing the unresolved local BLE provisioner/token. This targeted check examined upstream installation documentation; it did not repeat license history or test hardware.
+A first installation from Qingping firmware into Smart Room Assistant is still being qualified. The current update guide is for monitors that already run compatible ESPHome firmware. If you have a stock monitor, check the [hardware matrix](HARDWARE_COMPATIBILITY.md) and try the [browser demo](../README.md#try-the-dashboard-without-a-device) while the stock route is tested.
+
+## Candidate routes and evidence
 
 | Route | Evidence and limits | Recommendation |
 |---|---|---|

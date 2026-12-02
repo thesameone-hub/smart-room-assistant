@@ -173,14 +173,15 @@ In the project’s **simulated** power-interruption tests, 1 of 20 transitions t
 
 ## Roadmap
 
-| Stage | Work |
+| Stage | What to expect |
 | --- | --- |
-| **Available in the V0.4 source preview** | Original OLED graphics, Standalone firmware, Connected dashboard and weather/AQI, and optional experimental infrastructure adapters. The preview export passed builds for both production profiles, the Trial compile, 463 selected tests, and desktop and mobile dashboard fixture checks. |
-| **Validate on more hardware** | Check display readability, touch, sleep, LED behavior, and recovery on physical devices. Qualify a first-time stock installation for a clearly identified hardware and firmware combination. |
-| **Broaden integration coverage** | Verify OpenWrt behavior and infrastructure events on live setups. Improve adapter, host, and multi-device coverage. |
-| **V0.5 direction** | Develop predictive room advice and measure whether suggested actions help, with tests for resource use and uncertainty. |
+| **V0.4 source preview** | Standalone, the optional Connected dashboard and weather/AQI, and experimental infrastructure collectors. The export passed both production builds, the Trial compile, 463 selected tests, and dashboard fixture checks on desktop and mobile. |
+| **Physical-device validation** | Record OLED, touch, dim/sleep, LED, settings, update, and recovery behavior on identified hardware. |
+| **V0.5 development preview** | Test short-horizon warnings, outdoor-aware ventilation guidance, and manual action tracking before a public source preview. |
+| **First installation from factory firmware** | Document a complete stock-to-project installation and subsequent update for a specific hardware and firmware combination. |
+| **Later coverage** | Verify more adapters, host environments, hardware combinations, and multi-device setups. |
 
-These are development goals without promised dates. See the [project roadmap](ROADMAP.md).
+The [full roadmap](ROADMAP.md) lists the checks needed for each milestone.
 
 ## Get help or contribute
 
