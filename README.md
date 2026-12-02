@@ -4,7 +4,33 @@ Turn a **Qingping Air Monitor Lite (CGDN1)** into a local-first room monitor. Th
 
 > **V0.4 developer preview.** This repository contains source code. You build the firmware on your computer. If you’re new to ESPHome or your monitor still runs Qingping’s original firmware, start with the dashboard demo below. A first-time installation from stock into Smart Room Assistant hasn’t been qualified.
 
-[Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap)
+[On the device](#on-the-device) · [Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap)
+
+## On the device
+
+These photos show the OLED on a Qingping Air Monitor Lite running the **V0.5.0 development build**.
+
+![Qingping Air Monitor Lite showing the clock, indoor conditions, and PM2.5 comparison](docs/images/device/clock.jpg)
+
+**Clock.** See the time, indoor temperature and humidity, battery level, and an indoor/outdoor PM2.5 comparison.
+
+<details>
+<summary>More OLED photos</summary>
+
+| Page | What it shows |
+| --- | --- |
+| [Air Assistant](docs/images/device/air-assistant.jpg) | An example of an on-device PM2.5 advisory |
+| [Weather forecast](docs/images/device/forecast.jpg) | The next four hours of modeled weather |
+| [Outlook](docs/images/device/outlook.jpg) | The current CO₂ trend and threshold outlook |
+| [Ventilation](docs/images/device/ventilation.jpg) · [Second capture](docs/images/device/ventilation-compact.jpg) | Indoor readings alongside modeled outdoor particulate levels |
+| [Action tracker](docs/images/device/action.jpg) | The idle screen for manual ventilation or purifier tracking |
+| [Notification](docs/images/device/notification.jpg) | A custom message on the device |
+| [Downloads](docs/images/device/downloads.jpg) | Optional download activity |
+| [NAS storage](docs/images/device/nas-storage.jpg) | Optional storage usage and health |
+| [Backups](docs/images/device/backups.jpg) | Optional backup status |
+| [Network](docs/images/device/network.jpg) | Optional local network health |
+
+</details>
 
 ## Dashboard preview
 
