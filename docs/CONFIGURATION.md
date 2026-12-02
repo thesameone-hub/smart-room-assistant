@@ -1,11 +1,26 @@
-# Configuration
+# Configuration reference
 
-Keep secrets and all deployment configs local/outside Git. Start from the reviewed examples; null/placeholder credentials and coordinates are deliberately invalid until supplied. Generate unique API encryption, OTA/AP and embedded Web credentials. Standalone requires no broker secrets. Default timezone is UTC, locally configurable.
+Choose the [firmware profile](FEATURE_PROFILES.md) first. Copy [secrets.example.yaml](../secrets.example.yaml) to `secrets.yaml` beside the firmware YAML. Keep that file and built firmware private. Dashboard, weather, and infrastructure JSON files belong outside the source tree.
 
-Connected config enables broker, device namespace, dashboard and provider modules individually. Never reuse dashboard/broker admin credentials. Default dashboard bind is loopback/authenticated; network exposure requires configured local TLS. No wildcard CORS or direct browser MQTT credentials. Page Manager/dashboard URL is configurable.
+## Firmware
 
-Weather/AQI coordinates are opt-in external publisher config and sent to the provider; do not log query URLs. Infrastructure inventory defaults empty, collectors disabled, no prescribed hosts/mounts/schedules. No personal four-router architecture is required. Copying examples does not install services, modify cron or contact hardware.
+| Setting | What to enter |
+| --- | --- |
+| `wifi_ssid`, `wifi_password` | The monitor’s 2.4 GHz Wi-Fi network and password. |
+| `api_key` | A unique 32-byte base64 encryption key. Use the generator in the [README](../README.md#2-set-up-local-credentials). |
+| `ota_password`, `ap_password` | Separate passwords for native OTA and the fallback Wi-Fi access point. |
+| `web_username`, `web_password` | Credentials for the monitor’s built-in Web UI. |
+| `mqtt_broker`, `mqtt_username`, `mqtt_password` | Connected only. Use a local broker and a scoped account. |
+| `timezone` | Substitution in `cgdn1_prod.yaml`. Defaults to UTC. Set it for local clock and night hours. |
+| `mqtt_device_namespace` | Substitution for the Connected device topic prefix, default `cgdn1`. Match it on the dashboard. |
+| `dashboard_url` | Optional local dashboard URL for the device’s Page Manager link. |
 
-Time/context loss must yield honest unavailable/stale states while indoor monitoring continues. Plain MQTT/Digest HTTP are not encrypted transport. See security and module guides before network exposure.
+## Optional host services
 
-For weather, set the top-level `enabled` flag and configure the individual weather/AQI/forecast flags in `modules`. Supply explicit coordinates and a private broker endpoint. Run `python tools/cgdn1_weather_publish.py --config PATH_TO_LOCAL_CONFIG`. The feature is off in the supplied example.
+| Example | Fields to configure |
+| --- | --- |
+| [Dashboard](../examples/dashboard.example.json) | Set `dashboard.username` and `dashboard.password`, then `mqtt.broker`, `mqtt.port`, broker credentials, and `mqtt.device_namespace`. The default bind is `127.0.0.1:8768`. For a LAN bind use `dashboard.base_url`, `tls_cert`, and `tls_key` as described in [Dashboard](DASHBOARD.md). Optional feeds are selected under `modules`. |
+| [Weather](../examples/weather.example.json) | Set `enabled`, `latitude`, `longitude`, and broker fields. Choose `modules.weather`, `modules.aqi`, and `modules.forecast`. `interval_seconds` defaults to 1200. The provider receives the coordinates you enter. See [Weather and AQI](WEATHER_AQI.md). |
+| [Infrastructure](../examples/infrastructure.example.json) | Set `enabled`, the broker fields, and the chosen flag in `modules`. Configure only its matching block under `collectors`. See [Infrastructure](INFRASTRUCTURE.md) for prerequisites and startup commands. |
+
+Use separate dashboard, broker and device credentials. Plain MQTT and embedded Digest HTTP have no transport encryption. See the [security policy](../SECURITY.md). Indoor readings continue when optional feeds or valid time are unavailable.

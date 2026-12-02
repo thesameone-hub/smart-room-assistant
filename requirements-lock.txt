@@ -1,5 +1,5 @@
 # Locked from the validated Windows x64 / CPython 3.12 toolchain.
-# Install with python -m pip install --no-deps -r requirements-win.lock.
+# Install with python -m pip install --no-deps -r requirements-lock.txt.
 aioesphomeapi==46.12.0
 aiohappyeyeballs==2.7.1
 ajsonrpc==1.2.0

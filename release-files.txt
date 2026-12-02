@@ -5,6 +5,7 @@
 .github/workflows/ci.yml
 .github/workflows/release-source.yml
 .gitignore
+CHANGELOG.md
 CONTRIBUTING.md
 LICENSE
 README.md

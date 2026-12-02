@@ -1,10 +1,10 @@
-# CGDN1 Smart Room Assistant V0.3.7 (Production Firmware)
+# CGDN1 Smart Room Assistant V0.4.0 (Developer Preview)
 #
 # Built on nemethhh/esphome-qingping-cgdn1 + verified safety foundation:
 #   - Verified hardware: CGDN1 Direct-I2C, OLED Panel Variant B (4-bpp, 8 MHz)
 #   - Native authenticated ESPHome OTA + RTC-backed Safe Mode + Fallback AP / Captive Portal
 #   - Authenticated Local Browser Web UI (v3, HTTP Digest Auth, offline local assets, log: false, ota: false)
-#   - Curated 24-icon OLED design system (ui_icons.h), redesigned Air Assistant & 12h/24h Clock
+#   - Original OLED symbols (ui_icons.h), redesigned Air Assistant & 12h/24h Clock
 #   - Centralized OLED Longevity & Burn-In Protection (20s default +-2px shift, configurable 10-60s, dim, sleep, test-pattern expiry)
 #   - Navigation: default home page, auto return-to-home, page visibility mask, configurable rotation
 #   - Standalone operation without Home Assistant (api.reboot_timeout: 0s + SNTP clock)

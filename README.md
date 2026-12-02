@@ -4,7 +4,7 @@ Turn a **Qingping Air Monitor Lite (CGDN1)** into a local-first room monitor. Th
 
 > **V0.4 developer preview.** This repository contains source code. You build the firmware on your computer. If you’re new to ESPHome or your monitor still runs Qingping’s original firmware, start with the dashboard demo below. A first-time installation from stock into Smart Room Assistant hasn’t been qualified.
 
-[On the device](#on-the-device) · [Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap)
+[On the device](#on-the-device) · [Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap-to-v10) · [Acknowledgments](#acknowledgments)
 
 ## On the device
 
@@ -171,22 +171,29 @@ Add one collector at a time using [the infrastructure example](examples/infrastr
 
 In the project’s **simulated** power-interruption tests, 1 of 20 transitions to the V4 preference format left no usable settings record. Physical interruption behavior remains unverified. Save your settings separately before updating. See [OTA and recovery](docs/OTA_AND_RECOVERY.md).
 
-## Roadmap
+## Roadmap to V1.0
 
-| Stage | What to expect |
+| Version | Focus |
 | --- | --- |
-| **V0.4 source preview** | Standalone, the optional Connected dashboard and weather/AQI, and experimental infrastructure collectors. The export passed both production builds, the Trial compile, 463 selected tests, and dashboard fixture checks on desktop and mobile. |
-| **Physical-device validation** | Record OLED, touch, dim/sleep, LED, settings, update, and recovery behavior on identified hardware. |
-| **V0.5 development preview** | Test short-horizon warnings, outdoor-aware ventilation guidance, and manual action tracking before a public source preview. |
-| **First installation from factory firmware** | Document a complete stock-to-project installation and subsequent update for a specific hardware and firmware combination. |
-| **Later coverage** | Verify more adapters, host environments, hardware combinations, and multi-device setups. |
+| **V0.4.0** | Public source preview for Standalone and optional Connected features |
+| **V0.5.0** | Development preview of predictive warnings, ventilation guidance, and manual action tracking |
+| **V0.6–V0.7 proposed** | Qualify first installation and recovery, then improve daily OLED and dashboard use, customization and profiles |
+| **V0.8–V0.9 proposed** | Local history, better integration and multi-monitor coverage, then a release candidate with a tested support matrix |
+| **V1.0 target** | Stable release for explicitly validated hardware with a tested setup, update and recovery path |
 
-The [full roadmap](ROADMAP.md) lists the checks needed for each milestone.
+See the [full roadmap](ROADMAP.md), [changelog](CHANGELOG.md), and [GitHub releases](https://github.com/thesameone-hub/smart-room-assistant/releases).
 
 ## Get help or contribute
 
 For a bug report, include the monitor revision if known, the profile and commit you used, what you expected, and the first relevant error. Remove Wi-Fi details, credentials, coordinates, device addresses, and private logs. For a security issue, follow the [security policy](SECURITY.md).
 
 [Contributing](CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License scope](docs/LICENSE_SCOPE.md)
+
+## Acknowledgments
+
+- **Oleksandr Martynenko (nemethhh)** provided the ESPHome CGDN1 firmware foundation this project builds on. [Upstream firmware](https://github.com/nemethhh/esphome-qingping-cgdn1)
+- **Sasha Marushchak (noxend)** inspired the local browser controls and on-device interface. [CGDN1 firmware reference](https://github.com/noxend/qingping-cgdn1)
+- **Vladislav Ivaschenko (ivaschru)** provided a reference for OLED layout ideas, hardware profiles, and a community installer. [Anything to ESPHome](https://github.com/ivaschru/anything-to-esphome)
+- **ESPHome contributors**, **Google’s Roboto Condensed team**, and **Open-Meteo and CAMS** provide the build/runtime foundation, typeface and optional outdoor data. [Third-party notices](THIRD_PARTY_NOTICES.md) · [Data credits](docs/CREDITS.md)
 
 Smart Room Assistant is an independent project unaffiliated with Qingping.
