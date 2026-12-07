@@ -150,14 +150,17 @@
         {
           "id": 2,
           "hashString": "0000000000000000000000000000000000000002",
+          "name": "Linux-ISO-2026-amd64.iso",
           "status": 0,
           "percentDone": 0.2,
           "rateDownload": 0,
           "rateUpload": 0,
           "error": 3,
+          "errorString": "No space left on device",
           "leftUntilDone": 40000000,
           "sizeWhenDone": 50000000,
           "doneDate": 0,
+          "activityDate": 1796119900,
           "isFinished": false
         }
       ]
@@ -170,14 +173,17 @@
         {
           "id": 2,
           "hashString": "0000000000000000000000000000000000000002",
+          "name": "Debian-Live-Archive.tar.xz",
           "status": 4,
           "percentDone": 0.2,
           "rateDownload": 0,
           "rateUpload": 0,
           "error": 2,
+          "errorString": "Tracker returned HTTP 503",
           "leftUntilDone": 40000000,
           "sizeWhenDone": 50000000,
           "doneDate": 0,
+          "activityDate": 1796119920,
           "isFinished": false
         }
       ]

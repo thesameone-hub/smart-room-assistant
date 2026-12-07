@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -11,6 +12,7 @@ namespace cgdn1_mqtt {
 
 constexpr size_t MAX_PAYLOAD = 512;
 constexpr uint32_t CONTEXT_AGE = 7200;
+constexpr uint32_t CALENDAR_AGE = 10800;  // 3 hours
 constexpr uint32_t MIN_EPOCH = 1704067200;  // Reject unsynchronized clocks and uptime values.
 
 inline bool recent(uint32_t ts, uint32_t now, uint32_t max_age) {
@@ -147,14 +149,18 @@ enum class NasSmart : uint8_t { UNKNOWN = 0, PASSED = 1, FAILED = 2, UNAVAILABLE
 enum class BackupState : uint8_t { UNKNOWN = 0, COMPLETED = 1, FAILED = 2, RUNNING = 3, OVERDUE = 4 };
 enum class LinkState : uint8_t { UNKNOWN = 0, OK = 1, DOWN = 2, MAINT = 3 };
 enum class TailscaleState : uint8_t { UNKNOWN = 0, RUNNING = 1, STOPPED = 2, NEEDS_LOGIN = 3, UNAVAILABLE = 4 };
+enum class TxFailErr : uint8_t { NONE = 0, LOCAL = 1, TRACKER = 2 };
 
 struct InfraTransmission {
   uint32_t ts{0};
   bool avail{false};
-  uint16_t active{0}, queued{0}, failed{0};
+  uint16_t active{0}, queued{0}, failed{0}, failed_ack{0};
+  uint32_t fid{0};  // identity of the failed set (changes when a different task fails); 0 = not provided
   uint32_t down_bps{0}, up_bps{0};
   int8_t progress{-1};
   InfraErr err{InfraErr::UNAVAILABLE};
+  TxFailErr fail_err{TxFailErr::NONE};
+  std::array<char, 49> fail_name{};
 };
 
 struct InfraNas {
@@ -237,7 +243,93 @@ struct Forecast {
   uint32_t ts{0}, base{0}, until{0};
   int8_t high{0}, low{0};
   std::array<ForecastHour, HOURS> hours{};
+
+  int daylight_at(uint32_t epoch) const {
+    if (!base || epoch < base) return -1;
+    const auto index = (epoch - base) / 3600u;
+    return index < hours.size() && hours[index].wmo != 255 ? hours[index].daylight : -1;
+  }
 };
+
+struct AqiForecast {
+  static constexpr size_t HOURS = 24, SLOT_WIDTH = 9;
+  uint32_t ts{0}, base{0};
+  std::array<int16_t, HOURS> pm25{};
+  std::array<int16_t, HOURS> pm10{};
+  std::array<int16_t, HOURS> aqi{};
+  AqiForecast() { pm25.fill(-1); pm10.fill(-1); aqi.fill(-1); }
+};
+
+struct IntelActionMsg {
+  uint32_t ts{0}, start_ts{0}, end_ts{0};
+  std::string id{}, cmd{}, type{}, origin{};
+  float base_co2{NAN}, base_pm25{NAN}, base_pm10{NAN}, base_temp{NAN}, base_rh{NAN};
+};
+
+struct CalendarEvent {
+  std::array<char, 9> id{};      // 8 lowercase hex chars + NUL
+  uint32_t start{0};
+  uint32_t end{0};
+  bool all_day{false};
+  std::array<char, 25> title{};  // <= 24 printable ASCII chars + NUL
+};
+
+struct Calendar {
+  static constexpr size_t MAX_EVENTS = 5;
+  uint32_t ts{0};
+  uint8_t count{0};
+  std::array<CalendarEvent, MAX_EVENTS> events{};
+};
+
+inline bool parse_u32_strict(std::string_view s, uint32_t &out) {
+  if (s.empty() || s.size() > 10) return false;
+  uint64_t v = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return false;
+    v = v * 10 + static_cast<uint64_t>(c - '0');
+    if (v > UINT32_MAX) return false;
+  }
+  out = static_cast<uint32_t>(v);
+  return true;
+}
+
+inline bool parse_calendar_event(std::string_view raw, CalendarEvent &out) {
+  if (raw.empty() || raw.size() > 64) return false;
+  std::array<std::string_view, 5> parts{};
+  size_t pos = 0;
+  for (size_t i = 0; i < 4; ++i) {
+    const auto sep = raw.find('|', pos);
+    if (sep == std::string_view::npos) return false;
+    parts[i] = raw.substr(pos, sep - pos);
+    pos = sep + 1;
+  }
+  if (raw.find('|', pos) != std::string_view::npos) return false;
+  parts[4] = raw.substr(pos);
+
+  if (parts[0].size() != 8) return false;
+  for (char c : parts[0])
+    if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+
+  uint32_t start = 0, end = 0;
+  if (!parse_u32_strict(parts[1], start) || !parse_u32_strict(parts[2], end) ||
+      start < MIN_EPOCH || end <= start) return false;
+  if (parts[3] != "0" && parts[3] != "1") return false;
+  if (parts[4].empty() || parts[4].size() > 24) return false;
+  bool nonblank = false;
+  for (unsigned char c : parts[4]) {
+    if (c < 0x20 || c > 0x7e) return false;
+    if (c != ' ') nonblank = true;
+  }
+  if (!nonblank) return false;
+
+  out = {};
+  std::copy(parts[0].begin(), parts[0].end(), out.id.begin());
+  out.start = start;
+  out.end = end;
+  out.all_day = (parts[3] == "1");
+  std::copy(parts[4].begin(), parts[4].end(), out.title.begin());
+  return true;
+}
 
 inline int forecast_digits(std::string_view text) {
   int value = 0;
@@ -246,6 +338,19 @@ inline int forecast_digits(std::string_view text) {
     value = value * 10 + (c - '0');
   }
   return value;
+}
+
+inline bool aqi_forecast_slot(std::string_view slot, int16_t &pm25, int16_t &pm10, int16_t &aqi) {
+  if (slot.size() != AqiForecast::SLOT_WIDTH) return false;
+  auto field = [](std::string_view s, int max_v) -> int16_t {
+    if (s == "---") return -1;
+    const int v = forecast_digits(s);
+    return (v < 0 || v > max_v) ? -2 : static_cast<int16_t>(v);
+  };
+  pm25 = field(slot.substr(0, 3), 999);
+  pm10 = field(slot.substr(3, 3), 999);
+  aqi = field(slot.substr(6, 3), 500);
+  return pm25 != -2 && pm10 != -2 && aqi != -2;
 }
 
 inline bool forecast_hour(std::string_view slot, ForecastHour &out) {
@@ -315,6 +420,62 @@ class Context {
     return true;
   }
 
+  bool accept_aqi_forecast(JsonObjectConst root, uint32_t now) {
+    AqiForecast next;
+    next.ts = root["ts"].as<uint32_t>();
+    if (root.size() != 5 || !source(root["src"]) || !root["base"].is<uint32_t>() ||
+        !can_update(this->aqi_forecast_.ts, next.ts, now)) return false;
+    next.base = root["base"].as<uint32_t>();
+    if (next.base <= next.ts - 3600 || next.base - next.ts > 10800 || next.base > UINT32_MAX - 86400)
+      return false;
+    const auto raw = root["hourly"].as<JsonString>();
+    if (raw.size() != AqiForecast::HOURS * AqiForecast::SLOT_WIDTH) return false;
+    const std::string_view slots(raw.c_str(), raw.size());
+    bool present = false;
+    for (size_t i = 0; i < AqiForecast::HOURS; ++i) {
+      if (!aqi_forecast_slot(slots.substr(i * AqiForecast::SLOT_WIDTH, AqiForecast::SLOT_WIDTH),
+                             next.pm25[i], next.pm10[i], next.aqi[i]))
+        return false;
+      present |= next.pm25[i] >= 0;
+    }
+    if (!present) return false;
+    this->aqi_forecast_ = next;
+    return true;
+  }
+
+  bool accept_intel_action(JsonObjectConst root, uint32_t now) {
+    const uint32_t ts = root["ts"].as<uint32_t>();
+    if (root.size() < 7 || root.size() > 12 || !recent(ts, now, CONTEXT_AGE) ||
+        (this->action_.ts && ts < this->action_.ts)) return false;
+    IntelActionMsg next;
+    next.ts = ts;
+    if (!text(root["id"], 32, false, next.id) ||
+        next.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
+        !text(root["cmd"], 16, false, next.cmd) || !text(root["type"], 24, false, next.type) ||
+        !text(root["origin"], 16, false, next.origin) || !root["start_ts"].is<uint32_t>())
+      return false;
+    if (next.cmd != "start" && next.cmd != "finish" && next.cmd != "cancel" && next.cmd != "sync")
+      return false;
+    next.start_ts = root["start_ts"].as<uint32_t>();
+    if (next.start_ts < MIN_EPOCH || next.start_ts > now + 60) return false;
+    if (root["end_ts"].is<uint32_t>()) next.end_ts = root["end_ts"].as<uint32_t>();
+    auto opt_num = [&](const char *k, float lo, float hi, float &dst) {
+      if (root.containsKey(k) && !root[k].isNull()) {
+        if (!number(root[k], lo, hi)) return false;
+        dst = root[k].as<float>();
+      }
+      return true;
+    };
+    if (!opt_num("base_co2", 250, 40000, next.base_co2) ||
+        !opt_num("base_pm25", 0, 1000, next.base_pm25) ||
+        !opt_num("base_pm10", 0, 1000, next.base_pm10) ||
+        !opt_num("base_temp", -40, 85, next.base_temp) ||
+        !opt_num("base_rh", 0, 100, next.base_rh))
+      return false;
+    this->action_ = next;
+    return true;
+  }
+
   bool accept_transmission(JsonObjectConst root, uint32_t now) {
     const uint32_t ts = root["ts"].as<uint32_t>();
     if (!exact_str(root["src"], "transmission") || !root["avail"].is<bool>() ||
@@ -328,6 +489,24 @@ class Context {
       next.active = std::min<unsigned>(root["active"].as<unsigned>(), 999u);
       next.queued = std::min<unsigned>(root["queued"].as<unsigned>(), 999u);
       next.failed = std::min<unsigned>(root["failed"].as<unsigned>(), 999u);
+      if (root["fid"].is<uint32_t>()) next.fid = root["fid"].as<uint32_t>();
+      if (root["fack"].is<unsigned>()) next.failed_ack = std::min<unsigned>(root["fack"].as<unsigned>(), 999u);
+      if (next.failed > 0) {
+        if (!root["fname"].isNull()) {
+          std::string fn;
+          if (!text(root["fname"], next.fail_name.size() - 1, false, fn)) return false;
+          std::memcpy(next.fail_name.data(), fn.data(), fn.size());
+          next.fail_name[fn.size()] = '\0';
+        }
+        if (!root["ferr"].isNull()) {
+          if (exact_str(root["ferr"], "local")) next.fail_err = TxFailErr::LOCAL;
+          else if (exact_str(root["ferr"], "tracker")) next.fail_err = TxFailErr::TRACKER;
+          else return false;
+        }
+      } else {
+        if (!root["fname"].isNull() || !root["ferr"].isNull()) return false;
+        next.fid = 0;
+      }
       next.down_bps = root["down_bps"].as<uint32_t>();
       next.up_bps = root["up_bps"].as<uint32_t>();
       if (root["progress"].is<int>()) {
@@ -466,6 +645,33 @@ class Context {
     return true;
   }
 
+  bool accept_calendar(JsonObjectConst root, uint32_t now) {
+    if (!root) return false;
+    const uint32_t ts = root["ts"].as<uint32_t>();
+    if (!source(root["src"]) || !root["n"].is<unsigned>()) return false;
+    const unsigned n = root["n"].as<unsigned>();
+    if (n > Calendar::MAX_EVENTS || root.size() != 4 + n ||
+        !can_update(this->calendar_.ts, ts, now, CALENDAR_AGE)) return false;
+
+    Calendar next;
+    next.ts = ts;
+    next.count = static_cast<uint8_t>(n);
+    bool has_future = false;
+    static constexpr const char *KEYS[Calendar::MAX_EVENTS] = {"e0", "e1", "e2", "e3", "e4"};
+    for (unsigned i = 0; i < n; ++i) {
+      if (!root[KEYS[i]].is<JsonString>()) return false;
+      const auto s = root[KEYS[i]].as<JsonString>();
+      if (!parse_calendar_event(std::string_view(s.c_str(), s.size()), next.events[i])) return false;
+      if (next.events[i].start > ts + 691200u) return false;  // <= 7d horizon + 1d all-day slack
+      if (i > 0 && next.events[i].start < next.events[i - 1].start) return false;
+      if (next.events[i].end > ts && (now < MIN_EPOCH || next.events[i].end > now))
+        has_future = true;
+    }
+    if (n > 0 && !has_future) return false;  // Reject past-only payloads.
+    this->calendar_ = next;
+    return true;
+  }
+
   Weather weather(uint32_t now) const {
     return recent(this->weather_.ts, now, CONTEXT_AGE) ? this->weather_ : Weather{};
   }
@@ -474,6 +680,12 @@ class Context {
   }
   const Forecast *forecast(uint32_t now) const {
     return recent(this->forecast_.ts, now, CONTEXT_AGE) ? &this->forecast_ : nullptr;
+  }
+  const AqiForecast *aqi_forecast(uint32_t now) const {
+    return recent(this->aqi_forecast_.ts, now, CONTEXT_AGE) ? &this->aqi_forecast_ : nullptr;
+  }
+  const IntelActionMsg *intel_action(uint32_t now) const {
+    return recent(this->action_.ts, now, CONTEXT_AGE) ? &this->action_ : nullptr;
   }
   InfraTransmission transmission(uint32_t now) const {
     return recent(this->tx_.ts, now, 180) ? this->tx_ : InfraTransmission{};
@@ -490,6 +702,9 @@ class Context {
   InfraRouters routers(uint32_t now) const {
     return recent(this->routers_.ts, now, this->routers_.ttl) ? this->routers_ : InfraRouters{};
   }
+  const Calendar *calendar(uint32_t now) const {
+    return recent(this->calendar_.ts, now, CALENDAR_AGE) ? &this->calendar_ : nullptr;
+  }
 
  private:
   static bool can_update(uint32_t previous, uint32_t ts, uint32_t now, uint32_t max_age = CONTEXT_AGE) {
@@ -500,12 +715,62 @@ class Context {
   Weather weather_{};
   Air air_{};
   Forecast forecast_{};
+  AqiForecast aqi_forecast_{};
+  IntelActionMsg action_{};
   InfraTransmission tx_{};
   InfraNas nas_{};
   InfraBackup backup_{};
   InfraNetwork net_{};
   InfraRouters routers_{};
+  Calendar calendar_{};
 };
+
+// Serialized UTF-8 byte length of a JSON string literal (including surrounding quotes).
+// Set escape_slash=true when matching OpenWrt ucode/json-c ('/' -> '\/').
+inline size_t json_string_wire_bytes(std::string_view s, bool escape_slash = false) {
+  size_t n = 2;
+  for (unsigned char c : s) {
+    if (c == '"' || c == '\\' || (escape_slash && c == '/')) n += 2;
+    else if (c < 0x20) n += 6;
+    else n += 1;
+  }
+  return n;
+}
+
+inline size_t u32_digits(uint32_t v) {
+  size_t n = 1;
+  while (v >= 10) {
+    v /= 10;
+    ++n;
+  }
+  return n;
+}
+
+inline size_t notify_push_wire_bytes(std::string_view id, std::string_view title, std::string_view body,
+                                     uint32_t ts, unsigned ttl, bool urgent, bool escape_slash = false) {
+  // {"v":1,"ts":<ts>,"id":<id>,"title":<title>,"text":<body>,"ttl":<ttl>,"urgent":<bool>}
+  return 6 + 6 + u32_digits(ts) + 6 + json_string_wire_bytes(id, escape_slash) +
+         9 + json_string_wire_bytes(title, escape_slash) +
+         8 + json_string_wire_bytes(body, escape_slash) +
+         7 + u32_digits(ttl) + 10 + (urgent ? 4u : 5u) + 1;
+}
+
+inline size_t notify_control_wire_bytes(std::string_view id, std::string_view title, std::string_view body,
+                                        uint32_t ts, unsigned ttl, int duration, bool wake, bool urgent,
+                                        bool has_persistent = false, bool persistent = false,
+                                        bool has_led = false, bool led = true, bool escape_slash = false) {
+  // {"v":1,"ts":<ts>,"ttl":<ttl>,"id":<id>,"op":"notify","title":<title>,"body":<body>,
+  //  "duration":<dur>,"wake":<bool>,"urgent":<bool>[,"persistent":<bool>][,"led":<bool>]}
+  size_t n = 6 + 6 + u32_digits(ts) + 7 + u32_digits(ttl) +
+             6 + json_string_wire_bytes(id, escape_slash) + 14 +
+             9 + json_string_wire_bytes(title, escape_slash) +
+             8 + json_string_wire_bytes(body, escape_slash) +
+             12 + u32_digits(static_cast<uint32_t>(duration < 0 ? 0 : duration)) +
+             8 + (wake ? 4u : 5u) + 10 + (urgent ? 4u : 5u) + 1;
+  if (has_persistent) n += 14 + (persistent ? 4u : 5u);
+  if (has_led) n += 7 + (led ? 4u : 5u);
+  return n;
+}
 
 struct Notification {
   std::string id, title, body;
@@ -522,8 +787,11 @@ inline bool notification(JsonObjectConst root, uint32_t now, Notification &out) 
       out.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_") != std::string::npos ||
       !text(root["title"], 48, true, out.title) || !text(root["text"], 180, false, out.body) ||
       out.body.find_first_not_of(' ') == std::string::npos) return false;
+  const bool urgent = root["urgent"].as<bool>();
+  if (measureJson(root) > MAX_PAYLOAD ||
+      notify_push_wire_bytes(out.id, out.title, out.body, ts, ttl, urgent) > MAX_PAYLOAD) return false;
   out.expires = ts + ttl;
-  out.urgent = root["urgent"].as<bool>();
+  out.urgent = urgent;
   return true;
 }
 

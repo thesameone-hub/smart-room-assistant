@@ -60,9 +60,19 @@ def test_panel_formats_from_driver(tmp_path):
 constexpr int PANEL_W = 128, PANEL_H = 160, B_LINES = 127, B_LINE_BYTES = 80;
 uint8_t cgdn1_display_stream[B_LINES * B_LINE_BYTES];
 struct Color {
-  bool on;
-  bool is_on() const { return on; }
+  uint8_t r, g, b, w;
+  Color() : r(0), g(0), b(0), w(0) {}
+  Color(bool on) : r(on ? 255 : 0), g(on ? 255 : 0), b(on ? 255 : 0), w(0) {}
+  Color(uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0) : r(r), g(g), b(b), w(w) {}
+  bool is_on() const { return r || g || b || w; }
 };
+inline uint8_t color_to_gray4(Color color) {
+  uint8_t mx = color.r;
+  if (color.g > mx) mx = color.g;
+  if (color.b > mx) mx = color.b;
+  if (color.w > mx) mx = color.w;
+  return static_cast<uint8_t>(mx >> 4);
+}
 struct Output {
   void digital_write(bool) {}
 };

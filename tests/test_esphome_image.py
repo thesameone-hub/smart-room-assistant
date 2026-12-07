@@ -1,4 +1,10 @@
-"""Verify both compiled production images and their IDF project metadata."""
+"""Pin the ESPHome firmware images + partition table to the stock CGDN1 layout.
+
+Partition CSV and static YAML checks always run; build tests check the last
+compiled output of every profile in ALL_TARGETS and skip without one locally
+(or fail in CI).
+"""
+import os
 import re
 import subprocess
 import sys
@@ -25,6 +31,30 @@ STOCK = {
     "minvs": ("data", "0xfe", 0x3F8000, 0x4000),
 }
 
+# (build directory, YAML). The ESPHome name differs from the directory only for the MQTT profile.
+ALL_TARGETS = [
+    ("cgdn1", "cgdn1.yaml"),
+    ("cgdn1-trial", "cgdn1_trial.yaml"),
+    ("cgdn1-prod", "cgdn1_prod.yaml"),
+    ("cgdn1-prod-mqtt", "cgdn1_prod_mqtt.yaml"),
+]
+SDKCONFIG_NAMES = {"cgdn1-prod-mqtt": "cgdn1-prod"}
+
+# A job that builds one upstream variant names it here. Unset means every build is required.
+_ONLY = os.environ.get("CGDN1_IMAGE_TARGETS", "").split()
+if unknown := set(_ONLY) - {name for name, _ in ALL_TARGETS}:
+    raise ValueError(f"unknown CGDN1_IMAGE_TARGETS: {sorted(unknown)}")
+TARGETS = [t for t in ALL_TARGETS if not _ONLY or t[0] in _ONLY]
+
+
+def _build_paths(target: str) -> dict[str, Path]:
+    build = ESPHOME_DIR / ".esphome" / "build" / target
+    return {
+        "build": build,
+        "image": build / "build" / "firmware.ota.bin",
+        "sdkconfig": build / f"sdkconfig.{SDKCONFIG_NAMES.get(target, target)}",
+        "csv": build / "partitions.csv",
+    }
 
 def parse_csv(path=CSV):
     rows = {}
@@ -123,6 +153,6 @@ def test_load_regions_safe_for_old_bootloader(public_build):
             assert end < 0x3FFE0000, f"DRAM segment {addr:#x}+{length:#x} reaches 0x3FFE0000"
 
 
-@pytest.mark.parametrize("yaml_name", PUBLIC_PROFILES.values())
+@pytest.mark.parametrize("yaml_name", [*(yaml_name for _, yaml_name in ALL_TARGETS), "packages/prod_mqtt.yaml"])
 def test_yaml_does_not_enable_sram1_as_iram(yaml_name):
     assert "sram1_as_iram" not in (ESPHOME_DIR / yaml_name).read_text(encoding="utf-8").lower()

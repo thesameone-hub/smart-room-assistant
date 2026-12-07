@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+START=96
+STOP=14
+USE_PROCD=1
+
+start_service() {
+    local state_dir=/tmp/cgdn1-calendar
+    test -f /etc/cgdn1-calendar/enabled || return 0
+    awk '$2=="/tmp" && $3=="tmpfs"{ok=1} END{exit !ok}' /proc/mounts || return 1
+    test -r /etc/cgdn1-calendar/mosquitto_pub || return 1
+    test -r /etc/cgdn1-calendar/calendar.conf || return 1
+    [ ! -L "$state_dir" ] || return 1
+    mkdir -p "$state_dir" && chown cgdn1-calendar:cgdn1-calendar "$state_dir" && chmod 0700 "$state_dir" || return 1
+
+    procd_open_instance
+    procd_set_param command /bin/sh /usr/libexec/cgdn1-calendar --service
+    procd_set_param user cgdn1-calendar
+    procd_set_param group cgdn1-calendar
+    procd_set_param respawn 3600 10 3
+    procd_close_instance
+}

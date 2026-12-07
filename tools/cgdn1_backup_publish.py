@@ -64,7 +64,7 @@ def prev_next_schedule(
     dow: int = 0,
     hour: int = 3,
     minute: int = 30,
-    tz_offset_s: int = 19800,
+    tz_offset_s: int = 0,
 ) -> tuple[int, int]:
     """Compute (prev_slot_utc, next_slot_utc) for weekly schedule (dow 0=Sun..6=Sat)."""
     local_now = int(now) + int(tz_offset_s)
@@ -334,7 +334,7 @@ class BackupTracker:
         dow: int = 0,
         hour: int = 3,
         minute: int = 30,
-        tz_offset_s: int = 19800,
+        tz_offset_s: int = 0,
         grace_seconds: int = 7200,
     ) -> tuple[dict, list[dict], list[dict]]:
         """Evaluate execution markers + weekly schedule and return (status, events, notifications)."""

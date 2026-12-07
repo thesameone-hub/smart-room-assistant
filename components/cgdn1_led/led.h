@@ -21,6 +21,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include "regional_pm.h"
 
 namespace cgdn1_led {
 
@@ -162,6 +163,7 @@ struct Inputs {
   float value{NAN};            // its value (NaN = no data)
   bool warming_up{false};    // early after boot: no data yet is "warming up" (stock status 1 -> off)
   PmStandard standard{PM_CHINA};
+  bool current_regional_pm{false};
 };
 
 // Priority: disabled / power-off / display off > test pattern > OTA > boot screen > level.
@@ -174,6 +176,16 @@ inline Colour target(const Inputs &in) {
     return OFF;
   if (std::isnan(in.value) && in.warming_up)
     return OFF;
+  if (in.current_regional_pm && (in.sensor == SENSOR_PM25 || in.sensor == SENSOR_PM10)) {
+    if (!std::isfinite(in.value) || in.value < 0) return ORANGE_BLINK;
+    const auto &profile = regional_pm(in.standard);
+    const auto &bounds = in.sensor == SENSOR_PM25 ? profile.pm25_bands : profile.pm10_bands;
+    constexpr Colour colours[]{GREEN, YELLOW, ORANGE, RED, DEEP_RED, PURPLE};
+    size_t band = 0;
+    while (band < bounds.size() && in.value > bounds[band]) ++band;
+    return colours[band];
+  }
+  if (in.current_regional_pm && in.sensor == SENSOR_PM1) return OFF;
   return level(in.sensor, in.value, in.standard);
 }
 

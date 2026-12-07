@@ -2,7 +2,7 @@
 
 | Configuration | Evidence/status |
 |---|---|
-| Direct-I2C/Dany-ESP CGDN1, panel B/lcd_id1, 4MB | Maintainer-reported project installation history from stock4.8.5 and V0.4 runtime checks; new public build still requires validation |
+| Direct-I2C/Dany-ESP CGDN1, panel B/lcd_id1, 4MB | Stock 4.8.5 upgrade path remains unqualified for direct stock users; private maintainer builds ran on this board class, while this sanitized `v1.0.0-rc3` public source tree still requires hardware verification |
 | Panel A/1-bpp software branch | Software support exists; hardware-unverified/experimental |
 | Maintained external installer, Lite HW0001/stock4.5.8 | Upstream reports experimental complete installation; not proof of project migration or stock4.8.5 compatibility |
 | Other stock versions/boards | No supported project install claim without separate evidence |

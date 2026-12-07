@@ -5,11 +5,139 @@
   const W = 160;
   const H = 128;
   const MARGIN = 4;
-  const FG = "#edf6f0";
+  let FG = "#edf6f0";
   const BG = "#0a0f0d";
-  const DIM = "#8aa196";
+  let DIM = "#8aa196";
 
-  // Exact 1-bpp icon bitmaps from components/cgdn1_display/ui_icons.h (MSB bit 15 = x=0)
+  let activeAppearance = null;
+  let activePageId = 0;
+  const decodedBitmaps = new Map();
+
+  const FAMILY_PREFIX = ["legacy", "inter", "atkinson", "plex"];
+  const PROFILE_PRESETS = [
+    { clock_font: 0, sensor_font: 0, body_font: 0, diag_font: 0, num_weight: 0, icon_style: 0 },
+    { clock_font: 1, sensor_font: 1, body_font: 1, diag_font: 1, num_weight: 0, icon_style: 0 },
+    { clock_font: 2, sensor_font: 2, body_font: 2, diag_font: 2, num_weight: 1, icon_style: 1 },
+    { clock_font: 3, sensor_font: 3, body_font: 3, diag_font: 3, num_weight: 0, icon_style: 0 },
+  ];
+
+  function resolveAppearance(app, pageId) {
+    const a = app || { profile: 0, clock_font: 0, sensor_font: 0, body_font: 0, diag_font: 0, text_size: 1, num_weight: 0, num_style: 0, indicator: 4, icon_style: 0, overrides: "00000000000000000" };
+    const ovStr = typeof a.overrides === "string" ? a.overrides : "";
+    const ov = pageId >= 0 && pageId < ovStr.length ? Number(ovStr[pageId]) || 0 : 0;
+    if (ov >= 1 && ov <= 4) {
+      const p = PROFILE_PRESETS[ov - 1];
+      return { ...a, ...p, profile: ov - 1 };
+    }
+    if (a.profile >= 0 && a.profile <= 3) {
+      return { ...a, ...PROFILE_PRESETS[a.profile] };
+    }
+    return a;
+  }
+
+  function decodeBitmapBytes(fontKey, b64) {
+    if (decodedBitmaps.has(fontKey)) return decodedBitmaps.get(fontKey);
+    const bin = atob(b64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    decodedBitmaps.set(fontKey, arr);
+    return arr;
+  }
+
+  function pickBitmapFont(size, weight) {
+    const pack = root.CGDN1_OLED_FONTS;
+    if (!pack || !activeAppearance || activeAppearance.customFontFamily) return null;
+    const isDiag = (activePageId >= 10 && activePageId <= 13) || activePageId === 8;
+    const isHero = size >= 28;
+    const isHeading = !isHero && (size >= 13 && (weight || 500) >= 700);
+    const famIdx = isHero
+      ? (activePageId === 0 ? activeAppearance.clock_font : activeAppearance.sensor_font)
+      : (isDiag ? activeAppearance.diag_font : activeAppearance.body_font);
+    const prefix = FAMILY_PREFIX[famIdx] || "inter";
+    let key;
+    if (isHero) {
+      key = `${prefix}_hero_${activeAppearance.num_weight ? "bold" : "med"}`;
+    } else if (isHeading) {
+      key = `${prefix}_heading`;
+    } else {
+      const selectedSize = activeAppearance.text_size ?? 1;
+      const ts = activePageId === 0 ? Math.min(selectedSize, 1) : selectedSize;
+      key = `${prefix}_body_${ts === 0 ? "sm" : (ts === 2 ? "lg" : "md")}`;
+    }
+    const f = pack[key];
+    return f ? { key, ...f, bytes: decodeBitmapBytes(key, f.b) } : null;
+  }
+
+  function measureBitmapStr(bf, text) {
+    let w = 0;
+    for (const ch of String(text ?? "")) {
+      let cp = ch.codePointAt(0);
+      if (cp === 0x2014 || cp === 0x2212) cp = 45;
+      else if (cp === 0x2022) cp = 0x00b7;
+      else if (cp === 0x03bc) cp = 0x00b5;
+      const g = bf.g[String(cp)] || bf.g["63"] || bf.g["32"];
+      if (g) w += g[4];
+    }
+    return w;
+  }
+
+  function drawBitmapStr(ctx, bf, text, x, y, align, color, outline) {
+    const str = String(text ?? "");
+    const tw = align === "left" ? 0 : measureBitmapStr(bf, str);
+    let cx = align === "center" ? Math.round(x - tw / 2) : (align === "right" ? Math.round(x - tw) : Math.round(x));
+    const y0 = Math.round(y);
+    const bytes = bf.bytes;
+    const bpp = bf.bpp || 1;
+    const isBinary = bpp === 1 || (activeAppearance && (activeAppearance.profile === 0 || activeAppearance.render_mode === 2));
+    const baseColor = color || FG;
+    const alphaAt = (g, c, r) => {
+      if (c < 0 || c >= g[0] || r < 0 || r >= g[1]) return 0;
+      if (bpp === 4) {
+        const stride = (g[0] + 1) >> 1;
+        const b = bytes[g[5] + r * stride + (c >> 1)];
+        return (c & 1) === 0 ? ((b >> 4) & 0x0f) : (b & 0x0f);
+      }
+      if (bpp === 2) {
+        const stride = (g[0] + 3) >> 2;
+        const b = bytes[g[5] + r * stride + (c >> 2)];
+        return ((b >> (6 - 2 * (c & 3))) & 0x03) * 5;
+      }
+      const stride = (g[0] + 7) >> 3;
+      return (bytes[g[5] + r * stride + (c >> 3)] & (0x80 >> (c & 7))) !== 0 ? 15 : 0;
+    };
+    ctx.save();
+    ctx.fillStyle = baseColor;
+    for (const ch of str) {
+      let cp = ch.codePointAt(0);
+      if (cp === 0x2014 || cp === 0x2212) cp = 45;
+      else if (cp === 0x2022) cp = 0x00b7;
+      else if (cp === 0x03bc) cp = 0x00b5;
+      const g = bf.g[String(cp)] || bf.g["63"] || bf.g["32"];
+      if (!g) continue;
+      for (let r = 0; r < g[1]; r++) {
+        for (let c = 0; c < g[0]; c++) {
+          const a = alphaAt(g, c, r);
+          if (a === 0) continue;
+          if (outline) {
+            if (a < 8) continue;
+            if (alphaAt(g, c - 1, r) >= 8 && alphaAt(g, c + 1, r) >= 8 &&
+                alphaAt(g, c, r - 1) >= 8 && alphaAt(g, c, r + 1) >= 8) continue;
+          }
+          if (isBinary) {
+            if (a < 8) continue;
+            ctx.globalAlpha = 1;
+          } else {
+            ctx.globalAlpha = a / 15;
+          }
+          ctx.fillRect(cx + g[2] + c, y0 + g[3] + r, 1, 1);
+        }
+      }
+      cx += g[4];
+    }
+    ctx.restore();
+  }
+
+  // Exact 1-bpp icon bitmaps aligned with components/cgdn1_display/ui_icons.h (MSB bit 15 = x=0)
   const ICONS = {
     // 16x16 Assistant & Infra
     checkCircle: { w: 16, h: 16, rows: [0x0000, 0x0000, 0x1FF8, 0x2004, 0x4002, 0x4012, 0x4022, 0x4842, 0x4442, 0x4282, 0x4102, 0x4002, 0x2004, 0x1FF8, 0x0000, 0x0000] },
@@ -26,6 +154,11 @@
     drive: { w: 16, h: 16, rows: [0x0000, 0x0000, 0x0000, 0x3FFC, 0x2004, 0x27E4, 0x2004, 0x2004, 0x3FFC, 0x2004, 0x2CF4, 0x2004, 0x3FFC, 0x0000, 0x0000, 0x0000] },
     backup: { w: 16, h: 16, rows: [0x0000, 0x0000, 0x0080, 0x01C0, 0x02A0, 0x3E80, 0x2200, 0x21FC, 0x2004, 0x2004, 0x27E4, 0x2004, 0x2004, 0x3FFC, 0x0000, 0x0000] },
     network: { w: 16, h: 16, rows: [0x0000, 0x0000, 0x03C0, 0x0240, 0x0240, 0x03C0, 0x0100, 0x0100, 0x1FF8, 0x1008, 0x1008, 0x7C3E, 0x4422, 0x7C3E, 0x0000, 0x0000] },
+    // 16x16 V0.5.1 status icons
+    waiting: { w: 16, h: 16, rows: [0x07E0, 0x1818, 0x2004, 0x4182, 0x4182, 0x8181, 0x8181, 0x81F1, 0x81F1, 0x8001, 0x8001, 0x4002, 0x4002, 0x2004, 0x1818, 0x07E0] },
+    unknown: { w: 16, h: 16, rows: [0x07E0, 0x1818, 0x2004, 0x43C2, 0x4662, 0x8661, 0x8061, 0x81C1, 0x8181, 0x8181, 0x8001, 0x4182, 0x4182, 0x2004, 0x1818, 0x07E0] },
+    standby: { w: 16, h: 16, rows: [0x03C0, 0x0F00, 0x1C00, 0x383E, 0x3004, 0x6008, 0x6010, 0x603E, 0x6000, 0x6000, 0x3004, 0x381C, 0x1FF8, 0x0FF0, 0x03C0, 0x0000] },
+    failure: { w: 16, h: 16, rows: [0x07E0, 0x1818, 0x2004, 0x4002, 0x4662, 0x83C1, 0x8181, 0x8181, 0x83C1, 0x8661, 0x8001, 0x4002, 0x4002, 0x2004, 0x1818, 0x07E0] },
     // 12x12 Metric & Weather
     thermoSm: { w: 12, h: 12, rows: [0x0000, 0x0F00, 0x0900, 0x0900, 0x0D00, 0x0D00, 0x0D00, 0x0D00, 0x1480, 0x2440, 0x1F80, 0x0000] },
     dropletSm: { w: 12, h: 12, rows: [0x0000, 0x0200, 0x0500, 0x0900, 0x0880, 0x1080, 0x1040, 0x2840, 0x2840, 0x1780, 0x0F00, 0x0000] },
@@ -37,6 +170,7 @@
     trendFlat: { w: 12, h: 12, rows: [0x0000, 0x0000, 0x0000, 0x0000, 0x0000, 0x7FE0, 0x0000, 0x7FE0, 0x0000, 0x0000, 0x0000, 0x0000] },
     sun: { w: 12, h: 12, rows: [0x0000, 0x0600, 0x2040, 0x0000, 0x0F00, 0x48A0, 0x50A0, 0x0900, 0x0F00, 0x2040, 0x0600, 0x0000] },
     partlyCloudy: { w: 12, h: 12, rows: [0x0000, 0x1200, 0x1C00, 0x2200, 0x4200, 0x0000, 0x0780, 0x0840, 0x1020, 0x1FE0, 0x0000, 0x0000] },
+    partlyCloudyNight: { w: 12, h: 12, rows: [0x1800, 0x3000, 0x6000, 0x6000, 0x3400, 0x1980, 0x3040, 0x6020, 0x4020, 0x7FC0, 0x0000, 0x0000] },
     cloud: { w: 12, h: 12, rows: [0x0000, 0x0000, 0x0000, 0x0380, 0x0240, 0x1C20, 0x2020, 0x4020, 0x7FE0, 0x1F80, 0x0000, 0x0000] },
     rain: { w: 12, h: 12, rows: [0x0000, 0x0000, 0x0380, 0x0240, 0x3C20, 0x4020, 0x7FE0, 0x0000, 0x1240, 0x2280, 0x2480, 0x0000] },
     haze: { w: 12, h: 12, rows: [0x0000, 0x0000, 0x0000, 0x7800, 0x07E0, 0x0000, 0x7FE0, 0x0000, 0x03E0, 0x3C00, 0x0000, 0x0000] },
@@ -45,7 +179,7 @@
 
   function weatherIconForWmo(wmo, isNight) {
     if (wmo == null || wmo < 0 || wmo === 0) return isNight ? ICONS.moon : ICONS.sun;
-    if (wmo === 1 || wmo === 2) return ICONS.partlyCloudy;
+    if (wmo === 1 || wmo === 2) return isNight ? ICONS.partlyCloudyNight : ICONS.partlyCloudy;
     if (wmo === 3) return ICONS.cloud;
     if (wmo === 45 || wmo === 48) return ICONS.haze;
     return ICONS.rain;
@@ -61,10 +195,16 @@
   function drawIcon(ctx, icon, x0, y0, color) {
     if (!icon) return;
     ctx.fillStyle = color || FG;
+    const bold = activeAppearance?.icon_style === 1;
     for (let r = 0; r < icon.h; r++) {
       const bits = icon.rows[r];
       for (let c = 0; c < icon.w; c++) {
-        if (bits & (0x8000 >> c)) ctx.fillRect(x0 + c, y0 + r, 1, 1);
+        if (bits & (0x8000 >> c)) {
+          ctx.fillRect(x0 + c, y0 + r, 1, 1);
+          if (bold && c + 1 < icon.w && !(bits & (0x8000 >> (c + 1))) && (c === 0 || !(bits & (0x8000 >> (c - 1))))) {
+            ctx.fillRect(x0 + c + 1, y0 + r, 1, 1);
+          }
+        }
       }
     }
   }
@@ -80,7 +220,23 @@
   }
 
   function setFont(ctx, size, weight) {
-    ctx.font = `${weight || 600} ${size}px "Segoe UI", system-ui, sans-serif`;
+    const fam = activeAppearance?.customFontFamily
+      ? `"${activeAppearance.customFontFamily}", system-ui, sans-serif`
+      : `"Segoe UI", system-ui, sans-serif`;
+    ctx.font = `${weight || 600} ${size}px ${fam}`;
+  }
+
+  function fitBitmap(bf, text, maxW) {
+    const str = String(text ?? "");
+    if (!maxW || measureBitmapStr(bf, str) <= maxW) return str;
+    const ell = "..";
+    let lo = 0, hi = str.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      if (measureBitmapStr(bf, str.slice(0, mid) + ell) <= maxW) lo = mid;
+      else hi = mid - 1;
+    }
+    return str.slice(0, lo) + ell;
   }
 
   function fitText(ctx, text, maxW) {
@@ -98,6 +254,13 @@
   }
 
   function drawText(ctx, text, x, y, align, size, weight, color, maxW) {
+    const bf = pickBitmapFont(size, weight);
+    if (bf) {
+      const out = maxW ? fitBitmap(bf, text, maxW) : String(text ?? "");
+      const outline = size >= 28 && activeAppearance?.num_style === 1;
+      drawBitmapStr(ctx, bf, out, x, y, align || "left", color || FG, outline);
+      return;
+    }
     setFont(ctx, size, weight);
     ctx.fillStyle = color || FG;
     ctx.textAlign = align || "left";
@@ -111,13 +274,24 @@
   }
 
   function drawPageDots(ctx, activeIdx, total) {
-    const count = Math.max(1, Math.min(total || 1, 14));
-    const step = 6;
-    const startX = Math.round((W - (count - 1) * step) / 2);
+    const mode = activeAppearance?.indicator ?? 4;
+    const count = Math.max(1, Math.min(total || 1, 17));
+    if (mode === 0 || count <= 1) return;
+    let eff = mode;
+    if (mode === 4) eff = count <= 12 ? 1 : 2;
+    else if (mode === 5) eff = count <= 8 ? 1 : (count <= 12 ? 2 : 3);
+    if (eff === 3) {
+      drawText(ctx, `${Math.min(activeIdx + 1, count)}/${count}`, W - MARGIN, H - 14, "right", 10, 600, DIM);
+      return;
+    }
+    const compact = eff === 2 || count > 13;
+    const step = compact ? 5 : 7;
+    const startX = Math.max(6, Math.round((W - (count - 1) * step) / 2));
     for (let i = 0; i < count; i++) {
-      ctx.fillStyle = i === activeIdx ? FG : "#41524a";
+      ctx.fillStyle = i === activeIdx ? FG : DIM;
       if (i === activeIdx) ctx.fillRect(startX + i * step - 1, 121, 3, 3);
-      else ctx.fillRect(startX + i * step, 122, 2, 2);
+      else if (compact) ctx.fillRect(startX + i * step, 122, 1, 1);
+      else ctx.fillRect(startX + i * step, 122, 2, 1);
     }
   }
 
@@ -139,73 +313,159 @@
     const now = new Date();
     const h24 = now.getHours();
     const min = String(now.getMinutes()).padStart(2, "0");
-    const isNight = h24 < 6 || h24 >= 19;
-    const dateStr = now.toLocaleDateString(undefined, { weekday: "short", day: "numeric", month: "short" });
-    const w = state.weather;
-    const aqi = state.aqi;
-    const indoor = state.indoor;
-    const hasOut = w?.temp_c != null;
+    const fc = state.clockForecastFresh === false ? null : state.forecast;
+    const index = Math.floor((now.getTime() / 1000 - fc?.base) / 3600);
+    const slot = index >= 0 && index < 24 ? fc?.hourly?.slice(index * 9, index * 9 + 9) : "";
+    const isNight = slot?.[5] === "0" || slot?.[5] === "1" ? slot[5] === "0" : h24 < 6 || h24 >= 19;
+    const day = String(now.getDate()).padStart(2, "0");
+    const month = now.toLocaleDateString("en-GB", { month: "short" }).slice(0, 3);
+    const weekday = now.toLocaleDateString("en-GB", { weekday: "short" });
+    const dates = [`${weekday}, ${day} ${month}`, `${day} ${month}`, `${day}/${String(now.getMonth() + 1).padStart(2, "0")}`];
+    const w = state.clockWeatherFresh === false ? null : state.weather;
+    const aqi = state.clockAqiFresh === false ? null : state.aqi;
+    const indoor = state.clockIndoorFresh === false ? null : state.indoor;
+    const hasOut = Number.isFinite(w?.temp_c) && w.temp_c >= -40 && w.temp_c <= 60;
     const showDate = Boolean(c.fields & 1);
     const showOutTemp = Boolean(c.fields & 8) && hasOut;
-    const showWeatherIcon = Boolean(c.fields & 16) && hasOut;
-
-    if (showOutTemp || showWeatherIcon) {
-      if (showDate) drawText(ctx, dateStr, MARGIN, 14, "left", 11, 500, FG, 76);
-      const label = showOutTemp ? `Out ${Math.round(w.temp_c)}°` : "";
-      setFont(ctx, 11, 600);
-      const lw = showOutTemp ? ctx.measureText(label).width : 0;
-      const tx = W - MARGIN - lw;
-      if (showWeatherIcon) drawIcon(ctx, weatherIconForWmo(w?.wmo, isNight), tx - (showOutTemp ? 15 : 12), 14, FG);
-      if (showOutTemp) drawText(ctx, label, W - MARGIN, 14, "right", 11, 600, FG);
-    } else if (showDate) {
-      drawText(ctx, dateStr, W / 2, 14, "center", 11, 500, FG, W - 8);
-    }
-
-    if (c.format24) {
-      drawText(ctx, `${String(h24).padStart(2, "0")}:${min}`, W / 2, 34, "center", 36, 700, FG);
-    } else {
-      const h12 = h24 % 12 || 12;
-      const period = h24 >= 12 ? "PM" : "AM";
-      const timeStr = `${h12}:${min}`;
-      setFont(ctx, 36, 700);
-      const tw = ctx.measureText(timeStr).width;
-      setFont(ctx, 11, 700);
-      const pw = ctx.measureText(period).width;
-      const sx = Math.max(MARGIN, Math.round((W - tw - 4 - pw) / 2));
-      drawText(ctx, timeStr, sx, 34, "left", 36, 700, FG);
-      drawText(ctx, period, sx + tw + 4, 56, "left", 11, 700, DIM);
-    }
-
-    const tempVal = indoor?.temp != null ? `${indoor.temp.toFixed(1)}°` : "23.8°";
-    const rhVal = indoor?.rh != null ? `${Math.round(indoor.rh)}%` : "48%";
-    const showT = Boolean(c.fields & 2);
-    const showH = Boolean(c.fields & 4);
+    const showWeatherIcon = Boolean(c.fields & 16) && hasOut && Number.isInteger(w.wmo) && w.wmo >= 0 && w.wmo <= 99;
+    const inset = 8;
+    const contentWidth = W - 2 * inset;
+    const weatherInset = 6;
+    const measure = (text, size, weight) => {
+      const font = pickBitmapFont(size, weight);
+      if (font) return measureBitmapStr(font, text);
+      setFont(ctx, size, weight);
+      const bounds = ctx.measureText(text);
+      return Math.ceil(Math.max(bounds.width, bounds.actualBoundingBoxRight));
+    };
+    const ink = (text, size) => {
+      const font = pickBitmapFont(size, 700);
+      if (!font) {
+        setFont(ctx, size, 700);
+        ctx.textAlign = "left";
+        const bounds = ctx.measureText(text);
+        return { left: Math.floor(-bounds.actualBoundingBoxLeft), right: Math.ceil(bounds.actualBoundingBoxRight) };
+      }
+      let cursor = 0, left = Infinity, right = 0;
+      for (const ch of text) {
+        const glyph = font.g[ch.codePointAt(0)] || font.g[63];
+        if (!glyph) continue;
+        if (glyph[0]) {
+          left = Math.min(left, cursor + glyph[2]);
+          right = Math.max(right, cursor + glyph[2] + glyph[0]);
+        }
+        cursor += glyph[4];
+      }
+      return { left: Number.isFinite(left) ? left : 0, right };
+    };
     const showBat = c.battery === 1;
+    const inRange = (value, min, max) => Number.isFinite(value) && value >= min && value <= max;
+    const showT = Boolean(c.fields & 2) && inRange(indoor?.temp, -40, 85);
+    const showH = Boolean(c.fields & 4) && inRange(indoor?.rh, 0, 100);
+    const minimal = c.style === 2 && !(c.fields & 25) && !showT && !showH && c.row === 3 && !showBat;
+    const statusWidth = { OK: 12, MOD: 18, HIGH: 18, ALERT: 24 }[state.recommendation?.severity];
+    if (statusWidth && !minimal) {
+      ctx.fillStyle = DIM;
+      ctx.fillRect((W - statusWidth) / 2, 5, statusWidth, 3);
+    }
+
+    const label = showOutTemp ? `Out ${Math.round(w.temp_c)}°` : "";
+    const iconWidth = showWeatherIcon ? (showOutTemp ? 14 : 12) : 0;
+    const weatherWidth = iconWidth + (showOutTemp ? measure(label, 11, 600) : 0);
+    const dateWidth = W - 2 * weatherInset - (weatherWidth ? weatherWidth + 6 : 0);
+    const date = showDate && dates.find(text => measure(text, 11, 500) <= dateWidth);
+    if (date) drawText(ctx, date, weatherWidth ? weatherInset : W / 2, 16, weatherWidth ? "left" : "center", 11, 500, FG);
+    const weatherX = date ? W - weatherInset - weatherWidth : Math.floor((W - weatherWidth) / 2);
+    if (showWeatherIcon) drawIcon(ctx, weatherIconForWmo(w.wmo, isNight), weatherX, 16, FG);
+    if (showOutTemp) drawText(ctx, label, weatherX + iconWidth, 16, "left", 11, 600, FG);
+
+    const period = c.format24 ? "" : (h24 >= 12 ? "PM" : "AM");
+    const hours = c.format24 ? String(h24).padStart(2, "0") : String(h24 % 12 || 12);
+    const time = `${hours}:${min}`;
+    const width = ({ left, right }) => right - left;
+    const gap = 5;
+    const suffix = period ? gap + Math.max(width(ink("AM", 11)), width(ink("PM", 11))) : 0;
+    const scale = Math.min(100, Math.floor((contentWidth - suffix) * 100 / Math.max(1, width(ink("88:88", 36)) + 2))) / 100;
+    const timeBounds = ink(time, 36);
+    const left = Math.floor(timeBounds.left * scale);
+    const timeWidth = Math.floor((timeBounds.right - 1) * scale) + 1 - left;
+    const periodBounds = period ? ink(period, 11) : null;
+    const x = Math.floor((W - timeWidth - (period ? gap + width(periodBounds) : 0)) / 2);
+    const y = minimal ? 44 : 36;
+    if (state.clockSummary?.show_time !== false) {
+      ctx.save();
+      ctx.translate(x - left, y);
+      ctx.scale(scale, 1);
+      drawText(ctx, time, 0, 0, "left", 36, 700, FG);
+      ctx.restore();
+      const baselineGap = (pickBitmapFont(36, 700)?.a ?? 29) - (pickBitmapFont(11, 700)?.a ?? 9);
+      if (period) drawText(ctx, period, x + timeWidth + gap - periodBounds.left, y + baselineGap, "left", 11, 700, FG);
+    }
+
     const chunks = [];
-    if (showT) chunks.push({ icon: ICONS.thermoSm, text: tempVal });
-    if (showH) chunks.push({ icon: ICONS.dropletSm, text: rhVal });
-    if (showBat) chunks.push({ icon: ICONS.batterySm, text: "84%" });
+    if (showT) chunks.push({ icon: ICONS.thermoSm, text: `${indoor.temp.toFixed(1)}°` });
+    if (showH) chunks.push({ icon: ICONS.dropletSm, text: `${Math.round(indoor.rh)}%` });
+    if (showBat) {
+      const x = W - inset - 13 - measure("84%", 12, 600);
+      drawIcon(ctx, ICONS.batterySm, x, 4, FG);
+      drawText(ctx, "84%", x + 13, 4, "left", 12, 600, FG);
+    }
     if (chunks.length) {
-      setFont(ctx, 12, 600);
-      const widths = chunks.map(k => 13 + ctx.measureText(k.text).width);
-      const gap = showBat ? 7 : 12;
+      const widths = chunks.map(k => 13 + measure(k.text, 12, 600));
+      const gap = 12;
       const totalW = widths.reduce((a, b) => a + b, 0) + gap * (chunks.length - 1);
-      let cx = Math.max(MARGIN, Math.round((W - totalW) / 2));
+      let cx = Math.max(inset, Math.floor((W - totalW) / 2));
       chunks.forEach((k, idx) => {
-        drawIcon(ctx, k.icon, cx, 84, FG);
-        drawText(ctx, k.text, cx + 13, 83, "left", 12, 600, FG);
+        const rowY = 84;
+        drawIcon(ctx, k.icon, cx, rowY + 1, FG);
+        drawText(ctx, k.text, cx + 13, rowY, "left", 12, 600, FG);
         cx += widths[idx] + gap;
       });
     }
 
     let footer = "";
-    const co2 = indoor?.co2 ?? 840;
-    const inPm = indoor?.pm25 ?? 18;
+    const co2 = indoor?.co2;
+    const inPm = indoor?.pm25;
     const outPm = aqi?.pm25;
-    if (c.row === 0) footer = outPm != null ? `PM2.5 In ${Math.round(inPm)} Out ${Math.round(outPm)}` : `CO2 ${Math.round(co2)}  PM2.5 ${Math.round(inPm)}`;
-    else if (c.row === 1) footer = `CO2 ${Math.round(co2)} ppm`;
-    else if (c.row === 2) footer = `Outdoor US AQI ${aqi?.us_aqi ?? 42}`;
-    if (footer) drawText(ctx, footer, W / 2, 104, "center", 11, 500, DIM, W - 8);
+    const hasCo2 = inRange(co2, 0, 40000);
+    const hasInPm = inRange(inPm, 0, 1000);
+    const hasOutPm = inRange(outPm, 0, 1000);
+    const choice = state.clockSummary?.footer || 0;
+    if (choice >= 1 && choice <= 3) {
+      const name = ["PM1.0", "PM2.5", "PM10"][choice - 1];
+      const value = indoor?.[["pm1", "pm25", "pm10"][choice - 1]];
+      footer = inRange(value, 0, 1000) ? `${name} ${Math.round(value)} ug/m3` : name + " unavailable";
+    } else if (choice === 4) footer = "Air: " + (state.recommendation?.severity || "WAIT");
+    else if (choice === 5) footer = "Power source unavailable";
+    else if (choice === 6) footer = state.nextReminder || "Reminder unavailable";
+    else if (choice === 7) {
+      const sessions = state.productivity?.sessions;
+      const index = [4, 0, 1, 2].find(i => [1, 2, 5].includes(sessions?.[i]?.[0]));
+      if (index !== undefined) {
+        const row = sessions[index];
+        const name = index === 4 ? ["Focus", "Short break", "Long break"][state.productivity.phase] : "Timer";
+        footer = `${name} ${["Idle","Running","Paused","Complete","Cancelled","Ready"][row[0]]} ${Math.max(0,row[2]-row[1])} s`;
+      } else footer = sessions ? "No active session" : "Sessions unavailable";
+    } else if (choice === 8) return indoor != null;
+    else if (c.row === 0) {
+      if (hasInPm && hasOutPm) {
+        drawText(ctx, "PM2.5 In", 44, 100, "center", 11, 500, DIM);
+        drawText(ctx, "Out model", 116, 100, "center", 11, 500, DIM);
+        drawText(ctx, String(Math.round(inPm)), 44, 112, "center", 11, 500, FG);
+        drawText(ctx, String(Math.round(outPm)), 116, 112, "center", 11, 500, FG);
+      } else if (hasInPm) {
+        const pm = `PM2.5 ${Math.round(inPm)}`;
+        footer = hasCo2 ? `CO2 ${Math.round(co2)}   ${pm}` : pm;
+        if (measure(footer, 11, 500) > contentWidth) footer = pm;
+      } else if (hasOutPm) {
+        footer = `PM2.5 model ${Math.round(outPm)}`;
+      } else if (hasCo2) {
+        footer = `CO2 ${Math.round(co2)} ppm`;
+      }
+    }
+    else if (c.row === 1 && hasCo2) footer = `CO2 ${Math.round(co2)} ppm`;
+    else if (c.row === 2 && inRange(aqi?.us_aqi, 0, 500)) footer = `US AQI model ${Math.round(aqi.us_aqi)}`;
+    if (footer) drawText(ctx, footer, W / 2, 108, "center", 11, 500, DIM, contentWidth);
     return indoor != null;
   }
 
@@ -232,14 +492,14 @@
     drawIcon(ctx, sev === "OK" ? ICONS.trendFlat : ICONS.trendUp, mx + mw + 3, 63, FG);
     drawText(ctx, detail, W / 2, 85, "center", 11, 400, DIM, W - 12);
     if (["MOD", "HIGH", "ALERT"].includes(sev)) {
-      drawText(ctx, rec?.snoozed ? "Snoozed" : "Tap centre: snooze", W / 2, 106, "center", 11, 500, DIM);
+      drawText(ctx, rec?.snoozed ? "Snoozed" : "Tap right: snooze", W / 2, 106, "center", 11, 500, DIM);
     }
     return Boolean(indoor || rec);
   }
 
   function renderSensor(ctx, pageId, state) {
     const names = ["PM1.0", "PM2.5", "PM10", "CO2", "Temperature", "Humidity"];
-    const units = ["µg/m³", "µg/m³", "µg/m³", "ppm", "°C", "%"];
+    const units = ["µg/m³", "µg/m³", "µg/m³", "ppm", "°C", "Percent"];
     const sampleFallback = [14, 28, 36, 980, 23.6, 49];
     const idx = pageId - 2;
     const layout = state.sensorLayouts?.[idx] ?? 0;
@@ -350,26 +610,41 @@
     const tx = state.transmission;
     const isLive = Boolean(tx);
     const d = tx || { avail: true, active: 1, queued: 1, down_bps: 1250000, up_bps: 57000, progress: 42, failed: 0 };
-    const tag = !d.avail ? "ERR" : d.active > 0 ? "ACTIVE" : d.failed > 0 ? "WARN" : "IDLE";
+    const tag = !d.avail ? "ERR" : d.failed > 0 ? "FAIL" : d.active > 0 ? "ACTIVE" : "IDLE";
     drawHeader(ctx, "DOWNLOADS", tag);
-    drawIcon(ctx, ICONS.download, 4, 36, FG);
+    drawIcon(ctx, (!d.avail || d.failed > 0) ? ICONS.failure : ICONS.download, 4, 36, FG);
     if (!d.avail) {
       drawText(ctx, d.err === "auth_failed" ? "RPC auth failed" : "RPC unavailable", 24, 36, "left", 13, 700, FG, 132);
-      drawText(ctx, "Check Transmission", W / 2, 66, "center", 11, 500, DIM);
+      drawText(ctx, "Check Transmission", W / 2, 64, "center", 11, 500, DIM);
+    } else if (d.failed > 0 && d.active === 0) {
+      drawText(ctx, d.queued > 0 ? `${d.failed} fail, ${d.queued} q` : `${d.failed} failed`, 24, 36, "left", 13, 700, FG, 132);
+      const sfx = d.failed > 1 ? ` (+${d.failed - 1})` : "";
+      drawText(ctx, d.fname ? `${d.fname}${sfx}` : "Check dashboard", W / 2, 62, "center", 11, 500, FG, 152);
+      drawText(ctx, d.ferr === "local" ? "Local error" : d.ferr === "tracker" ? "Tracker error" : "Needs attention", W / 2, 86, "center", 11, 500, DIM, 152);
+    } else if (d.failed > 0 && d.active > 0) {
+      drawText(ctx, `${d.active} act, ${d.failed} fail`, 24, 36, "left", 13, 700, FG, 132);
+      if (d.progress != null) {
+        drawBar(ctx, 4, 58, 152, 6, d.progress);
+        drawText(ctx, `${d.progress}%  Dn ${fmtRateBps(d.down_bps)}/s`, W / 2, 70, "center", 11, 500, FG, 152);
+      } else {
+        drawText(ctx, `Dn ${fmtRateBps(d.down_bps)}/s  Up ${fmtRateBps(d.up_bps)}/s`, W / 2, 62, "center", 11, 500, FG, 152);
+      }
+      const pfx = d.ferr === "local" ? "Loc: " : d.ferr === "tracker" ? "Trk: " : "Fail: ";
+      const sfx = d.failed > 1 ? ` (+${d.failed - 1})` : "";
+      const l3 = d.fname ? `${pfx}${d.fname}${sfx}` : (d.ferr === "local" ? "Local error" : d.ferr === "tracker" ? "Tracker error" : `${d.failed} failed task(s)`);
+      drawText(ctx, l3, W / 2, 92, "center", 11, 500, DIM, 152);
     } else if (d.active > 0) {
-      const l1 = d.queued > 0 ? `${d.active} active, ${d.queued} q` : `${d.active} active`;
+      const l1 = d.queued > 0 ? `${d.active} active (${d.queued} queued)` : `${d.active} active`;
       drawText(ctx, l1, 24, 36, "left", 13, 700, FG, 132);
       if (d.progress != null) {
-        drawBar(ctx, 4, 62, 152, 8, d.progress);
-        drawText(ctx, `${d.progress}%  D:${fmtRateBps(d.down_bps)}/s U:${fmtRateBps(d.up_bps)}/s`, W / 2, 76, "center", 11, 500, FG, 152);
+        drawBar(ctx, 4, 60, 152, 7, d.progress);
+        drawText(ctx, `${d.progress}%  Dn ${fmtRateBps(d.down_bps)}/s  Up ${fmtRateBps(d.up_bps)}/s`, W / 2, 74, "center", 11, 500, FG, 152);
       } else {
-        drawText(ctx, `D:${fmtRateBps(d.down_bps)}/s  U:${fmtRateBps(d.up_bps)}/s`, W / 2, 66, "center", 11, 500, FG, 152);
+        drawText(ctx, `Dn ${fmtRateBps(d.down_bps)}/s  Up ${fmtRateBps(d.up_bps)}/s`, W / 2, 64, "center", 11, 500, FG, 152);
       }
-      if (d.failed > 0) drawText(ctx, `${d.failed} failed task(s)`, W / 2, 98, "center", 11, 500, DIM);
     } else {
-      drawText(ctx, d.queued > 0 ? `${d.queued} queued` : "Idle (0 active)", 24, 36, "left", 13, 700, FG, 132);
-      drawText(ctx, `Upload ${fmtRateBps(d.up_bps)}/s`, W / 2, 66, "center", 11, 500, DIM);
-      drawText(ctx, `Failed: ${d.failed}`, W / 2, 94, "center", 11, 500, DIM);
+      drawText(ctx, d.queued > 0 ? `${d.queued} queued` : "No downloads", 24, 36, "left", 13, 700, FG, 132);
+      if (d.up_bps >= 1000) drawText(ctx, `Seeding ${fmtRateBps(d.up_bps)}/s`, W / 2, 64, "center", 11, 500, DIM);
     }
     return isLive;
   }
@@ -412,7 +687,7 @@
     const nowSec = state.now || Math.floor(Date.now() / 1000);
     if (d.state === "unknown") {
       drawText(ctx, "No run recorded", 24, 36, "left", 13, 700, FG, 132);
-      drawText(ctx, d.next_ts > nowSec ? `Next run in ${fmtAgeShort(d.next_ts - nowSec)}` : "Schedule unavailable", W / 2, 62, "center", 11, 500, DIM);
+      drawText(ctx, d.next_ts > nowSec ? `Next run in ${fmtAgeShort(d.next_ts - nowSec)}` : "Sun 03:30 · 60d keep", W / 2, 62, "center", 11, 500, DIM);
     } else {
       const l1 = d.state === "running" ? "Backup running"
         : d.state === "overdue" ? "Backup overdue"
@@ -443,7 +718,7 @@
     const fault = n.gw === "down" || n.inet === "down" || n.dns === "down" || n.svc_down > 0 || n.restarted || r.online < r.total;
     drawHeader(ctx, "NETWORK", n.maint ? "MAINT" : fault ? "ALERT" : "OK");
     drawIcon(ctx, ICONS.network, 4, 36, FG);
-    drawText(ctx, n.maint ? "Maintenance window" : `${r.online}/${r.total} routers OK`, 24, 36, "left", 13, 700, FG, 132);
+    drawText(ctx, n.maint ? "04:00 maintenance" : `${r.online}/${r.total} routers OK`, 24, 36, "left", 13, 700, FG, 132);
     const lt = s => s === "ok" ? "OK" : s === "down" ? "ERR" : s === "maint" ? "MNT" : "--";
     drawText(ctx, `R1:${lt(r.r1)} R2:${lt(r.r2)} R3:${lt(r.r3)} R4:${lt(r.r4)}`, W / 2, 58, "center", 11, 500, FG, 152);
     drawText(ctx, `GW:${lt(n.gw)} WAN:${lt(n.inet)} DNS:${lt(n.dns)} TS:${n.ts_online ? "OK" : "OFF"}`, W / 2, 76, "center", 11, 500, DIM, 152);
@@ -453,37 +728,149 @@
     return isLive;
   }
 
+  function renderOutlook(ctx, state) {
+    const intel = state.intel;
+    const isLive = Boolean(intel && intel.trends);
+    const pred = isLive && intel.prediction ? intel.prediction : {
+      state: "approaching", label: "CO2", current: 912, target: 1000,
+      eta_low_min: 7, eta_high_min: 11, rate_per_min: 8.5, confidence: "high",
+    };
+    const tag = pred.state === "approaching" ? "WARN" : pred.state === "exceeded" ? "HIGH" : pred.state === "insufficient" ? "WAIT" : "OK";
+    drawHeader(ctx, "OUTLOOK", tag);
+    const co2Tr = intel?.trends?.co2;
+    const pmTr = intel?.trends?.pm25;
+    if (pred.state === "approaching") {
+      drawIcon(ctx, ICONS.trendUp, 4, 34, FG);
+      drawText(ctx, `${pred.label} -> ${pred.target}`, 22, 33, "left", 13, 700, FG, 134);
+      drawText(ctx, `Est ${pred.eta_low_min}-${pred.eta_high_min} min`, W / 2, 54, "center", 16, 700, FG, 152);
+      const rateStr = pred.rate_per_min != null ? `+${Number(pred.rate_per_min).toFixed(1)}/m` : "";
+      drawText(ctx, `${rateStr} (${String(pred.confidence || "med").toUpperCase()})`, W / 2, 78, "center", 11, 500, DIM, 152);
+    } else if (pred.state === "insufficient") {
+      drawIcon(ctx, ICONS.hourglass, 4, 34, FG);
+      drawText(ctx, "Collecting trends", 24, 34, "left", 13, 700, FG, 132);
+      drawText(ctx, "Need steady samples", W / 2, 60, "center", 11, 500, DIM, 152);
+    } else {
+      drawIcon(ctx, ICONS.checkCircle, 4, 34, FG);
+      drawText(ctx, pred.state === "exceeded" ? `${pred.label} at target` : "Trends stable", 24, 34, "left", 13, 700, FG, 132);
+      const cStr = co2Tr?.current != null ? `CO2 ${Math.round(co2Tr.current)} ${co2Tr.direction}` : "CO2 --";
+      const pStr = pmTr?.current != null ? `PM2.5 ${Math.round(pmTr.current)} ${pmTr.direction}` : "PM2.5 --";
+      drawText(ctx, cStr, W / 2, 60, "center", 11, 500, FG, 152);
+      drawText(ctx, pStr, W / 2, 78, "center", 11, 500, DIM, 152);
+    }
+    return isLive;
+  }
+
+  function renderVentilation(ctx, state) {
+    const intel = state.intel;
+    const isLive = Boolean(intel && intel.ventilation && intel.ventilation.state !== "unavailable");
+    const v = isLive ? intel.ventilation : {
+      state: "conflict_co2_pm", conflict: true, favorable: false,
+      pm25_diff: -62, temp_delta_c: -4.2, outdoor_trend: "improving", opportunity_in_hours: 3,
+      headline: "Air briefly, purify",
+    };
+    drawHeader(ctx, "VENTILATION", "");
+    drawIcon(ctx, v.conflict ? ICONS.windowShut : (v.favorable ? ICONS.wind : ICONS.purifier), 4, 34, FG);
+    drawText(ctx, v.headline || "Ventilation outlook", 24, 34, "left", 12, 700, FG, 132);
+    const inPm = state.indoor?.pm25 ?? intel?.trends?.pm25?.current ?? 16;
+    const outPm = state.aqi?.pm25 ?? (!isLive ? 78 : null);
+    const co2 = state.indoor?.co2 ?? (!isLive ? 1120 : null);
+    drawText(ctx, `Indoor PM2.5 ${Math.round(inPm)} µg/m³`, W / 2, 58, "center", 11, 600, FG, 152);
+    drawText(ctx, outPm == null ? "Outdoor PM2.5 unavailable" : `Outdoor PM2.5 ~${Math.round(outPm)}`, W / 2, 73, "center", 11, 500, FG, 152);
+    if (outPm != null) drawText(ctx, "Model estimate (µg/m³)", W / 2, 88, "center", 11, 500, DIM, 152);
+    if (co2 != null) drawText(ctx, `CO2 ${Math.round(co2)} ppm`, W / 2, 103, "center", 11, 500, FG, 152);
+    return isLive;
+  }
+
+  function renderAction(ctx, state) {
+    const act = state.intel?.action;
+    const isLive = Boolean(act && (act.active || act.recent_visible));
+    const d = isLive ? act : {
+      active: true, outcome: "Improving", primary_metric: "co2", primary_unit: "ppm",
+      primary_baseline: 1240, primary_current: 960, delta: -280, pct_change: -22.6, elapsed_s: 540,
+    };
+    const tag = d.target_reached ? "DONE" : (d.active ? "LIVE" : "RECENT");
+    drawHeader(ctx, "ACTION", tag);
+    drawIcon(ctx, d.outcome === "Worsening" ? ICONS.alert : (d.active ? ICONS.wind : ICONS.checkCircle), 4, 34, FG);
+    drawText(ctx, d.outcome || "Tracking", 24, 34, "left", 13, 700, FG, 132);
+    const unit = d.primary_unit === "ug/m3" ? "ug" : (d.primary_unit || "");
+    if (d.primary_baseline != null && d.primary_current != null) {
+      drawText(ctx, `${Math.round(d.primary_baseline)} -> ${Math.round(d.primary_current)} ${unit}`, W / 2, 58, "center", 13, 700, FG, 152);
+    } else {
+      drawText(ctx, "Collecting baseline", W / 2, 58, "center", 12, 600, DIM, 152);
+    }
+    const mins = Math.floor((d.elapsed_s || 0) / 60);
+    const pct = d.pct_change != null ? ` (${d.pct_change > 0 ? "+" : ""}${d.pct_change}%)` : "";
+    drawText(ctx, `${mins}m elapsed${pct}`, W / 2, 82, "center", 11, 500, DIM, 152);
+    return isLive;
+  }
+
   function renderPage(canvas, pageId, state) {
     if (!canvas || !canvas.getContext) return { isLive: false, label: "Preview unavailable" };
     const ctx = canvas.getContext("2d");
+    const st = state || {};
+    const dimmed = Boolean(st.dimmed);
+    FG = dimmed ? "#5d7066" : "#edf6f0";
+    DIM = dimmed ? "#3c4b44" : "#8aa196";
+    activePageId = pageId;
+    activeAppearance = resolveAppearance(st.appearance, pageId);
+    if (st.customFontFamily) activeAppearance.customFontFamily = st.customFontFamily;
     clear(ctx);
     let isLive = false;
-    if (pageId === 0) isLive = renderClock(ctx, state || {});
-    else if (pageId === 1) isLive = renderAssistant(ctx, state || {});
-    else if (pageId >= 2 && pageId <= 7) isLive = renderSensor(ctx, pageId, state || {});
-    else if (pageId === 8) isLive = renderInfo(ctx, state || {});
-    else if (pageId === 9) isLive = renderForecast(ctx, state || {});
-    else if (pageId === 10) isLive = renderDownloads(ctx, state || {});
-    else if (pageId === 11) isLive = renderNas(ctx, state || {});
-    else if (pageId === 12) isLive = renderBackup(ctx, state || {});
-    else if (pageId === 13) isLive = renderNetwork(ctx, state || {});
-    drawPageDots(ctx, state?.dotIndex ?? 0, state?.dotTotal ?? 10);
-    return {
-      isLive,
-      label: isLive ? "Approximate 160×128 OLED preview · Live readings" : "Approximate 160×128 OLED preview · Example readings",
-    };
+    if (pageId === 0) isLive = renderClock(ctx, st);
+    else if (pageId === 1) isLive = renderAssistant(ctx, st);
+    else if (pageId >= 2 && pageId <= 7) isLive = renderSensor(ctx, pageId, st);
+    else if (pageId === 8) isLive = renderInfo(ctx, st);
+    else if (pageId === 9) isLive = renderForecast(ctx, st);
+    else if (pageId === 10) isLive = renderDownloads(ctx, st);
+    else if (pageId === 11) isLive = renderNas(ctx, st);
+    else if (pageId === 12) isLive = renderBackup(ctx, st);
+    else if (pageId === 13) isLive = renderNetwork(ctx, st);
+    else if (pageId === 14) isLive = renderOutlook(ctx, st);
+    else if (pageId === 15) isLive = renderVentilation(ctx, st);
+    else if (pageId === 16) isLive = renderAction(ctx, st);
+    else if (pageId === 17) {
+      const snapshot = st.productivity;
+      const rows = snapshot?.sessions || [];
+      const running = row => row && [1, 2, 5].includes(row[0]);
+      const selection = running(rows[4]) ? 4 : rows.slice(0, 3).findIndex(running);
+      const index = selection < 0 && running(rows[3]) ? 3 : selection;
+      const row = rows[index] || [1, 780, 1500, "Example timer"];
+      const elapsed = index === 3 ? row[1] : Math.max(0, row[2] - row[1]);
+      const time = root.Cgdn1Productivity?.duration(elapsed) ?? "12:00";
+      const title = index === 4 ? ["Focus", "Short break", "Long break"][snapshot.phase] : index === 3 ? "Stopwatch" : `Timer ${Math.max(0, index) + 1}`;
+      drawText(ctx, title, 80, 8, "center", 11, 600, FG);
+      drawText(ctx, row[3], 80, 23, "center", 11, 500, FG, 144);
+      drawText(ctx, time, 80, 36, "center", time.length > 5 ? 24 : 36, 700, FG, 144);
+      if (row[2]) { ctx.fillStyle = DIM; ctx.fillRect(24, 83, 112 * row[1] / row[2], 1); }
+      drawText(ctx, ["Idle", "Running", "Paused", "Complete", "Cancelled", "Ready"][row[0]], 80, 88, "center", 11, 500, FG);
+      if ([1, 2, 5].includes(row[0])) drawText(ctx, row[0] === 1 ? "Centre: Pause" : "Centre: Resume", 80, 105, "center", 11, 500, FG);
+      isLive = index >= 0;
+    }
+    drawPageDots(ctx, st.dotIndex ?? 0, st.dotTotal ?? 10);
+    const heroFont = pageId === 0 ? pickBitmapFont(36, 700) : null;
+    const modeTag = st.customFontFamily
+      ? "Browser-only font preview (not installed on device)"
+      : (heroFont ? `160×128 ${activeAppearance.render_mode === 2 || activeAppearance.profile === 0 || heroFont.bpp === 1 ? "binary" : `${heroFont.bpp}-bpp grayscale`} bitmap preview` : "Approximate 160×128 OLED preview");
+    const dataTag = isLive ? "Live readings" : (pageId === 0 ? "Indoor readings unavailable" : "Example readings");
+    const dimTag = dimmed ? " · Dimmed" : "";
+    return { isLive, label: `${modeTag} · ${dataTag}${dimTag}` };
   }
 
   function renderNotification(canvas, opts) {
     if (!canvas || !canvas.getContext) return;
     const ctx = canvas.getContext("2d");
+    FG = "#edf6f0";
+    DIM = "#8aa196";
+    activePageId = 1;
+    activeAppearance = resolveAppearance(opts?.appearance, 1);
     clear(ctx);
     const urgent = Boolean(opts?.urgent);
+    const persistent = Boolean(opts?.persistent);
     ctx.strokeStyle = FG;
     ctx.lineWidth = 1;
     ctx.strokeRect(2.5, 2.5, W - 5, H - 5);
     if (urgent) ctx.strokeRect(4.5, 4.5, W - 9, H - 9);
-    drawText(ctx, urgent ? "URGENT NOTICE" : "NOTIFICATION", 8, 8, "left", 10, 700, DIM);
+    drawText(ctx, urgent ? "URGENT NOTICE" : (persistent ? "PERSISTENT NOTICE" : "NOTIFICATION"), 8, 8, "left", 10, 700, DIM);
     const title = (opts?.title || "").trim();
     const body = (opts?.body || "").trim() || "Your message";
     let y = 26;
@@ -507,8 +894,71 @@
       }
     }
     if (line && y <= 94) ctx.fillText(fitText(ctx, line, W - 16), 8, y);
-    drawText(ctx, "R: Dismiss", W - 8, 110, "right", 10, 600, DIM);
+    if (persistent) {
+      drawText(ctx, "Dismiss", 8, 110, "left", 10, 600, DIM);
+      drawText(ctx, "Snooze 5m", W - 8, 110, "right", 10, 600, DIM);
+    } else {
+      drawText(ctx, "R: Dismiss", W - 8, 110, "right", 10, 600, DIM);
+    }
   }
 
-  root.Cgdn1OledPreview = { renderPage, renderNotification };
+  function renderWidgets(canvas, page, labels, dim, st, mode = 0, bounds = false) {
+    const ctx = canvas.getContext("2d");
+    activePageId = 18;
+    activeAppearance = resolveAppearance(st.appearance, activePageId);
+    const fg = dim ? "#616761" : "#edf6f0", secondary = dim ? "#414741" : "#8aa196";
+    clear(ctx);
+    drawText(ctx,page.name,80,6,"center",11,500,fg,144);
+    const indoor = st.clockIndoorFresh ? st.indoor : {};
+    const number = (value, units) => Number.isFinite(value) ? value + units : "Unavailable";
+    const date = new Date();
+    const sessions = st.productivity?.sessions;
+    const active = sessions && [4,0,1,2].find(i => [1,2,5].includes(sessions[i]?.[0]));
+    const values = [
+      date.toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",hour12:!st.clock?.format24}),
+      date.toLocaleDateString("en-GB",{weekday:"short",day:"2-digit",month:"short"}),
+      ...["pm1","pm25","pm10","co2","temp","rh"].map((key,i) =>
+        number(indoor?.[key],[" ug/m3"," ug/m3"," ug/m3"," ppm"," C","%"][i])),
+      st.recommendation?.severity, st.intel?.ventilation?.headline, null, null,
+      active == null ? (sessions ? "No active session" : null) : number(sessions[active][2]-sessions[active][1]," s"),
+      number(sessions?.[3]?.[1]," s"), st.nextReminder,
+      number(st.clockWeatherFresh ? st.weather?.temp_c : null," C"),
+      number(st.clockAqiFresh ? st.aqi?.us_aqi : null,""), number(st.transmission?.active," active"),
+      number(st.transmission?.progress,"%"), number(st.nas?.used_pct,"%"), st.backup?.state, st.network?.inet,
+      number(st.routers?.online," online"), "CGDN1",
+      // The six-hour sparkline ring lives only on the device.
+      "on device", "on device", "on device", "on device",
+    ];
+    const sample = ["11:41 PM","Fri 04 Dec","9 ug/m3","14 ug/m3","23 ug/m3","740 ppm","24.5 C","46%",
+      "OK","Air room later","USB","88%","Focus Running 540 s","34 s","Take a break","22.1 C","48",
+      "2 active","64%","42%","Completed","Up","3/3 online","CGDN1","max 1180","max 31","720 (600-1180)","14 (6-31)"];
+    const sampleLine = [4,4,5,5,6,8,9,11,12,11,9,7,null,null,5,5,6,6,7,8,8,7,6,6];
+    for (const [i,source] of Array.from(page.widgets).entries()) {
+      const cells = [[8,24,144,90],[8,24+46*i,144,44],[8+74*i,24,70,90],[8,24+31*i,144,29],
+        [8+74*(i%2),24+46*Math.floor(i/2),70,44],i ? [8+74*(i-1),75,70,39] : [8,24,144,49]];
+      const [left,top,w,h] = cells[page.layout];
+      const x = left + w/2, y = top + Math.floor((h-28)/2), index = source >= "a" ? source.charCodeAt(0)-97 : 26+Number(source);
+      if (index === 24 || index === 25) {
+        const reading = mode === 2 ? "no data" : mode === 1 ? sample[index] : values[index];
+        drawText(ctx,labels[index] + " " + reading,x,y,"center",11,500,secondary,w);
+        if (mode === 1) {
+          ctx.fillStyle = fg;
+          const sx = ctx.canvas.width / 160, sy = ctx.canvas.height / 128;
+          sampleLine.forEach((v,n) => {
+            if (v != null) ctx.fillRect((left + 2 + n*(w-5)/23)*sx, (y + 26 - (v-4))*sy, 2*sx, sy);
+          });
+        }
+        if (bounds) { ctx.strokeStyle = "#5c7367"; ctx.strokeRect(left*ctx.canvas.width/160, top*ctx.canvas.height/128, w*ctx.canvas.width/160, h*ctx.canvas.height/128); }
+        continue;
+      }
+      drawText(ctx,labels[index],x,y,"center",11,500,secondary,w);
+      const value = mode === 2 ? "Unavailable" : mode === 1 ? sample[index] : values[index];
+      drawText(ctx,String(value ?? "Unavailable"),x,y+14,"center",11,500,fg,w);
+    }
+    if (bounds) {
+      ctx.strokeStyle = "#717c76";
+      ctx.strokeRect(2.5,2.5,155,123);
+    }
+  }
+  root.Cgdn1OledPreview = { renderPage, renderNotification, renderWidgets };
 })(window);

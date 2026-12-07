@@ -1,0 +1,21 @@
+const fs=require("fs"),vm=require("vm"),assert=require("assert");
+const root={};vm.runInNewContext(fs.readFileSync(process.argv[2],"utf8"),{window:root,document:{},console,TextEncoder,AbortSignal});
+const P=root.Cgdn1Pages;
+const tpl=P.ruleTemplates.map(([n,o])=>({n,o:{enabled:true,...o}}));
+assert.strictEqual(tpl.length,5);
+tpl.forEach((t,i)=>{const o=P.customObject("rule",i+1,t.o);assert.strictEqual(o.kind,"rule");assert(JSON.stringify(o).length<512);
+  assert.deepStrictEqual(P.importCustom(JSON.stringify(o),"rule",i+1),o);});
+const base={enabled:true,...P.ruleTemplates[0][1]};
+for(const bad of [{metric:8},{threshold:100},{cooldown:10},{action:1,param:10},{action:2,param:1},{hysteresis:900},{wstart:1440},{duration:3601},{enabled:1}])
+  assert.throws(()=>P.customObject("rule",1,{...base,...bad}),/Invalid/,JSON.stringify(bad));
+assert.throws(()=>P.customObject("rule",0,base));assert.throws(()=>P.customObject("rule",9,base));
+assert.throws(()=>P.importCustom(JSON.stringify({...P.customObject("rule",1,base),extra:1}),"rule",1),/Unsupported/);
+const r=P.customObject("rule",1,base);
+assert(/Condition is not met/.test(P.ruleDryRun(r,1000,999)));
+assert(/Waiting: needs 100/.test(P.ruleDryRun(r,1500,200)));
+assert(/Would run/.test(P.ruleDryRun(r,1500,300)));
+assert(/disabled/.test(P.ruleDryRun({...r,enabled:false},1500,999)));
+assert(/Outside/.test(P.ruleDryRun(r,1500,999,false)));
+const b=JSON.stringify({config_schema_version:1,objects:[r]});
+assert.strictEqual(P.parsePresetBundle(b).length,1);
+console.log("rules ok");

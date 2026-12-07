@@ -37,7 +37,7 @@ _Loader.add_multi_constructor("!", _untagged)  # !secret, !lambda: keep the plai
 @lru_cache(maxsize=None)
 def merged(*subs):
     """Merged config for `-s k v` pairs, e.g. merged("trial_mode", "true")."""
-    require((ROOT / "secrets.yaml").exists(), "secrets.yaml absent; copy secrets.yaml.example")
+    require((ROOT / "secrets.yaml").exists(), "secrets.yaml absent; copy secrets.example.yaml")
     args = [sys.executable, "-m", "esphome"]
     for k, v in zip(subs[::2], subs[1::2]):
         args += ["-s", k, v]

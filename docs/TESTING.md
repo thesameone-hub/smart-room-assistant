@@ -2,25 +2,56 @@
 
 ## Check the exact build
 
-From the repository root with the [locked Python environment](../README.md#1-prepare-the-build-tools) active, compile your selected production profile and run its checks. The example is for Standalone.
+From the repository root with the [locked Python toolchain](../README.md#build-and-flash-the-firmware) active (Python `3.12` + `requirements-lock.txt`), compile all firmware profiles and run the release gates:
+
+```text
+python tools/ci_secrets.py
+python -m esphome compile cgdn1.yaml
+python -m esphome compile cgdn1_trial.yaml
+python -m esphome compile cgdn1_prod.yaml
+python -m esphome compile cgdn1_prod_mqtt.yaml
+python -m pytest -q
+```
+
+To run the production profile gates for one target (`standalone` or `connected`):
 
 ```text
 python -m esphome compile cgdn1_prod.yaml
 python -m pytest -q -rs --public-profile standalone tests/test_esphome_image.py tests/test_nvs_protection.py tests/test_public_profiles.py
 ```
 
-For Connected or Infrastructure, compile `cgdn1_prod_mqtt.yaml` and select `--public-profile connected`. Use the same checkout for building and testing. The fixtures check the OTA application, ELF, map, partition table, and SDK configuration from that build. The native NVS tests require a C++ compiler on your PATH. Resolve any skipped required check before treating the build as ready for OTA.
+For Connected, compile `cgdn1_prod_mqtt.yaml` and pass `--public-profile connected`. Native C++ unit tests require `g++` or `clang++` on `PATH`; `test_infrastructure_profiles.py` and ucode shim suites require `node`.
 
-## Run broader checks
+## Local asset & doc checks
 
-See [public CI](../.github/workflows/ci.yml) for the complete test selection, locked Python version, and Chromium fixture setup. Run `python tools/check_public_docs.py` from a Git checkout to check local Markdown links.
+- Regenerate/check original bitmap sensor assets:
+  ```text
+  python tools/gen_sensor_assets.py --check
+  ```
+- Verify tracked documentation links (from a Git checkout):
+  ```text
+  python tools/check_public_docs.py
+  ```
+  (Pass `--release-list release-files.txt` to check the exact tracked file inventory.)
+- Syntax check standalone Python & JS tooling:
+  ```text
+  python -m py_compile tools/capture_screenshots.py integrations/dashboard/backend.py
+  node --check tools/screenshot_views.js
+  ```
 
-## Coverage and evidence
+## Browser fixture & manual screenshot capture
 
-Use locked tools, ephemeral synthetic secrets and mocked HTTP/MQTT/API. Build exact exported standalone/MQTT profiles; required image/link/NVS checks must not skip missing outputs. Enforce 4MB/DIO/80MHz, image≤1966080B, ≤8 segments, IRAM<0x400A0000, keys≤24 and six linked guards.
+- Run the automated fixture check against `backend.py`:
+  ```text
+  python tests/test_dashboard_browser.py
+  ```
+- Generate deterministic synthetic desktop (`1280px`) and mobile (`390px`) PNGs for all 12 views under `docs/screenshots/dashboard-demo/` using Playwright CLI `0.1.25`:
+  ```text
+  python tools/capture_screenshots.py
+  ```
+  *(Pass `--browser-path` if Chromium is not on Playwright's default lookup path.)*
+  **Why screenshot capture is manual (not in blocking CI):** Full-page PNG rendering of 12 routes x 2 viewports is sensitive to system font rasterization and headless GPU/browser updates, adds slow browser setup overhead, and commits binary image artifacts only when documentation is updated; functional DOM/JS regressions are already covered deterministically by Node fixture tests (`tests/test_dashboard_b1.py`, `tests/test_dashboard_shell_v090.py`).
 
-Test original assets/all25 shifts, both software panel transforms, page/persistence/control behavior, actual Python dashboard control mode, auth/CSRF/origin/maintenance denials, provider credits/coordinates/freshness, and selected experimental adapters. Browser fixtures cover desktop/mobile all nine views. No provider request or personal infrastructure/device access.
+## Scope of verification
 
-Compilation/software tests are separate from physical/security acceptance. No firmware/ELF/map/config/credential caches are release artifacts. Export twice, compare hashes, review new bytes/history and preserve clean independent Git objects.
-
-The selected public suite exercises synthetic legacy preference migration. The archived-revision test is an optional private regression with access to its historical sources. The CI workflow builds both production profiles before the selected image/link/NVS gates. Use the installed Playwright CLI 0.1.25 with `python tests/test_dashboard_browser.py` for the local dashboard fixture.
+Compilation, ELF/linker-map checks (`image <= 0x1E0000`, `<= 8` segments, `IRAM < 0x400A0000`, `<= 24` NVS keys, six linked wrappers), and host/Playwright fixture tests verify build invariants and mocked protocol behavior only. They do **not** establish physical sensor calibration, Panel A `1-bpp` hardware rendering, battery discharge runtime, or live OpenWrt router integration on arbitrary hardware. See [Limitations](LIMITATIONS.md) and [Screenshots](SCREENSHOTS.md).

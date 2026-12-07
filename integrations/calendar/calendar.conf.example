@@ -1,0 +1,9 @@
+# Example UCI-style config for cgdn1-calendar (/etc/cgdn1-calendar/calendar.conf).
+# Replace ics_path with a local read-only .ics export placed out of band
+# (for example exported from calendar.example.invalid into /tmp/cgdn1-calendar/source.ics).
+config calendar 'main'
+    option ics_path '/tmp/cgdn1-calendar/source.ics'
+    option tz_offset_min '0'
+    option state_dir '/tmp/cgdn1-calendar'
+    option src 'ics'
+    option poll_seconds '300'

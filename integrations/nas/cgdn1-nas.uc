@@ -308,6 +308,7 @@ function validate_cfg(cfg) {
         && type(cfg.expected_model) == 'string' && length(trim(cfg.expected_model)) > 0;
 }
 
+if (type(ARGV) == 'array' && ARGV[0] != '--lib') {
 const mode = ARGV[0] ?? '--once';
 const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-nas';
 const cfg = load_json(cfg_home + '/nas.json', 4096);
@@ -371,4 +372,5 @@ if (mode == '--once') {
     }
 } else {
     exit(2);
+}
 }

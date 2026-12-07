@@ -1,34 +1,21 @@
-"""Authenticated local dashboard with a bounded MQTT gateway."""
+"""Loopback dashboard serving a bounded, authenticated read model."""
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import base64
 from collections import deque
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import math
 from pathlib import Path
 import re
 import secrets
-import ssl
-from threading import BoundedSemaphore, Condition, Lock
+from threading import Lock
 import time
-from urllib.parse import urlsplit
 import uuid
 
 
 ROOT = Path(__file__).resolve().parent
-CONTROL_SCHEMA = json.loads((ROOT / "control_schema.json").read_text(encoding="utf-8"))
-SET_TOPIC = "cgdn1/control/set"
-RESULT_TOPIC = "cgdn1/control/result"
-NOTICE_TOPIC = "cgdn1/notify/response"
-CONTROL_STATUS = {"applied", "blocked", "accepted", "replayed_or_busy"}
-NOTICE_STATUS = {"displayed", "completed", "dismissed", "expired_before_display", "snoozed"}
-COMMAND_TIMEOUT = 5.5
-COMMAND_INTERVAL = 2.3
-COMMAND_TTL = 15
-RECEIPT_TTL = 180
 TOPICS = {
     "cgdn1/status": ("status", None),
     "cgdn1/telemetry/summary": ("indoor", 180),
@@ -36,6 +23,8 @@ TOPICS = {
     "home/outdoor/aqi": ("aqi", 7200),
 }
 FORECAST_TOPIC = "home/outdoor/forecast"
+AQI_FORECAST_TOPIC = "home/outdoor/aqi_forecast"
+INTEL_TOPIC = "cgdn1/telemetry/intel"
 TRANSMISSION_TOPIC = "home/infra/transmission/status"
 NAS_TOPIC = "home/infra/nas/status"
 BACKUP_TOPIC = "home/infra/backup/status"
@@ -44,6 +33,8 @@ ROUTERS_TOPIC = "home/infra/routers/status"
 FEEDS = {
     **TOPICS,
     FORECAST_TOPIC: ("forecast", 7200),
+    AQI_FORECAST_TOPIC: ("aqi_forecast", 7200),
+    INTEL_TOPIC: ("intel", 180),
     TRANSMISSION_TOPIC: ("transmission", 180),
     NAS_TOPIC: ("nas", 180),
     BACKUP_TOPIC: ("backup", 7200),
@@ -54,6 +45,7 @@ TRANSMISSION_KEYS = frozenset((
     "v", "ts", "src", "avail", "err", "active", "queued",
     "down_bps", "up_bps", "progress", "failed", "last_event", "last_event_ts",
 ))
+TRANSMISSION_OPT_KEYS = frozenset(("fid", "fname", "ferr", "fack"))
 NAS_KEYS = frozenset((
     "v", "ts", "src", "mounted", "disk_ok", "power", "smart",
     "used_pct", "avail_gb", "total_gb", "last_smart_ts", "last_cap_ts",
@@ -67,7 +59,7 @@ WMO_CODES = frozenset((0, 1, 2, 3, 45, 48, 51, 53, 55, 56, 57, 61, 63, 65, 66, 6
                        71, 73, 75, 77, 80, 81, 82, 85, 86, 95, 96, 99))
 SEVERITIES = frozenset(("WAIT", "OK", "MOD", "HIGH", "ALERT"))
 SERIES = {
-    "co2": ("indoor", "co2"), "pm25": ("indoor", "pm25"),
+    "co2": ("indoor", "co2"), "pm25": ("indoor", "pm25"), "pm10": ("indoor", "pm10"), "pm1": ("indoor", "pm1"),
     "temp": ("indoor", "temp"), "rh": ("indoor", "rh"),
     "outdoor_temp": ("weather", "temp_c"), "outdoor_pm25": ("aqi", "pm25"), "outdoor_pm10": ("aqi", "pm10"),
 }
@@ -75,12 +67,29 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/preview.js": ("preview.js", "application/javascript; charset=utf-8"),
+    "/oled-fonts.js": ("oled-fonts.js", "application/javascript; charset=utf-8"),
     "/oled-preview.js": ("oled-preview.js", "application/javascript; charset=utf-8"),
+    "/dashboard-appearance.js": ("dashboard-appearance.js", "application/javascript; charset=utf-8"),
+    "/dashboard-settings.js": ("dashboard-settings.js", "application/javascript; charset=utf-8"),
     "/dashboard-views.js": ("dashboard-views.js", "application/javascript; charset=utf-8"),
     "/dashboard-pages.js": ("dashboard-pages.js", "application/javascript; charset=utf-8"),
+    "/dashboard-insights.js": ("dashboard-insights.js", "application/javascript; charset=utf-8"),
+    "/dashboard-productivity.js": ("dashboard-productivity.js", "application/javascript; charset=utf-8"),
+    "/dashboard-notifications.js": ("dashboard-notifications.js", "application/javascript; charset=utf-8"),
+    "/dashboard-history.js": ("dashboard-history.js", "application/javascript; charset=utf-8"),
+    "/dashboard-shell.js": ("dashboard-shell.js", "application/javascript; charset=utf-8"),
     "/weather-credits.html": ("weather-credits.html", "text/html; charset=utf-8"),
     "/icons.svg": ("icons.svg", "image/svg+xml"),
 }
+
+
+def _intel_mod():
+    try:
+        from integrations.dashboard import intel as iq
+        return iq
+    except ImportError:
+        import intel as iq
+        return iq
 
 
 def json_object(pairs):
@@ -100,7 +109,16 @@ def decode(kind, raw, now, max_age):
     if not isinstance(value, dict) or type(value.get("v")) is not int or value["v"] != 1:
         return None
     if kind == "status":
-        if (value.keys() == {"v", "ts", "fw", "state"} and value["ts"] is None
+        fields = {"v", "ts", "fw", "state"}
+        if "custom_schema" in value:
+            if type(value["custom_schema"]) is not int or value["custom_schema"] != 1:
+                return None
+            fields.add("custom_schema")
+            if "custom_types" in value:
+                if type(value["custom_types"]) is not int or value["custom_types"] not in (1, 3, 7, 15, 31, 63, 127):
+                    return None
+                fields.add("custom_types")
+        if (value.keys() == fields and value["ts"] is None
                 and value["state"] in ("online", "offline")
                 and isinstance(value["fw"], str)
                 and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9.-]+)?", value["fw"])):
@@ -108,6 +126,22 @@ def decode(kind, raw, now, max_age):
         return None
     ts = value.get("ts")
     if type(ts) is not int or ts < 1704067200 or not 0 <= now - ts < max_age:
+        return None
+    if kind == "aqi_forecast":
+        if (value.keys() != {"v", "ts", "src", "base", "hourly"} or value["src"] != "open-meteo"
+                or not number(value["base"], ts - 3600, ts + 10800, integer=True)
+                or not isinstance(value.get("hourly"), str) or len(value["hourly"]) != 216):
+            return None
+        for off in range(0, 216, 9):
+            if not re.fullmatch(r"(?:---|\d{3}){3}", value["hourly"][off:off + 9]):
+                return None
+        return value
+    if kind == "intel":
+        if (isinstance(value.get("sev"), str) and value["sev"] in SEVERITIES
+                and number(value.get("tier"), 1, 6, integer=True)
+                and value.get("conf") in ("none", "low", "medium", "high")
+                and value.get("pred") in ("none", "insufficient", "unstable", "exceeded", "approaching")):
+            return value
         return None
     if kind == "forecast":
         keys = {"v", "ts", "src", "base", "until", "hi", "lo", "hourly"}
@@ -131,9 +165,10 @@ def decode(kind, raw, now, max_age):
                 return None
         return value
     if kind == "transmission":
-        if (value.keys() != TRANSMISSION_KEYS or value["src"] != "transmission"
-                or type(value["avail"]) is not bool):
+        if (not (TRANSMISSION_KEYS <= value.keys() <= (TRANSMISSION_KEYS | TRANSMISSION_OPT_KEYS))
+                or value["src"] != "transmission" or type(value["avail"]) is not bool):
             return None
+        opt_present = value.keys() - TRANSMISSION_KEYS
         if value["avail"]:
             if value["err"] is not None:
                 return None
@@ -149,7 +184,21 @@ def decode(kind, raw, now, max_age):
                     return None
             elif prog is not None and not number(prog, 0, 100, integer=True):
                 return None
-        elif (value["err"] not in ("unavailable", "auth_failed")
+            if "fid" in value:
+                if not number(value["fid"], 0, 4_294_967_295, integer=True) or (value["failed"] == 0 and value["fid"] != 0):
+                    return None
+            if "fname" in value:
+                fn = value["fname"]
+                if (value["failed"] == 0 or type(fn) is not str or not 1 <= len(fn.encode("utf-8")) <= 48
+                        or not fn.strip(" ") or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in fn)):
+                    return None
+            if "ferr" in value:
+                if value["failed"] == 0 or value["ferr"] not in ("local", "tracker"):
+                    return None
+            if "fack" in value:
+                if not number(value["fack"], 0, 999, integer=True):
+                    return None
+        elif (opt_present or value["err"] not in ("unavailable", "auth_failed")
               or any(value[k] is not None for k in ("active", "queued", "down_bps", "up_bps", "progress", "failed"))):
             return None
         last_ev, last_ts = value["last_event"], value["last_event_ts"]
@@ -248,7 +297,8 @@ def decode(kind, raw, now, max_age):
     limits = {"co2": (0, 40000), "pm25": (0, 1000), "temp": (-40, 85), "rh": (0, 100)}
     core_keys = {"v", "ts", "sev", "heap", *limits}
     ext_keys = core_keys | {"pm1", "pm10", "snoozed", "act", "rsn"}
-    if (value.keys() in (core_keys, ext_keys)
+    v5_keys = ext_keys | {"oled", "lvl"}
+    if (value.keys() in (core_keys, ext_keys, v5_keys)
             and isinstance(value["sev"], str) and value["sev"] in SEVERITIES
             and number(value["heap"], 0, 4194304, integer=True)
             and all(value[name] is None or number(value[name], *bounds) for name, bounds in limits.items())
@@ -264,6 +314,9 @@ class Overview:
         self._records = {}
         self._history = {kind: deque(maxlen=1440) for kind in ("indoor", "weather", "aqi")}
         self._connected = False
+        self._action = None
+        self._tx_failures = None
+        self._tx_acks = {}
 
     def connected(self, connected):
         with self._lock:
@@ -304,12 +357,16 @@ class Overview:
 
     def history(self, metric):
         now = int(self._clock())
-        result = {"metric": metric, "generated_at": now, "available": metric in SERIES, "points": []}
-        if metric in SERIES:
+        result = {"metric": metric, "generated_at": now, "available": metric in SERIES or metric == "indoor", "points": []}
+        if metric == "indoor":
+            with self._lock:
+                result["points"] = [[ts, *(value.get(k) for k in ("co2", "pm25", "temp", "rh"))]
+                                    for ts, value in self._history["indoor"] if now - 86400 <= ts <= now]
+        elif metric in SERIES:
             kind, field = SERIES[metric]
             with self._lock:
                 result["points"] = [(timestamp, value[field]) for timestamp, value in self._history[kind]
-                                    if now - 86400 <= timestamp <= now and value[field] is not None]
+                                    if now - 86400 <= timestamp <= now and value.get(field) is not None]
         return result
 
     def read(self):
@@ -334,280 +391,162 @@ class Overview:
         result["recommendation"] = {"severity": indoor["sev"]} if live and indoor else None
         return result
 
+    def set_tx_failures(self, doc):
+        with self._lock:
+            self._tx_failures = doc
 
-def encode(value):
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-
-
-def valid_field(value, rule):
-    if rule == "bool":
-        return type(value) is bool
-    if rule == "order":
-        return type(value) is str and (
-            frozenset(value) == frozenset("0123456789abcd") and len(value) == 14 or
-            frozenset(value) == frozenset("0123456789") and len(value) == 10
-        )
-    if rule in ("sensors", "rgb"):
-        return type(value) is str and re.fullmatch(
-            r"[0-9a-f]{80}" if rule == "sensors" else r"[0-9a-f]{6}", value
-        ) is not None
-    if len(rule) == 3:
-        return (type(value) is str and rule[0] <= len(value.encode("utf-8")) <= rule[1]
-                and not any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in value))
-    return number(value, *rule, integer=True)
-
-
-def validate_command(value):
-    if type(value) is not dict or type(value.get("op")) is not str or value["op"] not in CONTROL_SCHEMA:
-        raise ValueError("unsupported operation")
-    op = value["op"]
-    rules = CONTROL_SCHEMA[op]
-    if op == "rotation" and "smart" in value:
-        rules = dict(rules, smart="bool")
-    if value.keys() != {"op", *rules} or not all(valid_field(value[name], rule) for name, rule in rules.items()):
-        raise ValueError("invalid command fields")
-    if op in ("pages", "smart_pages"):
-        visible, rotate, home, order = (value[key] for key in ("visible", "rotate", "home", "order"))
-        if (visible >= 1 << len(order) or home >= len(order) or not visible & (1 << home)
-                or rotate & ~visible or not visible & (1 << 8) or order[-1] != "8"):
-            raise ValueError("invalid page selection")
-    if (op == "lighting" and value["brightness"] % 5) or (op == "notify" and not value["body"].strip(" ")):
-        raise ValueError("invalid operation option")
-    return value
-
-
-def packet_for(command, now):
-    packet = {"v": 1, "ts": now, "ttl": COMMAND_TTL, "id": uuid.uuid4().hex, **validate_command(command)}
-    if len(encode(packet)) > 512:
-        raise ValueError("control payload exceeds MQTT limit")
-    return packet
-
-
-class ControlGateway:
-    """Serialize mutations and readback using a single bounded in-flight slot."""
-
-    def __init__(self, clock=time.time, monotonic=time.monotonic):
-        self._clock = clock
-        self._monotonic = monotonic
-        self._changed = Condition()
-        self._send = None
-        self._connected = False
-        self._cancelled = False
-        self._inflight = None
-        self._reply = None
-        self._page_state = None
-        self._notices = {}
-        self._next_send = float("-inf")
-
-    def connect_transport(self, send):
-        self._send = send
-
-    def connected(self, ready):
-        with self._changed:
-            self._connected = ready
-            if not ready:
-                self._cancelled = True
-                self._reply = self._page_state = None
-            self._changed.notify_all()
-
-    def execute(self, command):
-        issued = int(self._clock())
-        if issued < 1704067203:
-            return 503, {"error": "clock unavailable"}
-        packet = packet_for(command, issued - 3)
-        with self._changed:
-            if not self._connected or self._send is None:
-                return 503, {"error": "broker unavailable"}
-            now = self._monotonic()
-            if self._inflight is not None or now < self._next_send:
-                return 429, {"error": "control busy"}
-            deadline = now + COMMAND_TIMEOUT
-            self._cancelled = False
-            self._inflight = (packet["id"], packet["op"], packet["ts"], deadline)
-            self._next_send = now + COMMAND_INTERVAL
-            try:
-                try:
-                    sent = self._send(encode(packet), issued - packet["ts"])
-                except (OSError, RuntimeError):
-                    sent = False
-                if not sent:
-                    return 503, {"error": "publish unconfirmed"}
-                self._changed.wait_for(
-                    lambda: self._reply is not None or self._cancelled,
-                    timeout=COMMAND_TIMEOUT,
-                )
-                if self._reply is None:
-                    return 504, {"error": "result unconfirmed", "id": packet["id"]}
-                return 200, self._reply
-            finally:
-                self._inflight = self._reply = None
-
-    def receive(self, topic, raw, retained=False):
-        if retained or not 1 <= len(raw) <= 512 or topic not in (RESULT_TOPIC, NOTICE_TOPIC):
-            return False
-        try:
-            record = json.loads(raw, object_pairs_hook=json_object)
-            if (type(record) is not dict or type(record.get("v")) is not int or record["v"] != 1
-                    or type(record.get("ts")) is not int or type(record.get("id")) is not str
-                    or not re.fullmatch(r"[0-9a-f]{32}", record["id"])):
-                return False
-            encode(record)
-        except (ValueError, RecursionError):
-            return False
+    def transmission_failures(self):
         now = int(self._clock())
-        if not now - RECEIPT_TTL < record["ts"] <= now + 5:
-            return False
-        with self._changed:
-            if topic == NOTICE_TOPIC:
-                return self._record_notice(record, now)
-            current = self._inflight
-            if (not self._connected or self._cancelled or current is None or self._reply is not None
-                    or record["id"] != current[0] or record.get("op") != current[1]
-                    or record["ts"] < current[2] or self._monotonic() >= current[3]
-                    or type(record.get("status")) is not str or record["status"] not in CONTROL_STATUS):
-                return False
-            self._reply = record
-            if record["status"] == "applied" and valid_field(record.get("order"), "order"):
-                self._page_state = record
-            if record["op"] == "notify" and record["status"] == "accepted":
-                self._prune_notices(now)
-                if len(self._notices) >= 32:
-                    del self._notices[next(iter(self._notices))]
-                self._notices[record["id"]] = (record["ts"], None)
-            self._changed.notify_all()
-            return True
+        with self._lock:
+            if not self._tx_failures:
+                return {
+                    "state": "missing", "avail": False, "err": None, "web_port": 9091,
+                    "total_failed": 0, "unacked_failed": 0, "acked_failed": 0,
+                    "truncated": False, "ack_enabled": True, "items": [],
+                }
+            doc = self._tx_failures
+            items = []
+            unacked = acked = 0
+            for it in doc.get("items", []):
+                key = it["ack_key"]
+                ack_ts = self._tx_acks.get(key)
+                det = it.get("detected_ts")
+                is_acked = ack_ts is not None and (det is None or det <= ack_ts)
+                if is_acked:
+                    acked += 1
+                else:
+                    unacked += 1
+                items.append({**it, "acked": is_acked, "acked_ts": ack_ts if is_acked else None})
+            items.sort(key=lambda x: (1 if x["acked"] else 0, -x["error_code"], -(x.get("detected_ts") or x.get("activity_ts") or 0), x["tid"]))
+            return {
+                "state": "fresh", "ts": now, "avail": bool(doc.get("avail", True)), "err": doc.get("err"),
+                "web_port": int(doc.get("web_port", 9091)), "total_failed": unacked + acked,
+                "unacked_failed": unacked, "acked_failed": acked,
+                "truncated": bool(doc.get("truncated", False)), "ack_enabled": True, "items": items,
+            }
 
-    def _prune_notices(self, now):
-        for request_id, (accepted, _) in tuple(self._notices.items()):
-            if now - accepted >= RECEIPT_TTL:
-                del self._notices[request_id]
+    def ack_transmission(self, op, key):
+        if op not in ("ack", "unack") or not isinstance(key, str) or not re.fullmatch(r"[0-9a-f]{16}:[23]", key):
+            raise ValueError("invalid ack request")
+        now = int(self._clock())
+        with self._lock:
+            if op == "ack":
+                self._tx_acks[key] = now
+            else:
+                self._tx_acks.pop(key, None)
+        return self.transmission_failures()
 
-    def _record_notice(self, record, now):
-        self._prune_notices(now)
-        sent = self._notices.get(record["id"])
-        response = record.get("response")
-        if sent is None or type(response) is not str or response not in NOTICE_STATUS or record["ts"] < sent[0]:
-            return False
-        previous = sent[1]
-        if previous is not None and (record["ts"] < previous["ts"] or previous["response"] != "displayed"):
-            return False
-        self._notices[record["id"]] = (sent[0], record)
-        return True
+    def handle_action(self, payload):
+        iq = _intel_mod()
+        cmd = iq.validate_action_command(payload)
+        now = int(self._clock())
+        with self._lock:
+            rec_ind = self._records.get("indoor")
+            ind = rec_ind[0] if (rec_ind and now < rec_ind[2] and rec_ind[0]["ts"] <= now) else None
+            pts_by_m = {
+                m: [(ts, val.get(m)) for ts, val in self._history["indoor"] if val.get(m) is not None]
+                for m in ("co2", "pm25", "pm10", "temp", "rh")
+            }
+            if cmd["cmd"] == "start":
+                base = iq.robust_baseline(pts_by_m, now)
+                if ind and all(v is None for v in base.values()):
+                    base = {k: ind.get(k) for k in ("co2", "pm25", "pm10", "temp", "rh")}
+                self._action = {
+                    "id": uuid.uuid4().hex, "type": cmd["type"], "origin": "manual",
+                    "active": True, "start_ts": now, "ended_ts": None, "baseline": base, "outcome": "Tracking",
+                }
+            else:
+                if not self._action or not self._action.get("active"):
+                    raise ValueError("no active action")
+                self._action = {
+                    **self._action, "active": False, "ended_ts": now,
+                    "end_readings": dict(ind) if ind else {},
+                    "outcome": "Cancelled" if cmd["cmd"] == "cancel" else "Finished",
+                }
+            return dict(self._action)
 
-    def state(self):
-        with self._changed:
-            value = self._page_state
-            return value if value and int(self._clock()) - value["ts"] < RECEIPT_TTL else {}
+    def intel(self, horizon_min=15):
+        iq = _intel_mod()
+        ov = self.read()
+        now = ov["generated_at"]
+        indoor = ov["indoor"]["data"]
+        weather = ov["weather"]["data"]
+        aqi = ov["aqi"]["data"]
+        with self._lock:
+            pts = {
+                m: [(ts, val.get(m)) for ts, val in self._history["indoor"] if val.get(m) is not None]
+                for m in iq.METRIC_BOUNDS
+            }
+            dev_intel = ov["intel"]["data"] if ov.get("intel", {}).get("state") == "fresh" else None
+            fc_air = ov["aqi_forecast"]["data"] if ov.get("aqi_forecast", {}).get("state") == "fresh" else None
+            act = dict(self._action) if self._action else None
+        trends = {m: iq.analyze_series(m, pts[m], now) for m in iq.METRIC_BOUNDS}
+        co2_p = iq.predict_threshold(trends["co2"], "CO2", 1000.0, 4.0, horizon_min)
+        pm_p = iq.predict_threshold(trends["pm25"], "PM2.5", 25.0, 0.8, horizon_min)
+        prediction = co2_p if co2_p["state"] == "approaching" else (pm_p if pm_p["state"] == "approaching" else co2_p)
+        aqi_hours = iq.parse_aqi_forecast(fc_air, now)
+        vent = iq.evaluate_ventilation(indoor, weather, aqi, aqi_hours, 1000.0, 25.0, co2_p["state"] == "approaching")
+        act_st = iq.compute_action_status(act, indoor, now, recent_sample_count=len(pts["co2"]))
+        fw = (ov["status"]["data"] or {}).get("fw") or ""
+        v05 = bool(re.match(r"^0\.([5-9]|[1-9]\d+)\.", fw))
+        online = (ov["status"]["data"] or {}).get("state") == "online"
+        sev = indoor["sev"] if (online and indoor) else "WAIT"
+        source = "router3_offline"
+        tier, conf, pred_flag = 6, trends["co2"]["confidence"], False
+        hl = (indoor.get("act") or sev) if (online and indoor) else "Device offline"
+        rsn = (indoor.get("rsn") or "") if (online and indoor) else "Waiting for telemetry"
+        if dev_intel:
+            source, tier, conf = "device_v05", dev_intel["tier"], dev_intel["conf"]
+            pred_flag = dev_intel["pred"] == "approaching" and tier == 4
+        elif online and indoor:
+            source = "router3_v04_compat"
+            if sev == "OK" and prediction["state"] == "approaching":
+                pred_flag, hl, rsn = True, "CO2 approaching high", prediction["summary"]
+            elif sev == "OK" and act_st.get("active"):
+                hl, rsn = iq.ACTION_LABELS.get(act_st["type"], "Action tracked"), act_st["summary"]
+        return {
+            "generated_at": now, "source": source,
+            "firmware": {"version": fw or None, "v05_capable": v05,
+                         "oled_state": indoor.get("oled") if indoor else None,
+                         "display_level": indoor.get("lvl") if indoor else None},
+            "summary": {"severity": sev, "tier": tier, "predictive": pred_flag, "confidence": conf,
+                        "headline": hl, "reason": rsn, "snoozed": bool(indoor and indoor.get("snoozed"))},
+            "trends": trends, "prediction": prediction, "ventilation": vent, "action": act_st,
+            "aqi_forecast": {"available": bool(aqi_hours), "hours": aqi_hours},
+        }
 
-    def notice(self, request_id):
-        with self._changed:
-            self._prune_notices(int(self._clock()))
-            return self._notices.get(request_id, (None, None))[1] or {}
 
-
-def topic_name(value):
-    if not isinstance(value, str) or len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){0,7}", value):
-        raise ValueError("invalid exact MQTT topic")
-    return value
-
-
-def dashboard_config(config):
-    auth = config["dashboard"]
-    server = dict(config.get("server", {}))
-    for field in ("bind", "port", "tls_cert", "tls_key"):
-        if field in auth:
-            server.setdefault(field, auth[field])
-    if auth.get("base_url"):
-        base = urlsplit(auth["base_url"])
-        expected_scheme = "https" if server.get("tls_cert") else "http"
-        if (base.scheme != expected_scheme or not base.hostname or base.username is not None
-                or base.path not in ("", "/") or base.fragment or base.query
-                or (base.port or (443 if expected_scheme == "https" else 80)) != server.get("port", 8768)):
-            raise ValueError("invalid dashboard base URL")
-        server["hostname"] = base.hostname
-    modules = config.get("modules", {})
-    naming = {"weather": "weather", "aqi": "aqi", "forecast": "forecast", "infrastructure": "infra"}
-    if not isinstance(modules, dict) or any(k not in naming or type(v) is not bool for k,v in modules.items()):
-        raise ValueError("invalid dashboard module")
-    mqtt_config = dict(config.get("mqtt", {}))
-    for key, enabled in modules.items():
-        mqtt_config.setdefault(naming[key], enabled)
-    return dict(config, server=server, mqtt=mqtt_config)
-
-
-def mqtt_start(overview, config, controls=None):
+def mqtt_start(overview, config):
     import paho.mqtt.client as mqtt
-    from paho.mqtt.packettypes import PacketTypes
-    from paho.mqtt.properties import Properties
 
     client = mqtt.Client(protocol=mqtt.MQTTv5)
     client.username_pw_set(config["username"], config["password"])
-    if config.get("ca_file"):
-        client.tls_set(ca_certs=config["ca_file"])
     client.reconnect_delay_set(min_delay=2, max_delay=30)
-    namespace = topic_name(config.get("device_namespace", "cgdn1"))
-    subscribed = dict(TOPICS)
-    if config.get("weather") is False:
-        subscribed.pop("home/outdoor/weather")
-    if config.get("aqi", config.get("weather")) is False:
-        subscribed.pop("home/outdoor/aqi")
-    if controls is not None:
-        subscribed.update({RESULT_TOPIC: None, NOTICE_TOPIC: None})
-
-        def send_command(body, age):
-            if not client.is_connected():
-                return False
-            expiry = Properties(PacketTypes.PUBLISH)
-            expiry.MessageExpiryInterval = COMMAND_TTL - age
-            # QoS 0 prevents Paho from resending control messages on reconnect.
-            return client.publish(namespace + "/control/set", body, qos=0, retain=False, properties=expiry).rc == mqtt.MQTT_ERR_SUCCESS
-
-        controls.connect_transport(send_command)
+    topics = dict(TOPICS)
     if config.get("forecast") is True:
-        subscribed[FORECAST_TOPIC] = FEEDS[FORECAST_TOPIC]
+        topics[FORECAST_TOPIC] = FEEDS[FORECAST_TOPIC]
+        topics[AQI_FORECAST_TOPIC] = FEEDS[AQI_FORECAST_TOPIC]
+    if config.get("intel") is True:
+        topics[INTEL_TOPIC] = FEEDS[INTEL_TOPIC]
     if config.get("infra") is True:
-        subscribed[TRANSMISSION_TOPIC] = FEEDS[TRANSMISSION_TOPIC]
-        subscribed[NAS_TOPIC] = FEEDS[NAS_TOPIC]
-        subscribed[BACKUP_TOPIC] = FEEDS[BACKUP_TOPIC]
-        subscribed[NETWORK_TOPIC] = FEEDS[NETWORK_TOPIC]
-        subscribed[ROUTERS_TOPIC] = FEEDS[ROUTERS_TOPIC]
-
-    overrides = config.get("feed_topics", {})
-    permitted = {"weather": "home/outdoor/weather", "aqi": "home/outdoor/aqi", "forecast": FORECAST_TOPIC}
-    if not isinstance(overrides, dict) or overrides.keys() - permitted.keys():
-        raise ValueError("invalid feed topics")
-    mapped = {topic: topic_name(overrides.get(kind, topic)) for kind, topic in permitted.items()}
-    topic_map = {}
-    for topic in subscribed:
-        wire = namespace + topic[len("cgdn1"):] if topic.startswith("cgdn1/") else mapped.get(topic, topic)
-        if wire in topic_map or wire == namespace + "/control/set":
-            raise ValueError("colliding MQTT topics")
-        topic_map[wire] = topic
+        topics[TRANSMISSION_TOPIC] = FEEDS[TRANSMISSION_TOPIC]
+        topics[NAS_TOPIC] = FEEDS[NAS_TOPIC]
+        topics[BACKUP_TOPIC] = FEEDS[BACKUP_TOPIC]
+        topics[NETWORK_TOPIC] = FEEDS[NETWORK_TOPIC]
+        topics[ROUTERS_TOPIC] = FEEDS[ROUTERS_TOPIC]
 
     def on_connect(client, userdata, flags, reason, properties):
         if reason == 0:
-            client.subscribe([(topic, 1) for topic in topic_map])
-
-    def set_connected(ready):
-        overview.connected(ready)
-        if controls is not None:
-            controls.connected(ready)
+            client.subscribe([(topic, 1) for topic in topics])
 
     def on_subscribe(client, userdata, mid, granted, properties):
-        set_connected(len(granted) == len(topic_map) and all(code.value in (0, 1, 2) for code in granted))
-
-    def on_message(client, userdata, msg):
-        topic = topic_map.get(msg.topic)
-        if controls is not None and topic in (RESULT_TOPIC, NOTICE_TOPIC):
-            controls.receive(topic, msg.payload, msg.retain)
-        else:
-            overview.ingest(topic, msg.payload, getattr(msg.properties, "MessageExpiryInterval", None))
-
+        overview.connected(len(granted) == len(topics) and all(code.value in (0, 1, 2) for code in granted))
 
     client.on_connect = on_connect
     client.on_subscribe = on_subscribe
-    client.on_disconnect = lambda client, userdata, reason, properties: set_connected(False)
-    client.on_message = on_message
+    client.on_disconnect = lambda client, userdata, reason, properties: overview.connected(False)
+    client.on_message = lambda client, userdata, msg: overview.ingest(
+        msg.topic, msg.payload, getattr(msg.properties, "MessageExpiryInterval", None))
     client.connect_async(config["broker"], config.get("port", 1883), 20)
     client.loop_start()
     return client
@@ -615,22 +554,36 @@ def mqtt_start(overview, config, controls=None):
 
 def notification_command(value, now):
     """Validate the browser draft and form the bounded, exact-topic V1 packet."""
-    if not isinstance(value, dict) or value.keys() != CONTROL_SCHEMA["notify"].keys():
+    required = {"title", "body", "duration", "wake", "urgent"}
+    optional = {"persistent", "led"}
+    if not isinstance(value, dict) or not required <= value.keys() <= (required | optional):
         raise ValueError("invalid notification fields")
-    return packet_for(dict(value, op="notify"), now)
+    for name, limit in (("title", 48), ("body", 180)):
+        text = value[name]
+        if (type(text) is not str or len(text.encode("utf-8")) > limit
+                or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text)):
+            raise ValueError("invalid notification text")
+    persistent = value.get("persistent", False)
+    led = value.get("led", True)
+    if type(persistent) is not bool or type(led) is not bool:
+        raise ValueError("invalid notification options")
+    dur_ok = number(value["duration"], 0, 0, integer=True) if persistent else number(value["duration"], 5, 120, integer=True)
+    if (not value["body"].strip(" ") or not dur_ok
+            or type(value["wake"]) is not bool or type(value["urgent"]) is not bool):
+        raise ValueError("invalid notification options")
+    packet = {"v": 1, "ts": now, "ttl": 15, "id": uuid.uuid4().hex, "op": "notify", **value}
+    worst = {**packet, "ts": 4294967295}
+    wire = json.dumps(worst, ensure_ascii=False, separators=(",", ":")).replace("/", "\\/")
+    if len(wire.encode("utf-8")) > 512:
+        raise ValueError("notification exceeds the MQTT payload limit")
+    return packet
 
 
-def handler_for(overview, username, password, *, fixture=False, controls=None, secure=False,
-                hosts=("127.0.0.1", "localhost"), device_webui_url=None, router_labels=()):
-    if (type(username) is not str or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", username)
-            or type(password) is not str or not 16 <= len(password) <= 256):
-        raise ValueError("dashboard credentials are required")
+def handler_for(overview, username, password, *, fixture=False):
     token = base64.b64encode(f"{username}:{password}".encode("utf-8"))
     allowed = {route: ((ROOT / filename).read_bytes(), mime) for route, (filename, mime) in ASSETS.items()}
-    csrf = secrets.token_urlsafe(32)
-    scheme, standard_port = ("https", 443) if secure else ("http", 80)
+    csrf = secrets.token_urlsafe(32) if fixture else ""
     attempts = deque(maxlen=6)
-    attempts_lock = Lock()
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 3
@@ -651,57 +604,48 @@ def handler_for(overview, username, password, *, fixture=False, controls=None, s
             if status == 401:
                 self.send_header("WWW-Authenticate", 'Basic realm="Smart Room Dashboard", charset="UTF-8"')
             if status == 405:
-                self.send_header("Allow", "GET, HEAD, POST")
+                self.send_header("Allow", "GET, HEAD")
             self.end_headers()
             if not head:
                 self.wfile.write(body)
 
         def authorized(self, head=False):
             port = self.server.server_port
-            host_headers = self.headers.get_all("Host", [])
-            allowed_hosts = {f"{host}:{port}" for host in hosts}
-            if port == standard_port:
-                allowed_hosts.update(hosts)
-            if (len(host_headers) != 1 or host_headers[0] not in allowed_hosts
+            if (len(self.headers.get_all("Host", [])) != 1
+                    or self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}")
                     or self.headers.get("Sec-Fetch-Site") == "cross-site"):
                 self.respond(403, head=head)
                 return False
-            credentials = self.headers.get_all("Authorization", [])
-            auth = credentials[0].split(maxsplit=1) if len(credentials) == 1 else []
+            auth = self.headers.get("Authorization", "").split(maxsplit=1)
             if (len(auth) != 2 or auth[0].lower() != "basic"
                     or not secrets.compare_digest(auth[1].encode("utf-8"), token)):
                 self.respond(401, head=head)
                 return False
             return True
 
-        def respond_json(self, status, value, *, head=False):
-            self.respond(status, encode(value), "application/json; charset=utf-8", head=head)
-
         def read(self, head=False):
             if not self.authorized(head):
                 return
-            path = self.path
-            if path == "/api/v1/overview":
-                data = dict(overview.read(), fixture=fixture, control_available=controls is not None)
-                if device_webui_url:
-                    data["device_webui_url"] = device_webui_url
-                if router_labels:
-                    data["router_labels"] = router_labels
-                self.respond_json(200, data, head=head)
-            elif (fixture or controls is not None) and path == "/api/v1/control/session":
-                self.respond_json(200, {"csrf": csrf}, head=head)
-            elif controls is not None and path == "/api/v1/control/state":
-                self.respond_json(200, controls.state(), head=head)
-            elif controls is not None and re.fullmatch(r"/api/v1/control/notification/[0-9a-f]{32}", path):
-                self.respond_json(200, controls.notice(path.rsplit("/", 1)[-1]), head=head)
-            elif path.startswith("/api/v1/history/"):
-                metric = path.removeprefix("/api/v1/history/")
-                if metric in SERIES or metric == "pm10":
-                    self.respond_json(200, overview.history(metric), head=head)
+            if self.path == "/api/v1/overview":
+                body = json.dumps(dict(overview.read(), fixture=fixture), allow_nan=False).encode("utf-8")
+                self.respond(200, body, "application/json; charset=utf-8", head=head)
+            elif self.path == "/api/v1/intel":
+                body = json.dumps(overview.intel(), allow_nan=False).encode("utf-8")
+                self.respond(200, body, "application/json; charset=utf-8", head=head)
+            elif fixture and self.path == "/api/v1/control/session":
+                self.respond(200, json.dumps({"csrf": csrf}).encode(), "application/json; charset=utf-8", head=head)
+            elif fixture and self.path == "/api/v1/transmission/failures":
+                body = json.dumps(overview.transmission_failures(), allow_nan=False).encode("utf-8")
+                self.respond(200, body, "application/json; charset=utf-8", head=head)
+            elif self.path.startswith("/api/v1/history/"):
+                metric = self.path.removeprefix("/api/v1/history/")
+                if metric in SERIES or metric == "indoor":
+                    body = json.dumps(overview.history(metric), allow_nan=False).encode("utf-8")
+                    self.respond(200, body, "application/json; charset=utf-8", head=head)
                 else:
                     self.respond(404, head=head)
-            elif path in allowed:
-                self.respond(200, *allowed[path], head=head)
+            elif self.path in allowed:
+                self.respond(200, *allowed[self.path], head=head)
             else:
                 self.respond(404, head=head)
 
@@ -712,185 +656,143 @@ def handler_for(overview, username, password, *, fixture=False, controls=None, s
             self.read(head=True)
 
         def do_POST(self):
-            if not self.authorized():
-                return
-            live = controls is not None and self.path == "/api/v1/control/set"
-            validate_fixture = fixture and self.path == "/api/v1/control/notification"
-            if not live and not validate_fixture:
+            # Drain a small declared body before any rejection; closing with unread
+            # data makes some clients see an aborted connection instead of the status.
+            declared = self.headers.get("Content-Length", "")
+            payload = b""
+            if declared.isdigit() and int(declared) <= 512 and not self.headers.get("Transfer-Encoding"):
+                # A short wait: a client may declare a length and send nothing.
+                self.connection.settimeout(0.5)
+                try:
+                    payload = self.rfile.read(int(declared))
+                except TimeoutError:
+                    payload = b""
+                finally:
+                    self.connection.settimeout(self.timeout)
+            if not fixture or self.path not in ("/api/v1/control/notification", "/api/v1/intel/action", "/api/v1/transmission/ack"):
                 self.respond(405)
                 return
-            if self.headers.get_all("Origin", []) != [f"{scheme}://{self.headers['Host']}"]:
-                self.respond(403)
+            if not self.authorized():
                 return
             provided = self.headers.get_all("X-CGDN1-CSRF", [])
-            if ((live and provided) or
-                    (validate_fixture and (len(provided) != 1 or
-                                           not secrets.compare_digest(provided[0].encode(), csrf.encode())))):
+            if self.headers.get_all("Origin", []) != ["http://" + self.headers["Host"]]:
                 self.respond(403)
                 return
             length = self.headers.get_all("Content-Length", [])
-            if (self.headers.get_all("Transfer-Encoding") or len(length) != 1
-                    or not re.fullmatch(r"[0-9]{1,3}", length[0]) or not 1 <= int(length[0]) <= 512):
+            if (self.headers.get_all("Transfer-Encoding")
+                    or len(length) != 1 or not length[0].isdigit() or not 2 <= int(length[0]) <= 512):
                 self.respond(413)
                 return
             if self.headers.get_all("Content-Type", []) != ["application/json"]:
                 self.respond(415)
                 return
-            if validate_fixture:
-                with attempts_lock:
-                    received = time.monotonic()
-                    while attempts and received - attempts[0] >= 60:
-                        attempts.popleft()
-                    allowed_attempt = len(attempts) < attempts.maxlen
-                    if allowed_attempt:
-                        attempts.append(received)
-                if not allowed_attempt:
-                    self.respond(429)
-                    return
-            try:
-                raw = self.rfile.read(int(length[0]))
-                if len(raw) != int(length[0]):
-                    raise ValueError("incomplete body")
-                value = json.loads(raw, object_pairs_hook=json_object)
-                if live:
-                    submitted_csrf = value.pop("csrf", None) if type(value) is dict else None
-                    if type(submitted_csrf) is not str or not secrets.compare_digest(submitted_csrf.encode(), csrf.encode()):
+            if self.path == "/api/v1/transmission/ack":
+                try:
+                    raw = payload
+                    if len(raw) != int(length[0]):
+                        raise ValueError("incomplete body")
+                    body = json.loads(raw, object_pairs_hook=json_object)
+                    if not isinstance(body, dict) or body.keys() != {"csrf", "op", "key"}:
+                        raise ValueError("invalid body")
+                    tok = body.get("csrf")
+                    if type(tok) is not str or not secrets.compare_digest(tok.encode(), csrf.encode()):
                         self.respond(403)
                         return
-                    status, reply = controls.execute(value)
-                else:
-                    command = notification_command(value, int(time.time()))
-                    status, reply = 200, {"id": command["id"], "fixture": True, "status": "validated"}
-            except (ValueError, RecursionError, TimeoutError):
-                self.respond(400)
+                    result = overview.ack_transmission(body["op"], body["key"])
+                except (ValueError, RecursionError, TimeoutError):
+                    self.respond(400)
+                    return
+                self.respond(200, json.dumps(result, allow_nan=False).encode("utf-8"), "application/json; charset=utf-8")
                 return
-            self.respond_json(status, reply)
+            if self.path == "/api/v1/intel/action":
+                try:
+                    raw = payload
+                    if len(raw) != int(length[0]):
+                        raise ValueError("incomplete body")
+                    body = json.loads(raw, object_pairs_hook=json_object)
+                    if not isinstance(body, dict):
+                        raise ValueError("object required")
+                    tok = body.get("csrf") or (provided[0] if len(provided) == 1 else "")
+                    if type(tok) is not str or not secrets.compare_digest(tok.encode(), csrf.encode()):
+                        self.respond(403)
+                        return
+                    action = overview.handle_action(body)
+                except (ValueError, RecursionError, TimeoutError):
+                    self.respond(400)
+                    return
+                self.respond(200, json.dumps({"ok": True, "action": action}).encode(), "application/json; charset=utf-8")
+                return
+            if len(provided) != 1 or not secrets.compare_digest(provided[0].encode(), csrf.encode()):
+                self.respond(403)
+                return
+            received = time.monotonic()
+            while attempts and received - attempts[0] >= 60:
+                attempts.popleft()
+            if len(attempts) >= attempts.maxlen:
+                self.respond(429)
+                return
+            attempts.append(received)
+            try:
+                raw = payload
+                if len(raw) != int(length[0]):
+                    raise ValueError("incomplete body")
+                command = notification_command(json.loads(raw, object_pairs_hook=json_object), int(time.time()))
+            except (ValueError, RecursionError, TimeoutError) as exc:
+                if "MQTT payload limit" in str(exc):
+                    self.respond(413, json.dumps({"error": "wire size", "limit": 512}).encode(), "application/json; charset=utf-8")
+                else:
+                    self.respond(400)
+                return
+            result = {"id": command["id"], "fixture": True, "status": "validated"}
+            self.respond(200, json.dumps(result).encode(), "application/json; charset=utf-8")
 
         def unsupported(self):
-            if self.authorized():
-                self.respond(405)
+            self.respond(405)
 
-        do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_CONNECT = do_TRACE = unsupported
+        do_PUT = do_PATCH = do_DELETE = do_OPTIONS = unsupported
 
     return Handler
 
-
-class DashboardServer(ThreadingHTTPServer):
-    """Bound the number of local HTTP requests that can hold a worker."""
-
-    def __init__(self, endpoint, handler, tls=None):
-        self._slots = BoundedSemaphore(8)
-        super().__init__(endpoint, handler)
-        if tls is not None:
-            self.socket = tls.wrap_socket(self.socket, server_side=True, do_handshake_on_connect=False)
-
-    def process_request(self, request, address):
-        if not self._slots.acquire(blocking=False):
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, address)
-        except Exception:
-            self._slots.release()
-            raise
-
-    def process_request_thread(self, request, address):
-        try:
-            super().process_request_thread(request, address)
-        finally:
-            self._slots.release()
-
-    def handle_error(self, request, address):
-        # A disconnected browser can close before a result is available.
-        pass
-
-
-def server_config(config, port_override=None):
-    http = config.get("server", {})
-    bind = ipaddress.IPv4Address(http.get("bind", "127.0.0.1"))
-    port = port_override if port_override is not None else http.get("port", 8768)
-    if not number(port, 1, 65535, integer=True):
-        raise ValueError("invalid dashboard port")
-    certificate, key = http.get("tls_cert"), http.get("tls_key")
-    if bool(certificate) != bool(key) or (not bind.is_loopback and not certificate):
-        raise ValueError("network binding requires TLS certificate and key")
-    context = None
-    if certificate:
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        context.load_cert_chain(certificate, key)
-    hostname = http.get("hostname")
-    hosts = {str(bind)}
-    if str(bind) == "127.0.0.1":
-        hosts.add("localhost")
-    if bind.is_unspecified:
-        if not hostname:
-            raise ValueError("wildcard binding requires a dashboard hostname")
-        hosts.clear()
-    if hostname:
-        if not isinstance(hostname, str) or not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", hostname
-        ):
-            raise ValueError("invalid dashboard hostname")
-        hosts.add(hostname.lower())
-    return (str(bind), port), context, hosts
-
-
-def local_web_url(value):
-    if value is None or value == "":
-        return None
-    if type(value) is not str or len(value) > 256 or any(c.isspace() or ord(c) < 32 for c in value):
-        raise ValueError("invalid device Web UI URL")
-    target = urlsplit(value)
-    if (target.scheme not in ("http", "https") or not target.hostname or target.username is not None
-            or target.query or target.fragment or "\\" in value):
-        raise ValueError("invalid device Web UI URL")
-    # Accessing port also validates its numeric bounds.
-    if target.port == 0:
-        raise ValueError("invalid device Web UI port")
-    return value
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--fixture", type=Path, help="Load synthetic MQTT records and skip the broker")
-    parser.add_argument("--port", type=int)
+    parser.add_argument("--port", type=int, default=8768)
     args = parser.parse_args()
-    overview = Overview()
+    clk = [time.time()]
+    overview = Overview(clock=(lambda: clk[0]) if args.fixture else time.time)
     try:
         config_path = args.config.resolve()
         if ROOT.parents[1] in config_path.parents or config_path.stat().st_size > 8192:
             raise ValueError("private config required")
-        config = dashboard_config(json.loads(config_path.read_text(encoding="utf-8"), object_pairs_hook=json_object))
+        config = json.loads(config_path.read_text(encoding="utf-8"))
         auth = config["dashboard"]
         user, password = auth["username"], auth["password"]
         if not isinstance(user, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", user):
             raise ValueError("invalid dashboard user")
         if not isinstance(password, str) or not 16 <= len(password) <= 256:
             raise ValueError("invalid dashboard password")
-        endpoint, tls, hosts = server_config(config, args.port)
-        device_webui_url = local_web_url(config.get("device_webui_url"))
-        router_labels = config.get("router_labels", [])
-        if type(router_labels) is not list or len(router_labels) > 4 or any(
-            type(label) is not str or not re.fullmatch(r"[A-Za-z0-9 _.-]{1,24}", label) for label in router_labels
-        ):
-            raise ValueError("invalid router labels")
-        controls = None
         if args.fixture:
+            now_base = int(time.time())
             fixture = json.loads(args.fixture.read_text(encoding="utf-8"))
             overview.connected(fixture["connected"])
             records = [(r["topic"], r) for r in fixture.get("previous", [])]
             records.extend(fixture["records"].items())
             for topic, record in records:
                 payload = dict(record["payload"])
+                clk[0] = now_base - int(record.get("age_s", 0))
                 if payload["ts"] is not None:
-                    payload["ts"] = int(time.time()) - record["age_s"]
-                if topic == FORECAST_TOPIC:
+                    payload["ts"] = int(clk[0])
+                if topic in (FORECAST_TOPIC, AQI_FORECAST_TOPIC):
                     payload["base"] += payload["ts"]
-                    if payload["until"] is not None:
+                    if payload.get("until") is not None:
                         payload["until"] += payload["ts"]
                 if not overview.ingest(topic, json.dumps(payload).encode()):
-                    raise ValueError("invalid fixture record")
+                    raise ValueError(f"invalid fixture record: {topic}")
+            if isinstance(fixture.get("transmission_failures"), dict):
+                overview.set_tx_failures(fixture["transmission_failures"])
+            overview._clock = time.time
         else:
             mqtt_config = config["mqtt"]
             if not all(isinstance(mqtt_config[k], str) and 0 < len(mqtt_config[k]) <= 256
@@ -900,17 +802,10 @@ def main():
                 raise ValueError("invalid MQTT port")
             if password == mqtt_config["password"]:
                 raise ValueError("use separate account secrets")
-            for option in ("controls", "weather", "aqi", "forecast", "infra"):
-                if option in mqtt_config and type(mqtt_config[option]) is not bool:
-                    raise ValueError("invalid MQTT option")
-            if mqtt_config.get("controls", True):
-                controls = ControlGateway()
-    except (KeyError, TypeError, ValueError, OSError, AttributeError):
+    except (KeyError, TypeError, ValueError, OSError):
         parser.error("Invalid or unavailable private configuration or fixture")
-    handler = handler_for(overview, user, password, fixture=bool(args.fixture), controls=controls,
-                          secure=tls is not None, hosts=hosts, device_webui_url=device_webui_url, router_labels=router_labels)
-    with DashboardServer(endpoint, handler, tls) as server:
-        client = None if args.fixture else mqtt_start(overview, config["mqtt"], controls)
+    with HTTPServer(("127.0.0.1", args.port), handler_for(overview, user, password, fixture=bool(args.fixture))) as server:
+        client = None if args.fixture else mqtt_start(overview, config["mqtt"])
         try:
             server.serve_forever()
         except KeyboardInterrupt:

@@ -9,82 +9,81 @@ permissions:
   contents: read
 
 jobs:
-  source:
-    runs-on: windows-2025
-    timeout-minutes: 45
-    env:
-      ESPHOME_IDF_DEFAULT_TARGETS: esp32
-      PYTHONUTF8: '1'
-      PYTHONDONTWRITEBYTECODE: '1'
-    defaults:
-      run:
-        shell: pwsh
+  release-gates:
+    # Compiles every profile, then runs the whole suite with CI=true, where a skipped gate fails.
+    # Verifies source and images only. Runtime and physical checks stay manual (docs/TESTING.md).
+    name: release gates (all profiles, full suite)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0 # preference recovery rehearses archived revisions
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: "3.12"
+          cache: pip
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: pip install -r requirements.txt
+      - name: Compile-only secrets
+        run: python tools/ci_secrets.py
+      - name: Regenerate and compare assets
+        run: python tools/gen_sensor_assets.py --check
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/esphome
+          key: esphome-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+      - name: Compile upstream default
+        run: esphome compile cgdn1.yaml
+      - name: Compile upstream trial
+        run: esphome compile cgdn1_trial.yaml
+      - name: Compile production (standalone)
+        run: esphome compile cgdn1_prod.yaml
+      - name: Compile production (MQTT)
+        run: esphome compile cgdn1_prod_mqtt.yaml
+      - name: Safety gates and host regression tests
+        run: pytest -rs
+      - name: Check documentation links and release file list
+        run: python tools/check_public_docs.py --release-list release-files.txt
+
+  upstream-variants:
+    name: upstream (${{ matrix.variant }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The image that is flashed over stock first: the image checks matter most here.
+          - variant: trial
+            subs: "-s trial_mode true"
+          # Every option on.
+          - variant: all-options
+            subs: "-s trial_mode true -s portable true -s bthome true -s mqtt_messages true"
+          # Largest image (portable leaves the Bluetooth proxy out): the slot-size check.
+          - variant: largest
+            subs: "-s trial_mode true -s bthome true -s mqtt_messages true"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
-          python-version: '3.12'
-      - name: Install locked build and test tools
-        run: |
-          python -m venv .venv
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $SraScripts = Join-Path $PWD.Path '.venv\Scripts'
-          $SraPython = Join-Path $SraScripts 'python.exe'
-          & $SraPython -m pip install --no-deps -r requirements-lock.txt
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $SraPython -m pip check
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          Add-Content -Path $env:GITHUB_PATH -Value $SraScripts -Encoding utf8
-      - name: Write synthetic build credentials
-        run: |
-          $FixtureText=@'
-          wifi_ssid: "SRA CI fixture"
-          wifi_password: "synthetic-wifi-fixture"
-          api_key: "FIXTURE_KEY"
-          ota_password: "synthetic-ota-fixture"
-          ap_password: "synthetic-ap-fixture"
-          web_username: "fixture"
-          web_password: "synthetic-browser-fixture"
-          mqtt_broker: "192.0.2.3"
-          mqtt_username: "fixture"
-          mqtt_password: "synthetic-mqtt-fixture"
-          '@
-          $FixtureKey=[Convert]::ToBase64String([byte[]](0..31))
-          Set-Content -Encoding utf8 -LiteralPath secrets.yaml -Value ($FixtureText.Replace('FIXTURE_KEY', $FixtureKey))
-      - name: Regenerate and compare assets
-        run: python tools/gen_sensor_assets.py --check
-      - name: Compile both production profiles
-        run: |
-          foreach ($SraProfile in 'cgdn1_prod.yaml','cgdn1_prod_mqtt.yaml') {
-            python -m esphome config $SraProfile
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-            python -m esphome compile $SraProfile
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          }
-      - name: Run profile-aware host and image gates
-        run: |
-          $SraTests=@(
-            'tests/test_esphome_image.py', 'tests/test_nvs_protection.py', 'tests/test_public_profiles.py',
-            'tests/test_idf_preference_recovery.py',
-            'tests/test_sensor_assets.py', 'tests/test_stock_page.py', 'tests/test_display_math.py',
-            'tests/test_oled_protection.py', 'tests/test_display_layout.py', 'tests/test_prod_v01.py',
-            'tests/test_advisor_v02.py', 'tests/test_tcomp.py', 'tests/test_tcomp_heat.py',
-            'tests/test_smart_pages.py', 'tests/test_mqtt_control.py', 'tests/test_v030.py',
-            'tests/test_v045_infra_oled.py', 'tests/test_display_settings_recovery.py',
-            'tests/test_forecast_layout.py', 'tests/test_weather_clock.py', 'tests/test_weather_publish.py',
-            'tests/test_dashboard_backend.py', 'tests/test_dashboard_auth.py', 'tests/test_dashboard_control.py',
-            'tests/test_public_export.py', 'tests/test_infrastructure_profiles.py', 'tests/test_nas_v042.py',
-            'tests/test_backup_v043.py', 'tests/test_network_v044.py', 'tests/test_transmission_v041.py'
-          )
-          python -m pytest -q -rs @SraTests
-      - name: Check the nine dashboard views with synthetic local data
-        run: |
-          npm install -g '@playwright/cli@0.1.25' --no-audit --no-fund
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          playwright-cli.cmd install-browser chromium
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python tests/test_dashboard_browser.py
-      - name: Check documentation links
-        run: python tools/check_public_docs.py
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Compile-only secrets
+        run: python tools/ci_secrets.py
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/esphome
+          key: esphome-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+      - name: Compile
+        run: esphome ${{ matrix.subs }} compile cgdn1.yaml
+      - name: Image, partition and sdkconfig gates for this build
+        env:
+          CGDN1_IMAGE_TARGETS: cgdn1
+        run: pytest -rs tests/test_esphome_image.py

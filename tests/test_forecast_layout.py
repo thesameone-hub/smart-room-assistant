@@ -12,7 +12,7 @@ from test_v030 import ROOT, compile_cpp
 def test_forecast_layout(tmp_path):
     font_file = ROOT / "assets/fonts/RobotoCondensed-700.ttf"
     assert font_file.is_file(), "missing bundled OLED font"
-    font = ImageFont.truetype(str(font_file), 14)
+    font = ImageFont.truetype(str(font_file), 14, layout_engine=ImageFont.Layout.BASIC)
     shutil.copytree(ROOT / "components/cgdn1_display", tmp_path / "esphome/components/cgdn1_display")
     widths = ", ".join(str(round(font.getlength(chr(c)))) for c in range(32, 127))
     result = compile_cpp(tmp_path, r'''
@@ -58,10 +58,10 @@ int main() {
     assert len(cases) == 4
     assert all(label in cases[0] for label in ("23:30", "00:30", "100%", "H60°", "L-40°"))
     assert "Today" not in cases[1] and "H60°" not in cases[1]
-    assert "Open-Meteo" in cases[0] and "Open-Meteo" in cases[1]
-    assert "Forecast unavailable" in cases[2] and "Open-Meteo" not in cases[2]
+    assert "FORECAST" in cases[0] and "FORECAST" in cases[1]
+    assert "Forecast unavailable" in cases[2] and "WAIT" in cases[2]
     assert "SYSTEM INFO" in cases[3]
-    assert "23:30" in cases[1] and "t|8|42|0|23:30" in cases[1]
+    assert "23:30" in cases[1] and "t|6|36|0|23:30" in cases[1]
     for index, case in enumerate(cases):
         rows = [row.split("|") for row in case.splitlines()]
         for sx in range(-2, 3):

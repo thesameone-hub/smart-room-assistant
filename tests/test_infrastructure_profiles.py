@@ -61,13 +61,32 @@ def test_adapter_source_parses_and_requires_local_configuration(name):
     node = shutil.which("node")
     assert node, "Node is required for source syntax checks"
     text = (ROOT / "integrations" / name).read_text(encoding="utf-8")
+    if name.endswith("control.uc"):
+        script = r'''
+const fs = require("node:fs");
+const [shim, schedUc, ctlUc, fxUc] = process.argv.slice(1);
+const { load } = require(shim);
+const sched = load(schedUc);
+const ctl = load(ctlUc, { display_text: sched.display_text });
+const src = fs.readFileSync(fxUc, "utf8").replace(/^import .*$/gm, "").replace(/for \(let (\w+) in (\w+)\)/g, "for (let $1 of $2)");
+const fn = new Function("parse_settings", "exit", "print", src);
+fn(ctl.parse_settings, code => process.exit(code), () => {});
+'''
+        result = subprocess.run(
+            [node, "-e", script,
+             str(ROOT / "tests/fixtures/ucode-shim.cjs"),
+             str(ROOT / "integrations/dashboard/router/productivity_schedule.uc"),
+             str(ROOT / "integrations" / name),
+             str(ROOT / "tests/fixtures/dashboard_control.uc")],
+            text=True, encoding="utf-8", capture_output=True,
+        )
+        assert result.returncode == 0, result.stderr
+        return
     result = subprocess.run([node, "--check", "--input-type=module"], input=text, text=True,
                             encoding="utf-8", capture_output=True)
     assert result.returncode == 0, result.stderr
     if name.endswith("http.uc"):
-        assert "REMOTE_USER" in text and "expected_origin" in text
-    elif name.endswith("control.uc"):
-        assert "control_schema.json" in text
+        assert "expected_host" in text and "HTTP_ORIGIN" in text and "HTTP_SEC_FETCH_SITE" in text
     else:
         assert ".enabled != true" in text
         assert "-h %s -p %d" in text

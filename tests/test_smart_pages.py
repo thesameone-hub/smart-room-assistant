@@ -239,6 +239,7 @@ int main() {
     staged.shift_interval_s = 27;
     staged.dim_ratio_pct = 35;
     staged.infra_modes = {0, 0, 0, 0};
+    staged.intel_modes = {0, 0, 0};
     if (restore_v2) {
       staged.order = migrate_legacy_order({0, 1, 3, 2, 4, 5, 6, 7, 9, 8});
       staged.page_mask = 0x305;
@@ -280,7 +281,7 @@ def test_sensor_layouts_at_all_pixel_shifts(tmp_path):
     cache = ROOT / "assets/fonts"
     files = [cache / f"RobotoCondensed-{weight}.ttf" for weight in (700, 900)]
     assert all(file.exists() for file in files), "missing bundled OLED fonts"
-    fonts = [ImageFont.truetype(str(file), size) for file, size in zip(files, (14, 46))]
+    fonts = [ImageFont.truetype(str(file), size, layout_engine=ImageFont.Layout.BASIC) for file, size in zip(files, (14, 46))]
     # These glyph advances are used by the shared renderer for line fitting.
     glyphs = [*range(32, 127), 0xb0, 0xb3, 0xb5]
     widths = [
@@ -339,3 +340,23 @@ int main() {
                     output = Path(directory)
                     output.mkdir(parents=True, exist_ok=True)
                     image.save(output / f"smart-sensor-{index:02}.png")
+
+def test_per_page_dwell_and_pin(tmp_path):
+    compile_cpp(tmp_path, r"""
+#include <cassert>
+#include "smart_pages.h"
+using namespace esphome::cgdn1_display;
+int main() {
+  SmartNavigation nav;
+  assert(nav.dwell_seconds(CLOCK_PAGE, 45) == 45);
+  assert(nav.configure_dwell(CLOCK_PAGE, 300, true));
+  assert(!nav.configure_dwell(CLOCK_PAGE, 301, false));
+  assert(!nav.configure_dwell(-1, 15, true));
+  assert(!nav.configure_dwell(PAGE_COUNT + CUSTOM_PAGE_SLOTS, 15, true));
+  assert(nav.pinned(CLOCK_PAGE) && !nav.pinned(INFO_PAGE));
+  assert(nav.dwell_seconds(CLOCK_PAGE, 45) == 300);
+  assert(nav.dwell_seconds(INFO_PAGE, 45) == 45);
+  assert(nav.configure_dwell(CLOCK_PAGE, 0, false));
+  assert(!nav.pinned(CLOCK_PAGE) && nav.dwell_seconds(CLOCK_PAGE, 45) == 45);
+}
+""", DISPLAY)

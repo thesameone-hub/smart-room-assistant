@@ -105,8 +105,11 @@ extern "C" void nvs_close(nvs_handle_t) {}
 
 static smart_wire::Encoded raw(const SmartSettings &settings) {
   const auto record = smart_wire::encode(settings);
+  // The encoder picks the smallest format that holds the settings; any other length is a defect.
   assert(record.size == sizeof(UiPrefs) || record.size == smart_wire::V3_RECORD_SIZE ||
-         record.size == smart_wire::V4_RECORD_SIZE);
+         record.size == smart_wire::V4_RECORD_SIZE || record.size == smart_wire::V5_RECORD_SIZE ||
+         record.size == smart_wire::V6_RECORD_SIZE || record.size == smart_wire::V7_RECORD_SIZE ||
+         record.size == smart_wire::V8_RECORD_SIZE);
   return record;
 }
 
@@ -184,6 +187,92 @@ static size_t verify_cuts(NorPartition &seed, const SmartSettings &old, const Sm
   }
   storage.reset();
   return count * 2;
+}
+
+// The 85-byte IU v8 form that production stores once Productivity settings exist.
+static void v8_cases() {
+  SmartSettings v7, v8a, v8b;
+  v7.clock_24h = 1;
+  v7.dim_minutes = 10;
+  v8a = v7;
+  v8a.productivity_mode = 1;
+  v8b = v8a;
+  v8b.layouts[0] = SENSOR_MODERN;
+  assert(raw(v7).size == smart_wire::V7_RECORD_SIZE);
+  assert(raw(v8a).size == smart_wire::V8_RECORD_SIZE && raw(v8b).size == smart_wire::V8_RECORD_SIZE);
+
+  NorPartition seed;
+  boot(seed);
+  PagePreferences writer;
+  writer.load();
+  save(writer, v7, 0);
+  bool reclaimed = false;
+  size_t missing = 0;
+  size_t scenarios = verify_cuts(seed, v7, v8a, reclaimed, missing);  // upgrade of an older record
+  boot(seed);
+  PagePreferences upgraded;
+  upgraded.load();
+  assert(status(upgraded, "stored") && raw(upgraded.settings()).bytes == raw(v7).bytes);
+  save(upgraded, v8a, 0);
+  scenarios += verify_cuts(seed, v8a, v8b, reclaimed, missing);
+
+  // Loading an existing record writes nothing, so an upgrade alone cannot disturb it.
+  boot(seed);
+  const auto attempts = writes;
+  PagePreferences quiet;
+  quiet.load();
+  quiet.tick(10 * PagePreferences::WRITE_INTERVAL_MS);
+  assert(writes == attempts && status(quiet, "stored") && raw(quiet.settings()).bytes == raw(v8a).bytes);
+
+  // Capacity floor: fill other namespaces until only the gate's 88 entries remain available
+  // beyond the empty reclaim page, then replace the record many times.
+  nvs_handle_t handle;
+  assert(nvs_open("esphome", NVS_READWRITE, &handle) == ESP_OK);
+  for (int key = 0; key != 23; ++key) {
+    const auto name = "fixture_" + std::to_string(key);
+    assert(nvs_set_blob(handle, name.c_str(), &key, sizeof(key)) == ESP_OK);
+  }
+  nvs_handle_t filler;
+  assert(nvs_open("stock", NVS_READWRITE, &filler) == ESP_OK);
+  const auto available = [] {
+    nvs_stats_t stats{};
+    assert(storage->fillStats(stats) == ESP_OK);
+    assert(stats.total_entries == 4 * 126);
+    return static_cast<int>(stats.free_entries) - 126;
+  };
+  uint32_t value = 7;
+  int added = 0;
+  while (available() > 88) {
+    const auto name = "s" + std::to_string(added++);
+    assert(nvs_set_blob(filler, name.c_str(), &value, sizeof(value)) == ESP_OK);
+  }
+  const int floor_entries = available();
+  assert(floor_entries <= 88 && floor_entries >= 85);
+  PagePreferences rotating;
+  rotating.load();
+  size_t erases = seed.erase_count;
+  for (uint32_t i = 0; i != 600; ++i) {
+    save(rotating, i % 2 ? v8a : v8b, i);
+    assert(status(rotating, "stored"));
+    // Also replace a neighbouring preference so reclaimable entries spread across pages.
+    const int key = static_cast<int>(i % 23);
+    const auto name = "fixture_" + std::to_string(key);
+    assert(nvs_set_blob(handle, name.c_str(), &key, sizeof(key)) == ESP_OK);
+  }
+  assert(seed.erase_count > erases);
+  boot(seed);
+  PagePreferences after;
+  after.load();
+  assert(status(after, "stored") && raw(after.settings()).bytes == raw(v8a).bytes);
+  for (int key = 0; key != 23; ++key) {
+    const auto name = "fixture_" + std::to_string(key);
+    int stored = -1;
+    size_t size = sizeof(stored);
+    assert(nvs_get_blob(handle, name.c_str(), &stored, &size) == ESP_OK && stored == key);
+  }
+  std::printf("v8: %zu interruptions, %zu without a usable record; 600 replacements at %d available entries, %zu erases\n",
+              scenarios, missing, floor_entries, seed.erase_count - erases);
+  std::fflush(stdout);
 }
 
 int main() {
@@ -291,23 +380,9 @@ int main() {
   PagePreferences restored;
   restored.load();
   assert(status(restored, "stored") && raw(restored.settings()).bytes == snapshot.bytes);
-  assert(scenarios == 84 && missing == 4);
-  auto v4 = backup;
-  v4.page_mask |= 1U << DOWNLOADS_PAGE;
-  v4.infra_modes[0] = INFRA_ALWAYS;
-  assert(raw(v4).size == smart_wire::V4_RECORD_SIZE);
-  size_t v4_missing = 0;
-  bool v4_reclaimed = false;
-  const auto v4_scenarios = verify_cuts(seed, backup, v4, v4_reclaimed, v4_missing);
-  boot(seed);
-  PagePreferences v4_writer;
-  v4_writer.load();
-  save(v4_writer, v4, 0);
-  boot(seed);
-  PagePreferences v4_reader;
-  v4_reader.load();
-  assert(status(v4_reader, "stored") && raw(v4_reader.settings()).bytes == raw(v4).bytes);
-  std::printf("%zu V4 transition interruptions, %zu without a usable record\n", v4_scenarios, v4_missing);
+  // Measured with the 70 B V5 record (the 61 B record gave 84 scenarios and 4 without a record).
+  assert(scenarios == 88 && missing == 3);
+  v8_cases();
   std::printf("%zu simulated interruptions, including page reclamation, %zu without a usable record\n",
               scenarios, missing);
   storage.reset();

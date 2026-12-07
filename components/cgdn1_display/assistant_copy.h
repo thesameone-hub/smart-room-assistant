@@ -35,12 +35,27 @@ inline AssistantCopy assistant_copy(cgdn1_advisor::AdviceCode code,
     case AdviceCode::TEMP_LOW: return {"Room is cool", "Consider heating", &UI_ICON_THERMO_COLD};
     case AdviceCode::HUMI_HIGH: return {"High humidity", "Dehumidify", &UI_ICON_DROPLET_LG};
     case AdviceCode::HUMI_LOW: return {"Air is dry", "Consider humidifier", &UI_ICON_DROPLET_LG};
+    case AdviceCode::CONFLICT_CO2_OUTDOOR_PM: return {"CO2 vs outdoor PM", "Brief air or filter", &UI_ICON_WIND};
+    case AdviceCode::CONFLICT_BOTH_PM: return {"In & out PM high", "Prefer indoor filter", &UI_ICON_WINDOW_SHUT};
+    case AdviceCode::ACTION_IN_PROGRESS: return {"Action tracked", "Monitoring change", &UI_ICON_WIND};
+    case AdviceCode::ACTION_TARGET_REACHED: return {"Target reached", "Action goal met", &UI_ICON_CHECK_CIRCLE};
+    case AdviceCode::PRED_CO2_APPROACHING: return {"CO2 rising soon", "Plan fresh air", &UI_ICON_WIND};
+    case AdviceCode::PRED_PM25_APPROACHING: return {"PM2.5 rising", "Watch indoor sources", &UI_ICON_PURIFIER};
+    case AdviceCode::VENT_OPPORTUNITY: return {"Good air window", "Outdoor PM is lower", &UI_ICON_WIND};
   }
   return {"Air status", "Waiting for data", &UI_ICON_HOURGLASS};
 }
 
-inline const char *assistant_hint(bool snoozed) {
-  return snoozed ? "Snoozed" : "Tap centre: snooze";
+/// Hint for the actual slider position that snoozes the advice (0 left, 1 centre, 2 right).
+/// Returns "" when no position snoozes, so nothing is advertised that the slider cannot do.
+inline const char *assistant_hint(bool snoozed, int snooze_position = 2) {
+  if (snoozed) return "Snoozed";
+  switch (snooze_position) {
+    case 0: return "Tap left: snooze";
+    case 1: return "Tap centre: snooze";
+    case 2: return "Tap right: snooze";
+    default: return "";
+  }
 }
 
 }  // namespace esphome::cgdn1_display

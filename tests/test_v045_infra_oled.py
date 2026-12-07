@@ -50,13 +50,14 @@ int main() {
 
   // 2. V4 (62B IU\x04) encodes 14-page custom order, infra masks, and per-page infra modes
   SmartSettings v4;
-  v4.order = {CLOCK_PAGE, NETWORK_PAGE, DOWNLOADS_PAGE, FORECAST_PAGE, ASSISTANT_PAGE,
+  v4.order = migrate_v4_order({CLOCK_PAGE, NETWORK_PAGE, DOWNLOADS_PAGE, FORECAST_PAGE, ASSISTANT_PAGE,
               PM1_PAGE, PM25_PAGE, PM10_PAGE, CO2_PAGE, TEMP_PAGE, RH_PAGE,
-              NAS_PAGE, BACKUP_PAGE, INFO_PAGE};
+              NAS_PAGE, BACKUP_PAGE, INFO_PAGE});
   v4.page_mask = ALL_PAGES_V4;
   v4.rotation_mask = ALL_PAGES_V4 & ~INFO_MASK;
   v4.home_page = NETWORK_PAGE;
   v4.infra_modes = {INFRA_ACTIVE_OR_ATTENTION, INFRA_ATTENTION, INFRA_ALWAYS, INFRA_ATTENTION};
+  v4.intel_modes = {0, 0, 0};
   v4.layouts[5] = SENSOR_DETAILED;
   v4.smart_rotation = true;
   v4.attention_visit = true;
@@ -65,7 +66,8 @@ int main() {
 
   SmartSettings dec;
   assert(smart_wire::decode(enc.bytes.data(), enc.size, dec));
-  assert(dec.order == v4.order && dec.page_mask == v4.page_mask && dec.rotation_mask == v4.rotation_mask);
+  assert(dec.order == v4.order && (dec.page_mask & ALL_PAGES_V4) == v4.page_mask && (dec.rotation_mask & ALL_PAGES_V4) == v4.rotation_mask);
+  assert(dec.page_mask == ALL_PAGES_V5);  // V4 Smart/All-pages upgrades enable conditional V5 intel pages
   assert(dec.home_page == NETWORK_PAGE && dec.infra_modes == v4.infra_modes);
   assert(dec.layouts[5] == SENSOR_DETAILED && dec.smart_rotation && dec.attention_visit);
 
@@ -92,9 +94,9 @@ def test_python_v4_snapshot_validation_and_rollback_projection(tmp_path):
 using namespace esphome::cgdn1_display;
 int main() {
   SmartSettings s;
-  s.order = {CLOCK_PAGE, NETWORK_PAGE, DOWNLOADS_PAGE, FORECAST_PAGE, ASSISTANT_PAGE,
+  s.order = migrate_v4_order({CLOCK_PAGE, NETWORK_PAGE, DOWNLOADS_PAGE, FORECAST_PAGE, ASSISTANT_PAGE,
              PM1_PAGE, PM25_PAGE, PM10_PAGE, CO2_PAGE, TEMP_PAGE, RH_PAGE,
-             NAS_PAGE, BACKUP_PAGE, INFO_PAGE};
+             NAS_PAGE, BACKUP_PAGE, INFO_PAGE});
   s.page_mask = ALL_PAGES_V4;
   s.rotation_mask = ALL_PAGES_V4 & ~INFO_MASK;
   s.home_page = NETWORK_PAGE;
@@ -102,6 +104,7 @@ int main() {
   s.conditional = 1u << 3;
   s.targets[3] = {0, 1000, 50};
   s.infra_modes = {INFRA_ACTIVE_OR_ATTENTION, INFRA_ATTENTION, INFRA_ALWAYS, INFRA_ATTENTION};
+  s.intel_modes = {0, 0, 0};
   const auto enc = smart_wire::encode(s);
   const auto hx = smart_wire::to_hex(enc.bytes, enc.size);
   std::cout << hx.data();
@@ -147,7 +150,7 @@ int main() {
   nav.refresh(s, samples, 1000, ctx);
   assert(nav.effective().page_mask == ((1u << CLOCK_PAGE) | INFO_MASK));
   assert(nav.attention() == 0);
-  assert(std::string(nav.reasons()) == "hhhhhhiiii");
+  assert(std::string(nav.reasons()) == "hhhhhhiiiihhh");
 
   // Downloads active -> visible ('a'), not rotating as alert unless faulted
   ctx.infra_active[0] = true;
@@ -220,7 +223,7 @@ int main() {{
   auto r_net = object(R"({net_json})", doc);
   assert(r_net && ctx.accept_network(r_net, now));
   assert(ctx.network(now).gw == LinkState::OK && ctx.network(now).temp_c == 61);
-  assert(ctx.network(now + 185).ts == 0);  // Locally detects Router 3 offline when TTL expires
+  assert(ctx.network(now + 185).ts == 0);  // Locally detects collector offline when TTL expires
 
   auto r_rtr = object(R"({rtr_json})", doc);
   assert(r_rtr && ctx.accept_routers(r_rtr, now));
@@ -231,7 +234,7 @@ int main() {{
   const std::string c_raw = std::string(R"({{"v":1,"ts":1796016600,"ttl":15,"id":"0123456789abcdef0123456789abcdef","op":"smart_pages","order":"019234567abcd8","visible":16383,"rotate":16127,"home":13,"return_minutes":15,"sensors":")") + std::string(80, '0') + R"("}})";
   auto rc = object(c_raw, doc);
   assert(rc && parse_control(rc, 1796016600, cmd));
-  assert(cmd.settings.home_page == NETWORK_PAGE && cmd.settings.order[13] == INFO_PAGE);
+  assert(cmd.settings.home_page == NETWORK_PAGE && cmd.settings.order.back() == INFO_PAGE);
 
   // Legacy 10-digit pages command still accepted cleanly
   Control leg;
@@ -284,8 +287,8 @@ def test_infra_oled_pages_bounds_pixel_shifts_and_previews(tmp_path):
     cache = ROOT / "assets/fonts"
     f_info_path = cache / "RobotoCondensed-700.ttf"
     assert f_info_path.is_file(), "missing bundled OLED font"
-    f_info = ImageFont.truetype(str(f_info_path), 14)
-    f_title = ImageFont.truetype(str(f_info_path), 16)
+    f_info = ImageFont.truetype(str(f_info_path), 14, layout_engine=ImageFont.Layout.BASIC)
+    f_title = ImageFont.truetype(str(f_info_path), 16, layout_engine=ImageFont.Layout.BASIC)
     glyphs = [*range(32, 127), 0xB0, 0xB7]
     widths = [
         ",".join(str(round(font.getlength(chr(code)))) for code in glyphs)
@@ -393,6 +396,10 @@ int main() {
     NetworkView v{true, true, 1, 2, 1, 2, false, true, false, false, 1, 9000, 1.45f, 78, 68, 12.0f, 3.0f, 3, 4, {1, 2, 1, 1}};
     draw_network_page(v, m_info, m_title, pr, pl);
   });
+  emit_frame("network_all_down", [&](auto pr, auto pl) {
+    NetworkView v{true, true, 1, 1, 1, 1, true, true, false, false, 0, 43210, 0.42f, 54, 61, 128.4f, 24.1f, 0, 4, {2, 2, 2, 2}};
+    draw_network_page(v, m_info, m_title, pr, pl);
+  });
   emit_frame("network_stale", [&](auto pr, auto pl) {
     NetworkView v{false, false, 0, 0, 0, 0, false, false, false, false, 0, 0, NAN, -1, -1, NAN, NAN, 0, 0, {0, 0, 0, 0}};
     draw_network_page(v, m_info, m_title, pr, pl);
@@ -413,8 +420,11 @@ int main() {
         elif cur is not None:
             cur["items"].append(line)
 
-    assert len(frames) == 16
+    assert len(frames) == 17
     preview_dir = os.getenv("CGDN1_PREVIEW_DIR")
+    all_down = next(f for f in frames if f["name"] == "network_all_down")["items"]
+    # Previously the four-state string consumed the row and silently dropped the "Routers" label.
+    assert any(i.endswith("|Down") for i in all_down) and any(i.endswith("|R1 R2 R3 R4") for i in all_down)
     for frame in frames:
         for sx in range(-2, 3):
             for sy in range(-2, 3):
@@ -428,6 +438,8 @@ int main() {
                         img.putpixel((x, y), 1)
                     else:
                         x, y, align, is_t, txt = int(parts[1]) + sx, int(parts[2]) + sy, int(parts[3]), int(parts[4]), parts[5]
+                        if frame["name"].startswith("network_"):
+                            assert ".." not in txt, f"{frame['name']} truncated text '{txt}'"
                         font = f_title if is_t else f_info
                         anchor = "rt" if align == 1 else ("mt" if align == 2 else "lt")
                         box = draw.textbbox((x, y), txt, font=font, anchor=anchor)
@@ -440,3 +452,139 @@ int main() {
                     out_dir.mkdir(parents=True, exist_ok=True)
                     sfx = "0" if sx == 0 else ("m2" if sx < 0 else "p2")
                     img.save(out_dir / f"{frame['name']}_{sfx}.png")
+
+
+def test_g4_contracts_accept_transmission_details_cpp(tmp_path):
+    headers = list((ROOT / ".esphome/build").glob("*/managed_components/bblanchon__arduinojson/src"))
+    if not headers:
+        pytest.skip("pinned ArduinoJson headers unavailable")
+    compile_cpp(tmp_path, r'''
+#include <cassert>
+#include <cstring>
+#include "contracts.h"
+using namespace cgdn1_mqtt;
+
+int main() {
+  JsonDocument doc;
+  Context ctx;
+  const uint32_t now = 1796120100u;
+
+  // 13-key legacy payload (old Router): accepted, defaults fail_name="" / fail_err=NONE / failed_ack=0
+  auto r13 = object(R"({"v":1,"ts":1796120090,"src":"transmission","avail":true,"err":null,"active":0,"queued":0,"down_bps":0,"up_bps":0,"progress":null,"failed":1,"last_event":"failed","last_event_ts":1796120080})", doc);
+  assert(r13 && ctx.accept_transmission(r13, now));
+  assert(ctx.transmission(now).failed == 1 && ctx.transmission(now).fail_name[0] == '\0' && ctx.transmission(now).fail_err == TxFailErr::NONE);
+
+  // 17-key G4 payload with UTF-8 name, local error, and fack
+  auto r17 = object(R"({"v":1,"ts":1796120095,"src":"transmission","avail":true,"err":null,"active":1,"queued":0,"down_bps":100000,"up_bps":5000,"progress":50,"failed":2,"fid":42,"fname":"Ubuntu-\u20ac-ISO.iso","ferr":"local","fack":1,"last_event":"failed","last_event_ts":1796120090})", doc);
+  assert(r17 && ctx.accept_transmission(r17, now));
+  auto tx = ctx.transmission(now);
+  assert(tx.failed == 2 && tx.fid == 42u && tx.failed_ack == 1);
+  assert(tx.fail_err == TxFailErr::LOCAL && std::strcmp(tx.fail_name.data(), "Ubuntu-\xe2\x82\xac-ISO.iso") == 0);
+
+  // Reject invalid ferr, control char in fname, overlong fname, or fname when failed==0
+  auto bad_ferr = object(R"({"v":1,"ts":1796120096,"src":"transmission","avail":true,"err":null,"active":0,"queued":0,"down_bps":0,"up_bps":0,"progress":null,"failed":1,"fid":43,"ferr":"other","last_event":null,"last_event_ts":null})", doc);
+  assert(bad_ferr && !ctx.accept_transmission(bad_ferr, now));
+  auto bad_ctrl = object(R"({"v":1,"ts":1796120096,"src":"transmission","avail":true,"err":null,"active":0,"queued":0,"down_bps":0,"up_bps":0,"progress":null,"failed":1,"fid":43,"fname":"bad\u0007name","last_event":null,"last_event_ts":null})", doc);
+  assert(bad_ctrl && !ctx.accept_transmission(bad_ctrl, now));
+  auto bad_zero = object(R"({"v":1,"ts":1796120096,"src":"transmission","avail":true,"err":null,"active":0,"queued":0,"down_bps":0,"up_bps":0,"progress":null,"failed":0,"fid":0,"fname":"stale","last_event":null,"last_event_ts":null})", doc);
+  assert(bad_zero && !ctx.accept_transmission(bad_zero, now));
+
+  // Clearing failed -> 0 clears fail_name, fail_err, fid while accepting fack
+  auto clr = object(R"({"v":1,"ts":1796120098,"src":"transmission","avail":true,"err":null,"active":0,"queued":0,"down_bps":0,"up_bps":0,"progress":null,"failed":0,"fid":0,"fack":2,"last_event":null,"last_event_ts":null})", doc);
+  assert(clr && ctx.accept_transmission(clr, now));
+  tx = ctx.transmission(now);
+  assert(tx.failed == 0 && tx.fid == 0 && tx.failed_ack == 2 && tx.fail_err == TxFailErr::NONE && tx.fail_name[0] == '\0');
+  return 0;
+}
+''', headers[0], MQTT_DIR)
+
+
+def test_g4_downloads_failure_oled_layout_and_bounds_cpp(tmp_path):
+    """Verify G4 Downloads OLED layouts, (+N) suffix preservation, 25-shift bounds, and no 'acked' line."""
+    compile_cpp(tmp_path, r'''
+#include <cassert>
+#include <cstring>
+#include <functional>
+#include <string>
+#include <vector>
+#include "infra_pages.h"
+using namespace esphome::cgdn1_display;
+
+struct DrawCall { int x, y, align; bool title; std::string text; };
+
+static void check_case(const DownloadsView &v, int char_w_info, int char_w_title,
+                       std::vector<DrawCall> &calls) {
+  calls.clear();
+  std::function<int(const std::string &)> m_info = [&](const std::string &s) { return int(s.size()) * char_w_info; };
+  std::function<int(const std::string &)> m_title = [&](const std::string &s) { return int(s.size()) * char_w_title; };
+  auto pr =[&](int x, int y, int align, bool is_t, const char *txt) {
+    calls.push_back({x, y, align, is_t, txt});
+    const int w = is_t ? m_title(txt) : m_info(txt);
+    const int h = is_t ? 16 : 14;
+    const int left = align == 1 ? x - w : (align == 2 ? x - w / 2 : x);
+    const int right = left + w;
+    for (int sx = -2; sx <= 2; ++sx) {
+      for (int sy = -2; sy <= 2; ++sy) {
+        assert(left + sx >= 2 && right + sx <= 158);
+        assert(y + sy >= 16 && y + h + sy <= 126);
+      }
+    }
+  };
+  auto pl = [&](int x, int y) {
+    for (int sx = -2; sx <= 2; ++sx)
+      for (int sy = -2; sy <= 2; ++sy)
+        assert(x + sx >= 2 && x + sx < 158 && y + sy >= 16 && y + sy < 126);
+  };
+  draw_downloads_page(v, m_info, m_title, pr, pl);
+}
+
+static bool has_text(const std::vector<DrawCall> &calls, const char *needle) {
+  for (const auto &c : calls)
+    if (c.text.find(needle) != std::string::npos) return true;
+  return false;
+}
+
+int main() {
+  std::vector<DrawCall> calls;
+  // Test both standard (7/8 px) and wide monospace (9/10 px) metrics
+  for (int cw : {7, 9}) {
+    // 1. Single local failure
+    DownloadsView v1{};
+    v1.mqtt_online = v1.fresh = v1.avail = true;
+    v1.failed = 1; v1.fail_err = 1;
+    std::strcpy(v1.fail_name, "Linux-ISO-2026.iso");
+    check_case(v1, cw, cw + 1, calls);
+    assert(has_text(calls, "FAIL") && has_text(calls, "1 failed") && has_text(calls, "Local error"));
+
+    // 2. Multi tracker failure with max 48B name: (+2) suffix MUST survive truncation
+    DownloadsView v2{};
+    v2.mqtt_online = v2.fresh = v2.avail = true;
+    v2.failed = 3; v2.fail_err = 2;
+    std::strcpy(v2.fail_name, "VeryLongReleaseArchiveNameForTestingTruncation48");
+    check_case(v2, cw, cw + 1, calls);
+    assert(has_text(calls, "FAIL") && has_text(calls, "3 failed") && has_text(calls, "(+2)") && has_text(calls, "Tracker error"));
+
+    // 3. Active + failure simultaneously: FAIL tag beats ACTIVE, progress bar + Loc: prefix + (+1)
+    DownloadsView v3{};
+    v3.mqtt_online = v3.fresh = v3.avail = true;
+    v3.active = 2; v3.progress = 55; v3.down_bps = 1500000; v3.failed = 2; v3.fail_err = 1;
+    std::strcpy(v3.fail_name, "ExtremelyLongFailedTorrentNameThatNeedsFitting");
+    check_case(v3, cw, cw + 1, calls);
+    assert(has_text(calls, "FAIL") && !has_text(calls, "ACTIVE") && has_text(calls, "Loc:") && has_text(calls, "(+1)"));
+
+    // 4. Legacy old-Router failure (no fail_name, no fail_err)
+    DownloadsView v4{};
+    v4.mqtt_online = v4.fresh = v4.avail = true;
+    v4.failed = 1;
+    check_case(v4, cw, cw + 1, calls);
+    assert(has_text(calls, "FAIL") && has_text(calls, "Check dashboard") && has_text(calls, "Needs attention"));
+
+    // 5. Idle (e.g. after all failures acknowledged): IDLE tag and NO "acked" text
+    DownloadsView v5{};
+    v5.mqtt_online = v5.fresh = v5.avail = true;
+    check_case(v5, cw, cw + 1, calls);
+    assert(has_text(calls, "IDLE") && !has_text(calls, "acked"));
+  }
+  return 0;
+}
+''', DISPLAY)

@@ -32,7 +32,7 @@ static const uint8_t INIT_B[] = {0xAE, 0x20, 0x00, 0x81, 0xD0, 0xAD, 0x00, 0xA0,
                                  0x98, 0x00, 0xDB, 0x2B, 0xDA, 0xC0, 0xA4, 0xA6};
 static constexpr size_t INIT_B_CONTRAST_IDX = 4;
 
-static const char *const PATTERN_NAMES[] = {"off", "orientation", "checkerboard", "white"};
+static const char *const PATTERN_NAMES[] = {"off", "orientation", "checkerboard", "white", "grayscale"};
 
 void Cgdn1Display::resolve_variant_() {
   if (this->variant_cfg_ != VARIANT_AUTO) {
@@ -56,6 +56,7 @@ void Cgdn1Display::resolve_variant_() {
 void Cgdn1Display::setup() {
   this->buffer_ = cgdn1_display_fb;
   memset(this->buffer_, 0, FB_SIZE);
+  memset(cgdn1_display_stream, 0, B_STREAM_SIZE);
   this->resolve_variant_();
   const bool b = this->variant_ == VARIANT_B;
   this->apply_brightness_();  // restored "Display brightness" -> the init contrast byte
@@ -216,7 +217,7 @@ void Cgdn1Display::apply_brightness_() {
 }
 
 void Cgdn1Display::set_test_pattern(TestPattern p) {
-  if (p > TEST_PATTERN_WHITE)
+  if (p > TEST_PATTERN_GRAYSCALE)
     p = TEST_PATTERN_OFF;
   this->pattern_ = p;
   ESP_LOGI(TAG, "test pattern: %s", PATTERN_NAMES[p]);
@@ -227,7 +228,7 @@ void Cgdn1Display::set_test_pattern(TestPattern p) {
 }
 
 bool Cgdn1Display::set_test_pattern(const char *name) {
-  for (uint8_t i = 0; i <= TEST_PATTERN_WHITE; i++) {
+  for (uint8_t i = 0; i <= TEST_PATTERN_GRAYSCALE; i++) {
     if (strcmp(name, PATTERN_NAMES[i]) == 0) {
       this->set_test_pattern(static_cast<TestPattern>(i));
       return true;
@@ -261,10 +262,72 @@ void Cgdn1Display::draw_glyph_(int x, int y, char c, int scale) {
   }
 }
 
+// 3x5 hex digits '0'..'F' for bounded grayscale calibration labels (row-major, bit 2 = left).
+static const uint8_t HEX3X5[16][5] = {
+    {0x7, 0x5, 0x5, 0x5, 0x7},  // 0
+    {0x2, 0x6, 0x2, 0x2, 0x7},  // 1
+    {0x7, 0x1, 0x7, 0x4, 0x7},  // 2
+    {0x7, 0x1, 0x7, 0x1, 0x7},  // 3
+    {0x5, 0x5, 0x7, 0x1, 0x1},  // 4
+    {0x7, 0x4, 0x7, 0x1, 0x7},  // 5
+    {0x7, 0x4, 0x7, 0x5, 0x7},  // 6
+    {0x7, 0x1, 0x2, 0x2, 0x2},  // 7
+    {0x7, 0x5, 0x7, 0x5, 0x7},  // 8
+    {0x7, 0x5, 0x7, 0x1, 0x7},  // 9
+    {0x7, 0x5, 0x7, 0x5, 0x5},  // A
+    {0x6, 0x5, 0x6, 0x5, 0x6},  // B
+    {0x7, 0x4, 0x4, 0x4, 0x7},  // C
+    {0x6, 0x5, 0x5, 0x5, 0x6},  // D
+    {0x7, 0x4, 0x6, 0x4, 0x7},  // E
+    {0x7, 0x4, 0x6, 0x4, 0x4},  // F
+};
+
+void Cgdn1Display::draw_hex_digit_(int x, int y, uint8_t nibble, Color color) {
+  const uint8_t *rows = HEX3X5[nibble & 0x0Fu];
+  for (int r = 0; r < 5; r++)
+    for (int col = 0; col < 3; col++)
+      if (rows[r] & (0x4u >> col))
+        this->draw_pixel_at(x + col, y + r, color);
+}
+
+void Cgdn1Display::draw_grayscale_pattern_(int w, int h) {
+  // Bounded 16-step intensity ramp inside SAFE_MARGIN >= 2 px ([2, w-2) x [2, h-2)).
+  // Auto-expires after 2 min via oled_protection.h test_pattern_active timeout.
+  const Color c_frame = gray4_color(0x6);
+  const Color c_hi = gray4_color(0xF);
+  this->rectangle(2, 2, w - 4, h - 4, c_frame);
+  this->draw_glyph_(6, 6, this->variant_letter(), 1);
+  // 16 vertical bars: x = 8..151 (9 px each), y = 18..85 (68 px tall)
+  constexpr int x0 = 8;
+  constexpr int bar_w = 9;
+  constexpr int bar_y = 18;
+  constexpr int bar_h = 68;
+  for (uint8_t step = 0; step < 16; step++) {
+    const int bx = x0 + step * bar_w;
+    if (step > 0) {
+      this->filled_rectangle(bx, bar_y, bar_w, bar_h, gray4_color(step));
+    } else {
+      this->rectangle(bx, bar_y, bar_w, bar_h, gray4_color(0x4));
+    }
+    this->draw_hex_digit_(bx + 3, bar_y + bar_h + 4, step, (step & 1) ? gray4_color(0xA) : c_hi);
+  }
+  // Bottom 4-step reference patches (0x4, 0x8, 0xC, 0xF) for quick contrast check
+  const uint8_t ref[4] = {0x4, 0x8, 0xC, 0xF};
+  for (int i = 0; i < 4; i++) {
+    const int rx = 8 + i * 36;
+    this->filled_rectangle(rx, 102, 32, 16, gray4_color(ref[i]));
+    this->draw_hex_digit_(rx + 14, 107, ref[i], ref[i] >= 0xA ? display::COLOR_OFF : c_hi);
+  }
+}
+
 void Cgdn1Display::draw_test_pattern_() {
   // Drawn on the rotated (logical) canvas, so it shows what the firmware thinks is "up".
   const int w = this->get_width(), h = this->get_height();
   this->clear();
+  if (this->pattern_ == TEST_PATTERN_GRAYSCALE) {
+    this->draw_grayscale_pattern_(w, h);
+    return;
+  }
   if (this->pattern_ == TEST_PATTERN_WHITE) {
     this->fill(display::COLOR_ON);
     return;
@@ -321,9 +384,13 @@ void Cgdn1Display::clear_gram_b_() {
 
 void Cgdn1Display::write_frame_(bool force) {
   // Skip identical frames: values change every few seconds at most, the poll is 1 s.
+  // Hash the active hardware buffer (4-bpp stream on Panel B, 1-bpp fb on Panel A)
+  // so grayscale-only updates are always detected.
   uint32_t h = 2166136261u;  // FNV-1a
-  for (size_t i = 0; i < FB_SIZE; i++)
-    h = (h ^ this->buffer_[i]) * 16777619u;
+  const uint8_t *src = (this->variant_ == VARIANT_B) ? cgdn1_display_stream : this->buffer_;
+  const size_t len = (this->variant_ == VARIANT_B) ? B_STREAM_SIZE : FB_SIZE;
+  for (size_t i = 0; i < len; i++)
+    h = (h ^ src[i]) * 16777619u;
   if (!force && this->sent_valid_ && h == this->sent_hash_)
     return;
   if (this->variant_ == VARIANT_B) {
@@ -350,20 +417,11 @@ void Cgdn1Display::write_frame_b_() {
   // Stock FUN_400f1410: cmd 00, 10; then for GUI column x = 127 .. 1 one 80-byte line holding
   // that column's 160 rows at 4 bpp: byte i = rows 2i (low nibble) and 2i+1 (high nibble).
   // 127 x 80 B at 8 MHz ~ 10 ms.
-  // Lit pixel = 0xF like stock ("Display brightness" dims through the contrast byte instead).
-  const uint8_t lo = 0x0F, hi = 0xF0;
+  // cgdn1_display_stream is already packed in exact Panel B nibble order by draw_absolute_pixel_internal().
   this->command_(0x00);
   this->command_(0x10);
   for (int j = 0; j < B_LINES; j++) {
-    const int x = PANEL_W - 1 - j;
-    uint8_t *line = cgdn1_display_stream + j * B_LINE_BYTES;
-    for (int i = 0; i < B_LINE_BYTES; i++) {
-      const int y0 = 2 * i, y1 = 2 * i + 1;
-      const uint8_t p0 = (this->buffer_[x + (y0 / 8) * PANEL_W] >> (y0 & 7)) & 1;
-      const uint8_t p1 = (this->buffer_[x + (y1 / 8) * PANEL_W] >> (y1 & 7)) & 1;
-      line[i] = (p0 ? lo : 0x00) | (p1 ? hi : 0x00);
-    }
-    this->data_(line, B_LINE_BYTES);
+    this->data_(cgdn1_display_stream + j * B_LINE_BYTES, B_LINE_BYTES);
   }
 }
 
@@ -372,7 +430,10 @@ void Cgdn1Display::fill(Color color) {
     Display::fill(color);
     return;
   }
-  memset(this->buffer_, color.is_on() ? 0xFF : 0x00, FB_SIZE);
+  const uint8_t level4 = color_to_gray4(color);
+  memset(this->buffer_, level4 >= 8u ? 0xFF : 0x00, FB_SIZE);
+  const uint8_t packed = static_cast<uint8_t>((level4 << 4) | level4);
+  memset(cgdn1_display_stream, packed, B_STREAM_SIZE);
 }
 
 void HOT Cgdn1Display::draw_absolute_pixel_internal(int x, int y, Color color) {
@@ -382,12 +443,23 @@ void HOT Cgdn1Display::draw_absolute_pixel_internal(int x, int y, Color color) {
     y = PANEL_H - 1 - y;
   if (x < 0 || x >= PANEL_W || y < 0 || y >= PANEL_H)
     return;
+  const uint8_t level4 = color_to_gray4(color);
   uint8_t *p = this->buffer_ + x + (y / 8) * PANEL_W;
   const uint8_t bit = 1u << (y & 7);
-  if (color.is_on()) {
+  if (level4 >= 8u) {
     *p |= bit;
   } else {
     *p &= ~bit;
+  }
+  // Panel B stream stores GUI columns x = 127..1 (x = 0 is never transmitted by stock CH1120).
+  if (x >= 1) {
+    const int j = PANEL_W - 1 - x;
+    uint8_t &cell = cgdn1_display_stream[j * B_LINE_BYTES + (y >> 1)];
+    if ((y & 1) == 0) {
+      cell = static_cast<uint8_t>((cell & 0xF0u) | level4);
+    } else {
+      cell = static_cast<uint8_t>((cell & 0x0Fu) | (level4 << 4));
+    }
   }
 }
 

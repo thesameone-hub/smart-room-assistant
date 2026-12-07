@@ -34,6 +34,11 @@ SETTINGS = (
 )
 LEGACY_VERSIONS = {"0.3.0", "0.3.3"}
 PROJECT = "cgdn1.assistant"
+V51_VERSION = "0.5.1"
+V52_VERSION = "0.5.2"
+V53_VERSION = "0.5.3"
+V60_VERSION = "0.6.0"
+V5_VERSION = "0.5.0"
 V4_VERSION = "0.4.0"
 SMART_VERSION = "0.3.7"
 PAGE_CLOCK_VERSION = "0.3.5"
@@ -78,15 +83,29 @@ def valid(info, value):
 
 
 def validate_blob(value):
-    if type(value) is not str or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{122}|[0-9a-f]{124})", value):
+    if type(value) is not str or not re.fullmatch(r"(?:[0-9a-f]{32}|[0-9a-f]{122}|[0-9a-f]{124}|[0-9a-f]{140}|[0-9a-f]{160}|[0-9a-f]{166}|[0-9a-f]{170})", value):
         raise ValueError("invalid preference snapshot length")
     blob = bytes.fromhex(value)
     if blob[:3] == b"IU\x01" and len(blob) == 16:
         return value
-    if (blob[:3], len(blob)) not in ((b"IU\x02", 16), (b"IU\x03", 61), (b"IU\x04", 62)):
+    if (blob[:3], len(blob)) not in ((b"IU\x02", 16), (b"IU\x03", 61), (b"IU\x04", 62), (b"IU\x05", 70), (b"IU\x06", 80), (b"IU\x07", 83), (b"IU\x08", 85)):
         raise ValueError("unsupported preference snapshot version")
     if binascii.crc_hqx(blob[:-2], 0xFFFF) != int.from_bytes(blob[-2:], "little"):
         raise ValueError("invalid preference snapshot checksum")
+    if len(blob) in (83, 85):
+        flags, dim, sleep = blob[78:81] if len(blob) == 83 else blob[79:82]
+        if flags > 7 or (dim > 30 and dim != 255) or (sleep > 60 and sleep != 255):
+            raise ValueError("invalid regional link flags or OLED timers")
+    if len(blob) == 85:
+        order = int.from_bytes(blob[3:15], "little")
+        pages = [(order >> (i * 5)) & 31 for i in range(18)]
+        visible = int.from_bytes(blob[15:18], "little")
+        rotation = int.from_bytes(blob[18:21], "little")
+        home = (int.from_bytes(blob[21:27], "little") >> 13) & 31
+        if (order >> 90 or sorted(pages) != list(range(18)) or pages[-1] != 8 or visible >> 18
+                or not visible & (1 << 8) or rotation & ~visible or not visible & (1 << home)
+                or blob[82] > 4 or blob[78] >> 6 or (blob[78] >> 3) & 7 > 4):
+            raise ValueError("invalid V0.6 page layout")
     return value
 
 
@@ -163,11 +182,113 @@ def _project_v4_to_v3_or_v2(raw: bytes, target: str) -> bytes:
     return bytes(v3)
 
 
+def _project_v5_to_v4(raw: bytes) -> bytes:
+    # raw is 70B IU\x05: 3B hdr + 11B 5-bit order + 3B vis + 3B rot + 6B packed + 42B ext + 2B crc
+    base = raw[3:26]
+    order17 = []
+    for i in range(17):
+        bp = i * 5
+        w = base[bp // 8] | ((base[bp // 8 + 1] << 8) if (bp // 8 + 1) < 11 else 0)
+        order17.append((w >> (bp % 8)) & 0x1F)
+    vis17 = int.from_bytes(base[11:14], "little")
+    rot17 = int.from_bytes(base[14:17], "little")
+    packed = int.from_bytes(base[17:23], "little")
+    clk24 = packed & 1
+    shift = (packed >> 1) & 63
+    dim = (packed >> 7) & 63
+    home = (packed >> 13) & 31
+    ret_min = (packed >> 18) & 15
+    auto_rot = (packed >> 22) & 1
+    rot_s = (packed >> 23) & 511
+    style = (packed >> 32) & 3
+    fields = (packed >> 34) & 31
+    row = (packed >> 39) & 3
+    batt = (packed >> 41) & 3
+
+    order14 = [p for p in order17 if p < 14]
+    vis14 = (vis17 & 0x3FFF) | 0x0100
+    rot14 = (rot17 & vis14) & 0x3FFF
+    if home >= 14 or not (vis14 & (1 << home)):
+        home = 0 if (vis14 & 1) else 8
+
+    v4 = bytearray(62)
+    v4[:3] = b"IU\x04"
+    for i, pg in enumerate(order14):
+        v4[3 + i // 2] |= (pg & 0x0F) << ((i & 1) * 4)
+    v4[10:12] = vis14.to_bytes(2, "little")
+    v4[12:14] = rot14.to_bytes(2, "little")
+    p4 = (
+        clk24
+        | (shift << 1)
+        | (dim << 7)
+        | (home << 13)
+        | (ret_min << 17)
+        | (auto_rot << 21)
+        | (rot_s << 22)
+        | (style << 31)
+        | (fields << 33)
+        | (row << 38)
+        | (batt << 40)
+    )
+    v4[14:20] = p4.to_bytes(6, "little")
+    v4[20:60] = raw[26:66]
+    v4[60:62] = binascii.crc_hqx(bytes(v4[:60]), 0xFFFF).to_bytes(2, "little")
+    return bytes(v4)
+
+
+def _project_v6_to_v5(raw: bytes) -> bytes:
+    # raw is 80B IU\x06: 3B hdr + 23B V5 base + 42B V5 ext + 10B appearance + 2B crc
+    v5 = bytearray(70)
+    v5[:3] = b"IU\x05"
+    v5[3:68] = raw[3:68]
+    v5[68:70] = binascii.crc_hqx(bytes(v5[:68]), 0xFFFF).to_bytes(2, "little")
+    return bytes(v5)
+
+
+def _project_v8_to_v7(raw: bytes) -> bytes:
+    order = int.from_bytes(raw[3:15], "little")
+    pages = [(order >> (i * 5)) & 31 for i in range(18)]
+    pages.remove(17)
+    perm = sum(page << (i * 5) for i, page in enumerate(pages)).to_bytes(11, "little")
+    visible = int.from_bytes(raw[15:18], "little") & 0x1FFFF
+    rotation = int.from_bytes(raw[18:21], "little") & 0x1FFFF
+    options = int.from_bytes(raw[21:27], "little")
+    if (options >> 13) & 31 == 17:
+        fallback = 0 if visible & 1 else 8
+        options = (options & ~(31 << 13)) | (fallback << 13)
+    appearance = bytearray(raw[69:79])
+    appearance[-1] &= 7
+    payload = (b"IU\x07" + perm + visible.to_bytes(3, "little") + rotation.to_bytes(3, "little") +
+               options.to_bytes(6, "little") + raw[27:69] + appearance + raw[79:82])
+    return payload + binascii.crc_hqx(payload, 0xFFFF).to_bytes(2, "little")
+
+
 def rollback_projection(blob, target):
     """Project the candidate's snapshot into the requested legacy reader's format."""
-    if target not in (SMART_VERSION, PAGE_CLOCK_VERSION, "0.3.3"):
+    if target not in (V53_VERSION, V52_VERSION, V5_VERSION, V4_VERSION, SMART_VERSION, PAGE_CLOCK_VERSION, "0.3.3"):
         raise ValueError("unsupported rollback target")
     raw = bytes.fromhex(validate_blob(blob))
+    if len(raw) == 85:
+        raw = _project_v8_to_v7(raw)
+        validate_blob(raw.hex())
+    if target == V53_VERSION:
+        return raw.hex()
+    if len(raw) == 83:
+        payload = b"IU\x06" + raw[3:-5]
+        raw = payload + binascii.crc_hqx(payload, 0xFFFF).to_bytes(2, "little")
+        validate_blob(raw.hex())
+    if target == V52_VERSION:
+        return raw.hex()
+    if len(raw) == 80:
+        raw = _project_v6_to_v5(raw)
+        validate_blob(raw.hex())
+    if target == V5_VERSION:
+        return raw.hex()
+    if len(raw) == 70:
+        raw = _project_v5_to_v4(raw)
+        validate_blob(raw.hex())
+    if target == V4_VERSION:
+        return raw.hex()
     if len(raw) == 62:
         raw = _project_v4_to_v3_or_v2(raw, target if target == SMART_VERSION else PAGE_CLOCK_VERSION)
         validate_blob(raw.hex())
@@ -369,8 +490,9 @@ async def smart_snapshot(settings, saved=None, service=None):
         if storage not in ("stored", "defaults"):
             raise ValueError("wait for stable preference storage before capturing")
         return {"values": base, "blob": validate_blob(current[BLOB])}
-    if (saved.get("format"), saved.get("project")) != (2, PROJECT) or saved.get("firmware") not in (SMART_VERSION, V4_VERSION):
-        raise ValueError("expected a V0.3.7 or V0.4.0 snapshot")
+    versions = (SMART_VERSION, V4_VERSION, V5_VERSION, V51_VERSION, V52_VERSION, V53_VERSION, V60_VERSION)
+    if (saved.get("format"), saved.get("project")) != (2, PROJECT) or saved.get("firmware") not in versions:
+        raise ValueError("expected a supported smart display snapshot")
     blob = validate_blob(saved.get("blob"))
     values = saved.get("values")
     if not isinstance(values, dict) or values.keys() != base.keys() or service is None:
@@ -453,7 +575,7 @@ async def run(config, snapshot_path, restore, target=None, original_page=None):
     await client.connect(login=True)
     try:
         device, available, services = await client.device_info_and_list_entities()
-        smart = device.project_version in (SMART_VERSION, V4_VERSION)
+        smart = device.project_version in (SMART_VERSION, V4_VERSION, V5_VERSION, V51_VERSION, V52_VERSION, V53_VERSION, V60_VERSION)
         page_clock = device.project_version == PAGE_CLOCK_VERSION
         if device.project_name != PROJECT or (not smart and not page_clock and device.project_version not in LEGACY_VERSIONS):
             raise ValueError("expected the supported pre-upgrade or rolled-back firmware")
@@ -508,7 +630,7 @@ def main():
     parser.add_argument("--snapshot", required=True, type=Path)
     operations = parser.add_mutually_exclusive_group()
     operations.add_argument("--restore-supported", action="store_true", help="write only after separate rollback approval")
-    operations.add_argument("--stage-rollback", choices=(SMART_VERSION, PAGE_CLOCK_VERSION, "0.3.3"),
+    operations.add_argument("--stage-rollback", choices=(V4_VERSION, SMART_VERSION, PAGE_CLOCK_VERSION, "0.3.3"),
                             help="back up smart preferences to a new file and store legacy settings before approved rollback")
     parser.add_argument("--original-page", type=int, choices=range(10),
                         help="observed starting page to restore after an authorized probe when all pages are visible")

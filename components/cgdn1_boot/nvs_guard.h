@@ -186,6 +186,12 @@ struct CapacityAssessment {
   bool safe_for_esphome_writes(size_t min_available = DEFAULT_MIN_FREE_ENTRIES_FOR_WRITES) const {
     return this->valid && !this->has_anomalies() && this->available_entries >= min_available;
   }
+
+  const char *status_label(size_t min_available = DEFAULT_MIN_FREE_ENTRIES_FOR_WRITES) const {
+    if (!this->valid || this->has_anomalies())
+      return "ANOMALY";
+    return this->available_entries >= min_available ? "OK" : "LOW";
+  }
 };
 
 }  // namespace cgdn1_nvs

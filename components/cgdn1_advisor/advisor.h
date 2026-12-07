@@ -20,6 +20,9 @@
 #include <string>
 
 #include "trends.h"
+#include "predictor.h"
+#include "ventilation.h"
+#include "action_tracker.h"
 
 namespace cgdn1_advisor {
 
@@ -64,6 +67,13 @@ enum class AdviceCode : uint8_t {
   TEMP_LOW,
   HUMI_HIGH,
   HUMI_LOW,
+  CONFLICT_CO2_OUTDOOR_PM,
+  CONFLICT_BOTH_PM,
+  ACTION_IN_PROGRESS,
+  ACTION_TARGET_REACHED,
+  PRED_CO2_APPROACHING,
+  PRED_PM25_APPROACHING,
+  VENT_OPPORTUNITY,
 };
 
 enum class OutdoorAir : uint8_t { UNKNOWN, FAVORABLE, MIXED, HIGH_PM };
@@ -120,6 +130,9 @@ struct AdvisorInputs {
   float outdoor_pm25{NAN};
   float outdoor_temp{NAN};
   TrendSnapshot trends{};
+  PredictionResult prediction{};
+  VentilationAssessment ventilation{};
+  ActionSnapshot action{};
 };
 
 struct Recommendation {
@@ -131,6 +144,12 @@ struct Recommendation {
   OutdoorAir outdoor_air{OutdoorAir::UNKNOWN};
   bool snoozed{false};
   bool sustained{false};
+  uint8_t tier{6};
+  bool predictive{false};
+  TrendConfidence confidence{TrendConfidence::NONE};
+  PredictionResult prediction{};
+  VentilationAssessment ventilation{};
+  ActionSnapshot action{};
 };
 
 class AdvisorEngine {
@@ -215,17 +234,21 @@ class AdvisorEngine {
     const bool co2_sustained = this->co2_elev_active_ && (now_ms - this->co2_elev_since_ms_ >= this->th_.sustained_ms);
 
     Recommendation rec{};
-    char buf[72];
+    rec.prediction = in.prediction;
+    rec.ventilation = in.ventilation;
+    rec.action = in.action;
+    rec.confidence = in.trends.co2_detail.fresh ? in.trends.co2_detail.confidence : TrendConfidence::NONE;
+    char buf[84];
     const bool has_out_pm = in.outdoor_pm25 >= 0.0f && in.outdoor_pm25 <= 1000.0f;
-    const bool outdoor_favorable = has_out_pm && in.outdoor_pm25 <= 25.0f &&
-                                    (!pm25_ok || in.outdoor_pm25 <= pm25_v + 5.0f);
+    const bool outdoor_favorable = has_out_pm && in.outdoor_pm25 <= 25.0f;
     const bool outdoor_hazy = has_out_pm && in.outdoor_pm25 >= 55.0f;
     rec.outdoor_air = !has_out_pm ? OutdoorAir::UNKNOWN :
                       outdoor_hazy ? OutdoorAir::HIGH_PM :
                       outdoor_favorable ? OutdoorAir::FAVORABLE : OutdoorAir::MIXED;
 
-    // Priority 1: Severe ALERTs (never masked by missing sibling sensors)
+    // Tier 1: Actual severe ALERTs, HIGH advisories, elevated NOTICE, or missing/warming/stale sensors
     if (this->co2_alert_) {
+      rec.tier = 1;
       rec.severity = Severity::ALERT;
       rec.code = AdviceCode::CO2_VERY_HIGH;
       rec.sustained = co2_sustained;
@@ -234,15 +257,15 @@ class AdvisorEngine {
                     in.trends.co2 == TrendDir::RISING ? "(rising)" : (co2_sustained ? "(15m+)" : "(now)"));
       rec.detail = buf;
     } else if (this->pm25_alert_) {
+      rec.tier = 1;
       rec.severity = Severity::ALERT;
       rec.code = AdviceCode::PM25_ALERT;
       rec.sustained = pm25_sustained;
       rec.headline = outdoor_hazy ? "Close windows & purify" : "Run air purifier now";
       std::snprintf(buf, sizeof(buf), "PM2.5 %.0f ug/m3 %s", pm25_v, pm25_sustained ? "(sustained)" : "(very high)");
       rec.detail = buf;
-
-    // Priority 2: High ADVISORIES
     } else if (this->co2_high_) {
+      rec.tier = 1;
       rec.severity = Severity::ADVISORY;
       rec.code = AdviceCode::CO2_HIGH;
       rec.sustained = co2_sustained;
@@ -251,6 +274,7 @@ class AdvisorEngine {
                     in.trends.co2 == TrendDir::RISING ? "(rising)" : (co2_sustained ? "(15m+)" : "(now)"));
       rec.detail = buf;
     } else if (this->pm25_high_) {
+      rec.tier = 1;
       rec.severity = Severity::ADVISORY;
       rec.sustained = pm25_sustained;
       if (outdoor_favorable && in.outdoor_pm25 + 15.0f < pm25_v) {
@@ -269,9 +293,8 @@ class AdvisorEngine {
                       in.trends.pm25 == TrendDir::RISING ? "(rising)" : (pm25_sustained ? "(15m+)" : "(now)"));
       }
       rec.detail = buf;
-
-    // Priority 3: Elevated PM2.5 / CO2 (NOTICE / MOD) — catches e.g. PM2.5 ~46 ug/m3
     } else if (this->pm25_elev_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::PM25_ELEVATED;
       rec.sustained = pm25_sustained;
@@ -286,6 +309,7 @@ class AdvisorEngine {
       }
       rec.detail = buf;
     } else if (this->co2_elev_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::CO2_ELEVATED;
       rec.sustained = co2_sustained;
@@ -293,9 +317,8 @@ class AdvisorEngine {
       std::snprintf(buf, sizeof(buf), "CO2 %.0f ppm (%s) — plan air", co2_v,
                     co2_sustained ? "15m+" : "now");
       rec.detail = buf;
-
-    // Priority 4: Missing / warming / stale primary air sensors — NEVER fall through to GOOD
     } else if (!co2_ok && !pm25_ok) {
+      rec.tier = 1;
       rec.severity = Severity::UNKNOWN;
       if (co2_stale || pm25_stale) {
         rec.code = AdviceCode::SENSORS_STALE;
@@ -311,6 +334,7 @@ class AdvisorEngine {
         rec.detail = "No CO2 or PM2.5 readings";
       }
     } else if (!co2_ok || !pm25_ok) {
+      rec.tier = 1;
       rec.severity = Severity::UNKNOWN;
       const char *missing = !co2_ok ? "CO2" : "PM2.5";
       const bool was_stale = (!co2_ok && co2_stale) || (!pm25_ok && pm25_stale);
@@ -330,35 +354,87 @@ class AdvisorEngine {
         std::snprintf(buf, sizeof(buf), "%s unavailable", missing);
         rec.detail = buf;
       }
-
-    // Priority 5: Thermal & humidity comfort tips (both primary air sensors fresh & normal)
     } else if (this->temp_high_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::TEMP_HIGH;
       rec.headline = "Room is warm";
       std::snprintf(buf, sizeof(buf), "%.1f C — cool or fan on", temp_v);
       rec.detail = buf;
     } else if (this->temp_low_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::TEMP_LOW;
       rec.headline = "Room is cool";
       std::snprintf(buf, sizeof(buf), "%.1f C — consider heating", temp_v);
       rec.detail = buf;
     } else if (this->humi_high_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::HUMI_HIGH;
       rec.headline = "High humidity";
       std::snprintf(buf, sizeof(buf), "%.0f%% RH — dehumidify", humi_v);
       rec.detail = buf;
     } else if (this->humi_low_) {
+      rec.tier = 1;
       rec.severity = Severity::NOTICE;
       rec.code = AdviceCode::HUMI_LOW;
       rec.headline = "Air is dry";
       std::snprintf(buf, sizeof(buf), "%.0f%% RH — humidify", humi_v);
       rec.detail = buf;
 
-    // Priority 6: All primary sensors fresh & within normal instantaneous bands
+    // Tier 2: Conflicting ventilation conditions (e.g. CO2 approaching while outdoor PM is high)
+    } else if (in.ventilation.conflict &&
+               (in.ventilation.state == VentState::CONFLICT_CO2_OUTDOOR_PM ||
+                in.ventilation.state == VentState::BOTH_ELEVATED_PM)) {
+      rec.tier = 2;
+      rec.severity = Severity::NOTICE;
+      rec.code = in.ventilation.state == VentState::BOTH_ELEVATED_PM
+                     ? AdviceCode::CONFLICT_BOTH_PM
+                     : AdviceCode::CONFLICT_CO2_OUTDOOR_PM;
+      rec.headline = in.ventilation.headline;
+      rec.detail = in.ventilation.guidance;
+
+    // Tier 3: Tracked intervention already in progress (or target reached)
+    } else if (in.action.active || in.action.outcome == ActionOutcome::TARGET_REACHED) {
+      rec.tier = 3;
+      rec.severity = in.action.outcome == ActionOutcome::TARGET_REACHED ? Severity::GOOD : Severity::NOTICE;
+      rec.code = in.action.outcome == ActionOutcome::TARGET_REACHED
+                     ? AdviceCode::ACTION_TARGET_REACHED
+                     : AdviceCode::ACTION_IN_PROGRESS;
+      rec.headline = in.action.outcome == ActionOutcome::TARGET_REACHED
+                         ? "Action target reached"
+                         : action_type_label(in.action.type);
+      rec.detail = in.action.summary;
+      rec.confidence = in.action.confidence;
+
+    // Tier 4: Approaching threshold prediction (never suppresses Tier 1-3)
+    } else if (in.prediction.has_warning()) {
+      rec.tier = 4;
+      rec.severity = Severity::NOTICE;
+      rec.predictive = true;
+      rec.confidence = in.prediction.confidence;
+      rec.code = in.prediction.metric == PredMetric::PM25
+                     ? AdviceCode::PRED_PM25_APPROACHING
+                     : AdviceCode::PRED_CO2_APPROACHING;
+      std::snprintf(buf, sizeof(buf), "%s ~%u-%um to %.0f", pred_metric_name(in.prediction.metric),
+                    unsigned(in.prediction.eta_low_min), unsigned(in.prediction.eta_high_min),
+                    in.prediction.target);
+      rec.headline = in.prediction.metric == PredMetric::PM25 ? "PM2.5 approaching limit" : "CO2 approaching high";
+      rec.detail = buf;
+      rec.guidance = "Consider early airing or source check before threshold is crossed.";
+
+    // Tier 5: Comparatively favorable ventilation opportunity
+    } else if (in.ventilation.state == VentState::OPPORTUNITY) {
+      rec.tier = 5;
+      rec.severity = Severity::GOOD;
+      rec.code = AdviceCode::VENT_OPPORTUNITY;
+      rec.headline = in.ventilation.headline;
+      rec.detail = in.ventilation.guidance;
+
+    // Tier 6: All primary sensors fresh & within normal instantaneous bands
     } else {
+      rec.tier = 6;
       rec.severity = Severity::GOOD;
       rec.code = AdviceCode::ALL_GOOD;
       rec.headline = "Air looks good";
@@ -444,7 +520,64 @@ class AdvisorEngine {
     this->last_cooldown_severity_ = this->current_.severity;
   }
 
+  // Conservative predictive, ventilation, and action notifications (never emergency/urgent,
+  // respect snooze, require MEDIUM/HIGH confidence, and enforce bounded cooldowns).
+  bool should_notify_prediction(uint32_t now_ms) const {
+    if (this->current_.snoozed || this->current_.tier != 4 || !this->current_.prediction.has_warning())
+      return false;
+    if (this->has_pred_notified_ && (now_ms - this->last_pred_notify_ms_ < 1800000u))  // 30 min cooldown
+      return false;
+    return this->last_pred_metric_ != this->current_.prediction.metric ||
+           (now_ms - this->last_pred_notify_ms_ >= 1800000u);
+  }
+
+  void mark_prediction_notified(uint32_t now_ms) {
+    this->has_pred_notified_ = true;
+    this->last_pred_notify_ms_ = now_ms;
+    this->last_pred_metric_ = this->current_.prediction.metric;
+  }
+
+  bool should_notify_vent(uint32_t now_ms) const {
+    if (this->current_.snoozed || this->current_.severity == Severity::ALERT)
+      return false;
+    const auto st = this->current_.ventilation.state;
+    if (st != VentState::OPPORTUNITY && st != VentState::CONFLICT_CO2_OUTDOOR_PM)
+      return false;
+    if (this->has_vent_notified_ && st == this->last_vent_state_ &&
+        (now_ms - this->last_vent_notify_ms_ < 3600000u))  // 60 min cooldown
+      return false;
+    return true;
+  }
+
+  void mark_vent_notified(uint32_t now_ms) {
+    this->has_vent_notified_ = true;
+    this->last_vent_notify_ms_ = now_ms;
+    this->last_vent_state_ = this->current_.ventilation.state;
+  }
+
+  bool should_notify_action() const {
+    if (this->current_.snoozed || this->current_.action.id.empty())
+      return false;
+    const auto out = this->current_.action.outcome;
+    if (out != ActionOutcome::TARGET_REACHED && out != ActionOutcome::WORSENING)
+      return false;
+    if (this->current_.action.id == this->last_action_notify_id_ &&
+        out == this->last_action_notify_outcome_)
+      return false;
+    return true;
+  }
+
+  void mark_action_notified() {
+    this->last_action_notify_id_ = this->current_.action.id;
+    this->last_action_notify_outcome_ = this->current_.action.outcome;
+  }
+
   const Recommendation &current() const { return this->current_; }
+  uint32_t snooze_remaining_ms(uint32_t now_ms) const {
+    if (!this->snooze_active_) return 0;
+    const int32_t rem = static_cast<int32_t>(this->snooze_until_ms_ - now_ms);
+    return rem > 0 ? static_cast<uint32_t>(rem) : 0u;
+  }
 
  protected:
   static bool latch_high_(bool prev, float v, float enter_th, float clear_th) {
@@ -487,6 +620,15 @@ class AdvisorEngine {
   AdviceCode last_popup_code_{AdviceCode::ALL_GOOD};
   Severity last_popup_severity_{Severity::UNKNOWN};
   Severity last_cooldown_severity_{Severity::UNKNOWN};
+
+  bool has_pred_notified_{false};
+  uint32_t last_pred_notify_ms_{0};
+  PredMetric last_pred_metric_{PredMetric::NONE};
+  bool has_vent_notified_{false};
+  uint32_t last_vent_notify_ms_{0};
+  VentState last_vent_state_{VentState::UNAVAILABLE};
+  std::string last_action_notify_id_{};
+  ActionOutcome last_action_notify_outcome_{ActionOutcome::IDLE};
 
   Recommendation current_{};
 };

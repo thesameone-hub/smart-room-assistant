@@ -2,16 +2,18 @@
 set -eu
 umask 027
 
-CFG=/etc/cgdn1-nas/nas.json
-OUT_DIR=/tmp/cgdn1-nas-smart
+: "${CFG:=/etc/cgdn1-nas/nas.json}"
+: "${OUT_DIR:=/tmp/cgdn1-nas-smart}"
+: "${PROC_MOUNTS:=/proc/mounts}"
+: "${SYS_BLOCK:=/sys/block}"
 OUT_FILE="$OUT_DIR/probe.json"
 
 test -r "$CFG"
 [ "$(jsonfilter -i "$CFG" -e '@.enabled')" = 'true' ] || exit 0
-awk '$2=="/tmp" && $3=="tmpfs"{ok=1} END{exit !ok}' /proc/mounts
+awk '$2=="/tmp" && $3=="tmpfs"{ok=1} END{exit !ok}' "$PROC_MOUNTS"
 [ ! -L "$OUT_DIR" ] || exit 1
 mkdir -p "$OUT_DIR"
-chown root:cgdn1-nas "$OUT_DIR"
+[ "${CGDN1_SKIP_CHOWN:-0}" = 1 ] || chown root:cgdn1-nas "$OUT_DIR"
 chmod 0750 "$OUT_DIR"
 
 mount_point=$(jsonfilter -i "$CFG" -e '@.mount_point')
@@ -23,7 +25,7 @@ poll_seconds=$(jsonfilter -i "$CFG" -e '@.smart_poll_seconds' || echo 1800)
 probe_once() {
     local now src dev vendor model out rc upper power smart detail
     now=$(date +%s)
-    src=$(awk -v mp="$mount_point" '$2 == mp {print $1; exit}' /proc/mounts)
+    src=$(awk -v mp="$mount_point" '$2 == mp {print $1; exit}' "$PROC_MOUNTS")
     dev=""
     case "$src" in
         /dev/sd[a-z]*)
@@ -36,19 +38,19 @@ probe_once() {
             ;;
     esac
 
-    if [ -z "$dev" ] || [ ! -r "/sys/block/$dev/device/vendor" ] || [ ! -r "/sys/block/$dev/device/model" ]; then
+    if [ -z "$dev" ] || [ ! -r "$SYS_BLOCK/$dev/device/vendor" ] || [ ! -r "$SYS_BLOCK/$dev/device/model" ]; then
         printf '{"ts":%s,"dev":"","disk_ok":false,"rc":2,"power":"unavailable","smart":"unavailable","detail":"unmounted"}\n' "$now" > "$OUT_FILE.new"
-        chown root:cgdn1-nas "$OUT_FILE.new"
+        [ "${CGDN1_SKIP_CHOWN:-0}" = 1 ] || chown root:cgdn1-nas "$OUT_FILE.new"
         chmod 0640 "$OUT_FILE.new"
         mv "$OUT_FILE.new" "$OUT_FILE"
         return 0
     fi
 
-    vendor=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "/sys/block/$dev/device/vendor")
-    model=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "/sys/block/$dev/device/model")
+    vendor=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$SYS_BLOCK/$dev/device/vendor")
+    model=$(sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$SYS_BLOCK/$dev/device/model")
     if [ "$vendor" != "$expected_vendor" ] || [ "$model" != "$expected_model" ]; then
         printf '{"ts":%s,"dev":"%s","disk_ok":false,"rc":0,"power":"unknown","smart":"unavailable","detail":"identity_mismatch"}\n' "$now" "$dev" > "$OUT_FILE.new"
-        chown root:cgdn1-nas "$OUT_FILE.new"
+        [ "${CGDN1_SKIP_CHOWN:-0}" = 1 ] || chown root:cgdn1-nas "$OUT_FILE.new"
         chmod 0640 "$OUT_FILE.new"
         mv "$OUT_FILE.new" "$OUT_FILE"
         return 0
@@ -81,7 +83,7 @@ probe_once() {
 
     printf '{"ts":%s,"dev":"%s","disk_ok":true,"rc":%d,"power":"%s","smart":"%s","detail":"%s"}\n' \
         "$now" "$dev" "$rc" "$power" "$smart" "$detail" > "$OUT_FILE.new"
-    chown root:cgdn1-nas "$OUT_FILE.new"
+    [ "${CGDN1_SKIP_CHOWN:-0}" = 1 ] || chown root:cgdn1-nas "$OUT_FILE.new"
     chmod 0640 "$OUT_FILE.new"
     mv "$OUT_FILE.new" "$OUT_FILE"
 }

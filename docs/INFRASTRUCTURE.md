@@ -1,11 +1,22 @@
 # Optional experimental infrastructure
 
-Select downloads, NAS, backups or network modules independently; broker/device required, dashboard/weather/HA not required. Python publishers can run on a generic supported host; OpenWrt wrappers are an optional deployment adapter.
+Infrastructure integration monitors **Transmission downloads**, **USB NAS storage**, **Router backups**, and **Network/Router reachability** alongside Connected firmware (`cgdn1_prod_mqtt.yaml`) and an MQTT broker. Modules can be enabled independently; unconfigured modules stay hidden.
 
-Configure your own targets/labels/mounts/services/credentials. Empty inventory/disabled modules are valid. No fixed router count or personal schedule. Existing bounded network contract supports up to four selected targets; that is capacity, not topology. The backup monitor reads markers from a job you manage. Keep the existing backup and scheduling configuration under your control.
+Two host implementations exist:
 
-Keep resource limits, RAM caches, disk standby/no-wake safeguards and unknown/stale/error distinctions. Natural service events/hardware qualification are version-specific and may remain pending. Never install scripts automatically on a router or include personal operational logs.
+## 1. OpenWrt router adapters (tailored to maintainer setup, experimental)
 
-Set `enabled` and the chosen flag in `modules` in your private copy of [the example](../examples/infrastructure.example.json). Each collector reads its matching entry in `collectors` and can be started explicitly with `python tools/cgdn1_network_publish.py --config PATH_TO_LOCAL_CONFIG --once` or the corresponding Transmission, NAS or backup entry point. Keep account credentials outside the tree. The Network Python publisher accepts 0–4 configured targets and optional explicit endpoint probes. NAS requires Linux proc/sysfs and a standby-aware SMART tool. Backup requires the configured execution markers and schedule.
+Files under `integrations/transmission/`, `integrations/nas/`, `integrations/backup/`, `integrations/network/`, and `integrations/calendar/` are `ucode` + POSIX shell + `procd` services tailored to the maintainer's OpenWrt environment (assuming OpenWrt `/etc/cgdn1-*` config layouts, `mosquitto_pub`, `smartctl`, four named router slots `r1..r4`, and specific service accounts). Source syntax and protocol fixtures are tested offline under Node; natural live-router behavior remains experimental.
 
-The OpenWrt sources remain experimental, including the authenticated dashboard CGI, and require locally managed services. Their source syntax and Python protocol fixtures are checked offline. Natural events and live router behavior still need separate qualification.
+## 2. Generic Python publishers (cross-platform baseline)
+
+Copy [infrastructure.example.json](../examples/infrastructure.example.json) outside the repository, set `enabled: true` and the chosen `collectors` block, and run the desired publisher manually or under your host supervisor:
+
+| Script | Supported V1 contract | What it lacks vs. OpenWrt router adapter |
+| --- | --- | --- |
+| `python tools/cgdn1_transmission_publish.py --config PATH --once` | `home/infra/transmission/status` (`contracts.h` accepted) | Does not publish `/tmp/cgdn1-transmission/failed.json` or support per-torrent failure details / acknowledgement (`fid`, `fname`, `ferr`, `fack`). |
+| `python tools/cgdn1_nas_publish.py --config PATH --once` | `home/infra/nas/status` (`contracts.h` accepted) | Uses host Linux sysfs/proc paths directly; lacks the privilege-separated `cgdn1-nas-smart.sh` sudo/wrapper flow. |
+| `python tools/cgdn1_backup_publish.py --config PATH --once` | `home/infra/backup/status` (`contracts.h` accepted; `tz_offset_s` defaults to `0`) | Reads local marker JSON files you manage rather than OpenWrt `procd` / backup hooks. |
+| `python tools/cgdn1_network_publish.py --config PATH --once` | `home/infra/network/status` & `home/infra/routers/status` (`contracts.h` accepted) | Polls 0–4 configured targets on TCP/DNS without OpenWrt interface/host temp telemetry. |
+
+Keep account credentials outside the repository, respect USB disk standby safeguards, and expect `unknown`/`stale`/`error` states cleanly when a host is offline or sleeping.

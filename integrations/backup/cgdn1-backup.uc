@@ -238,6 +238,7 @@ function mqtt_publish(topic, payload, retain, expiry) {
     return p.close() == 0;
 }
 
+if (type(ARGV) == 'array' && ARGV[0] != '--lib') {
 const mode = ARGV[0] ?? '--once';
 const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-backup';
 const raw_cfg = load_json(cfg_home + '/backup.json', 4096) ?? {};
@@ -294,4 +295,5 @@ if (mode == '--once') {
     }
 } else {
     exit(2);
+}
 }

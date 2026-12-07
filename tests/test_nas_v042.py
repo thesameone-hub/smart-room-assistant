@@ -27,7 +27,7 @@ def fx():
     return json.loads(NAS_FIXTURE.read_text(encoding="utf-8"))
 
 
-def _sysfs(tmp_path, dev="sda", vendor="WD      \n", model="Elements 2620   \n"):
+def _sysfs(tmp_path, dev="sda", vendor="ACME    \n", model="Fixture Disk   \n"):
     root = tmp_path / "sys_block"
     d = root / dev / "device"
     d.mkdir(parents=True, exist_ok=True)
@@ -42,8 +42,8 @@ def _cfg():
         mqtt_username="nas-publisher",
         mqtt_password="nas-secret-value-1234",
         mount_point="/mnt/fixture-nas",
-        expected_vendor="WD",
-        expected_model="Elements 2620",
+        expected_vendor="ACME",
+        expected_model="Fixture Disk",
         smart_type="sat",
         mount_poll_seconds=60,
         cap_poll_seconds=900,

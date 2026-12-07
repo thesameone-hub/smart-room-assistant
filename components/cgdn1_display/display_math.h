@@ -118,6 +118,15 @@ struct PageSlider {
     this->touched_ = false;
     this->begun_ = true;
   }
+  /// Update ring size and index while keeping the shown page stable (preserves indicator and dwell when same page).
+  void rebind(int count, int destination, uint32_t now, bool keep_settled = false) {
+    this->count_ = std::max(1, count);
+    this->target_ = mod_(destination, this->count_);
+    this->off_ = this->target_ * PAGE_PX;
+    this->t_frame_ = now;
+    if (!keep_settled) this->t_settled_ = now;
+    this->begun_ = true;
+  }
   /// begin() has run: the pages are on screen (past the boot screen).
   bool begun() const { return this->begun_; }
   /// Page `page` slides on to the next one by itself once settled there for `ms` (0 = never).

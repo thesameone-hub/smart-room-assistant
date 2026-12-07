@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 import yaml
+from cgdn1_image import validate_cgdn1_image
+from conftest import require
 from test_esphome_image import parse_csv, STOCK
 from test_prod_v01 import _Loader, _load_prod_yaml
 
@@ -39,12 +41,15 @@ def test_profile_wiring_and_web_order():
     assert mqtt["will_message"]["retain"] and mqtt["birth_message"]["retain"]
     topics = [record["topic"] for record in mqtt["on_message"]]
     for key, value in profile["substitutions"].items():
-        topics = [topic.replace("$"+"{"+key+"}", value) for topic in topics]
-    topics = [topic.replace("$"+"{mqtt_device_namespace}", "cgdn1") for topic in topics]
+        topics = [topic.replace("${" + key + "}", value) for topic in topics]
+    topics = [topic.replace("${mqtt_device_namespace}", "cgdn1") for topic in topics]
     assert topics == [
-        "home/outdoor/weather", "home/outdoor/aqi", "home/outdoor/forecast",
+        "home/productivity/agenda", "cgdn1/productivity/set",
+        "home/outdoor/weather", "home/outdoor/aqi", "home/outdoor/forecast", "home/outdoor/aqi_forecast",
+        "home/intel/action",
         "home/infra/transmission/status", "home/infra/nas/status", "home/infra/backup/status",
         "home/infra/network/status", "home/infra/routers/status",
+        "home/calendar/events",
         "cgdn1/control/set", "cgdn1/notify/push",
     ]
     assert "globals" not in profile
@@ -208,9 +213,9 @@ int main() {
     assert all(f.exists() for f in fonts), "missing bundled OLED fonts"
     from PIL import Image, ImageDraw, ImageFont
 
-    info = ImageFont.truetype(str(fonts[0]), 14)
-    small = ImageFont.truetype(str(fonts[1]), 16)
-    title = ImageFont.truetype(str(fonts[1]), 18)
+    info = ImageFont.truetype(str(fonts[0]), 14, layout_engine=ImageFont.Layout.BASIC)
+    small = ImageFont.truetype(str(fonts[1]), 16, layout_engine=ImageFont.Layout.BASIC)
+    title = ImageFont.truetype(str(fonts[1]), 18, layout_engine=ImageFont.Layout.BASIC)
     output = os.getenv("CGDN1_PREVIEW_DIR")
     for i, row in enumerate(rendered.splitlines()):
         headline, detail, hint, pixels = row.split("|")
@@ -232,3 +237,20 @@ int main() {
                 if output and sx == sy == 0:
                     Path(output).mkdir(parents=True, exist_ok=True)
                     image.save(Path(output) / f"assistant-copy-{i:02d}.png")
+def test_mqtt_image_and_sdkconfig():
+    build = ROOT / ".esphome/build/cgdn1-prod-mqtt"
+    image = build / "build/firmware.ota.bin"
+    require(image.exists(), "compile cgdn1_prod_mqtt.yaml for the MQTT image gate")
+    assert parse_csv(build / "partitions.csv") == STOCK
+    sdk = (build / "sdkconfig.cgdn1-prod").read_text()
+    for key in ("CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE", "CONFIG_ESP_WIFI_NVS_ENABLED",
+                "CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE"):
+        assert f"# {key} is not set" in sdk
+    for key in ("CONFIG_ESPTOOLPY_FLASHMODE_DIO", "CONFIG_ESPTOOLPY_FLASHFREQ_80M",
+                "CONFIG_ESPTOOLPY_FLASHSIZE_4MB", "CONFIG_ESP_MAC_IGNORE_MAC_CRC_ERROR"):
+        assert f"{key}=y" in sdk
+    data = image.read_bytes()
+    facts = validate_cgdn1_image(data)
+    assert facts["chip_id"] == 0
+    iram = [addr + size for addr, size in facts["segment_list"] if 0x40080000 <= addr < 0x400BFFFF]
+    assert iram and max(iram) < 0x400A0000

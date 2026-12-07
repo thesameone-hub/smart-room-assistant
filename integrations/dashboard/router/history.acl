@@ -1,0 +1,7 @@
+# V0.8 device history feed. Merge these lines into the existing account blocks of the broker ACL
+# after mapping the role names to the private router configuration. Keep unrelated entries.
+user cgdn1
+topic write cgdn1/telemetry/history
+
+user dashboard-reader
+topic read cgdn1/telemetry/history

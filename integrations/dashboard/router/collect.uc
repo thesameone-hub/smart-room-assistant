@@ -1,12 +1,19 @@
+import { display_text } from './productivity_schedule.uc';
+import { recorder, retention_days, CUTS_PATH } from './history_store.uc';
 import { open, readfile, rename, unlink } from 'fs';
 
 const directory = ARGV[0];
 const topics = {
     'cgdn1/status': ['status', null],
     'cgdn1/telemetry/summary': ['indoor', 180],
+    'cgdn1/telemetry/intel': ['intel', 180],
+    'cgdn1/telemetry/history': ['history_log', 180],
+    'cgdn1/productivity/sessions': ['productivity_sessions', 45],
+    'cgdn1/productivity/events': ['productivity_events', 45],
     'home/outdoor/weather': ['weather', 7200],
     'home/outdoor/aqi': ['aqi', 7200],
     'home/outdoor/forecast': ['forecast', 7200],
+    'home/outdoor/aqi_forecast': ['aqi_forecast', 7200],
     'home/infra/transmission/status': ['transmission', 180],
     'home/infra/nas/status': ['nas', 180],
     'home/infra/backup/status': ['backup', 7200],
@@ -20,28 +27,131 @@ function numeric(value, low, high) {
     return (type(value) == 'int' || type(value) == 'double') && value >= low && value <= high;
 }
 
+function utf8_text(v, min, max) {
+    if (type(v) != 'string' || length(v) < min || length(v) > max)
+        return false;
+    const n = length(v);
+    let i = 0, nonblank = false;
+    while (i < n) {
+        const b0 = ord(v, i);
+        if (b0 < 0x80) {
+            if (b0 < 0x20 || b0 == 0x7F) return false;
+            if (b0 != 0x20) nonblank = true;
+            i += 1;
+        } else if (b0 >= 0xC2 && b0 <= 0xDF && i + 1 < n) {
+            const b1 = ord(v, i + 1);
+            if ((b1 & 0xC0) != 0x80) return false;
+            const cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F);
+            if (cp >= 0x80 && cp <= 0x9F) return false;
+            nonblank = true;
+            i += 2;
+        } else if (b0 >= 0xE0 && b0 <= 0xEF && i + 2 < n) {
+            const b1 = ord(v, i + 1), b2 = ord(v, i + 2);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0))
+                return false;
+            nonblank = true;
+            i += 3;
+        } else if (b0 >= 0xF0 && b0 <= 0xF4 && i + 3 < n) {
+            const b1 = ord(v, i + 1), b2 = ord(v, i + 2), b3 = ord(v, i + 3);
+            if ((b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80 ||
+                (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F))
+                return false;
+            nonblank = true;
+            i += 4;
+        } else {
+            return false;
+        }
+    }
+    return min == 0 || nonblank;
+}
+
 function check(name, v, now, age) {
     if (type(v) != 'object' || type(v.v) != 'int' || v.v != 1)
         return false;
     if (name == 'status')
-        return length(keys(v)) == 4 && 'ts' in v && v.ts == null &&
+        return length(keys(v)) == 4 + (('custom_schema' in v) ? 1 : 0) + (('custom_types' in v) ? 1 : 0) &&
+            (!('custom_types' in v) || (v.custom_schema === 1 && (v.custom_types === 1 || v.custom_types === 3 || v.custom_types === 7 || v.custom_types === 15 || v.custom_types === 31 || v.custom_types === 63 || v.custom_types === 127))) &&
+            (!('custom_schema' in v) || (type(v.custom_schema) == 'int' && v.custom_schema == 1)) &&
+            'ts' in v && v.ts == null &&
             (v.state == 'online' || v.state == 'offline') &&
             type(v.fw) == 'string' && match(v.fw, /^[0-9]+\.[0-9]+\.[0-9]+([+-][a-zA-Z0-9.-]+)?$/);
     if (type(v.ts) != 'int' || v.ts < 1704067200 || v.ts > now || now - v.ts >= age)
         return false;
+    if (name == 'productivity_sessions') {
+        if (type(v.rev) != 'int' || !numeric(v.phase, 0, 2) || !numeric(v.cycle, 1, 12) ||
+            type(v.sessions) != 'array' || length(v.sessions) != 5 || type(v.policy) != 'array' || length(v.policy) != 7)
+            return false;
+        for (let row in v.sessions)
+            if (type(row) != 'array' || length(row) != 4 || !numeric(row[0], 0, 5) ||
+                !numeric(row[1], 0, 86400) || !numeric(row[2], 0, 86400) || !display_text(row[3], 0, 24)) return false;
+        if ('laps_ms' in v) {
+            if (type(v.laps_ms) != 'array' || length(v.laps_ms) > 4) return false;
+            let last = 0;
+            for (let lap in v.laps_ms) {
+                if (type(lap) != 'int' || lap <= last || lap > 86400000) return false;
+                last = lap;
+            }
+        }
+        for (let bits in v.policy) if (type(bits) != 'int' || !numeric(bits, 0, 15)) return false;
+        return true;
+    }
+    if (name == 'productivity_events') {
+        if (type(v.rev) != 'int' || type(v.events) != 'array' || length(v.events) > 8) return false;
+        for (let row in v.events)
+            if (type(row) != 'array' || length(row) != 4 || type(row[0]) != 'string' ||
+                !display_text(row[0], 1, 24) || match(row[0], /[^a-z0-9-]/) || type(row[1]) != 'int' ||
+                !numeric(row[2], 0, 4) || !numeric(row[3], 2, 3)) return false;
+        return true;
+    }
+    if (name == 'history_log') {
+        const whole = (x, low, high) => type(x) == 'int' && x >= low && x <= high;
+        if (length(keys(v)) != 6 || !whole(v.boot, 0, 4294967295) || !whole(v.next, 1, 4294967295) ||
+            type(v.night) != 'array' || length(v.night) != 2 || !whole(v.night[0], 0, 1439) ||
+            !whole(v.night[1], 0, 1439) || type(v.r) != 'array' || length(v.r) > 16)
+            return false;
+        let previous = 0;
+        for (let r in v.r) {
+            if (type(r) != 'array' || length(r) != 6 || !whole(r[0], previous + 1, v.next - 1) ||
+                !whole(r[1], 1, 2) || !whole(r[2], 0, 255) || !whole(r[3], 0, 255) ||
+                !whole(r[4], 0, 255) || !whole(r[5], 0, 86400))
+                return false;
+            previous = r[0];
+        }
+        return true;
+    }
     if (name == 'indoor') {
         const klen = length(keys(v));
-        if (klen != 8 && klen != 13) return false;
+        if (klen != 8 && klen != 13 && klen != 15) return false;
         if (!('temp' in v && 'rh' in v && 'co2' in v && 'pm25' in v && 'heap' in v && 'sev' in v)) return false;
-        if (klen == 13 && !('pm1' in v && 'pm10' in v && 'snoozed' in v && 'act' in v && 'rsn' in v)) return false;
+        if (klen >= 13 && !('pm1' in v && 'pm10' in v && 'snoozed' in v && 'act' in v && 'rsn' in v)) return false;
+        if (klen == 15 && !('oled' in v && 'lvl' in v)) return false;
         return (v.co2 == null || numeric(v.co2, 0, 40000)) &&
             (v.pm25 == null || numeric(v.pm25, 0, 1000)) &&
             (v.temp == null || numeric(v.temp, -40, 85)) &&
             (v.rh == null || numeric(v.rh, 0, 100)) &&
             (!('pm1' in v) || v.pm1 == null || numeric(v.pm1, 0, 1000)) &&
             (!('pm10' in v) || v.pm10 == null || numeric(v.pm10, 0, 1000)) &&
+            (!('lvl' in v) || (type(v.lvl) == 'int' && numeric(v.lvl, 1, 6))) &&
+            (!('oled' in v) || (type(v.oled) == 'string' && match(v.oled, /^[a-z_]{2,16}$/))) &&
             type(v.heap) == 'int' && numeric(v.heap, 0, 4194304) &&
             v.sev in ['WAIT', 'OK', 'MOD', 'HIGH', 'ALERT'];
+    }
+    if (name == 'intel') {
+        return ('tier' in v && type(v.tier) == 'int' && numeric(v.tier, 1, 6) &&
+            'sev' in v && (v.sev in ['WAIT', 'OK', 'MOD', 'HIGH', 'ALERT']) &&
+            'conf' in v && (v.conf in ['none', 'low', 'medium', 'high']) &&
+            'pred' in v && (v.pred in ['none', 'insufficient', 'unstable', 'exceeded', 'approaching']));
+    }
+    if (name == 'aqi_forecast') {
+        if (length(keys(v)) != 5 || v.src != 'open-meteo' || type(v.base) != 'int' ||
+            v.base <= v.ts - 3600 || v.base - v.ts > 10800 ||
+            type(v.hourly) != 'string' || length(v.hourly) != 216)
+            return false;
+        for (let at = 0; at < 216; at += 9) {
+            if (!match(substr(v.hourly, at, 9), /^(---|[0-9]{3}){3}$/))
+                return false;
+        }
+        return true;
     }
     if (name == 'forecast') {
         if (length(keys(v)) != 8 || v.src != 'open-meteo' || type(v.base) != 'int' ||
@@ -67,7 +177,8 @@ function check(name, v, now, age) {
         return present;
     }
     if (name == 'transmission') {
-        if (length(keys(v)) != 13 || v.src != 'transmission' || type(v.avail) != 'bool'
+        const opt = ('fid' in v ? 1 : 0) + ('fname' in v ? 1 : 0) + ('ferr' in v ? 1 : 0) + ('fack' in v ? 1 : 0);
+        if (length(keys(v)) != 13 + opt || v.src != 'transmission' || type(v.avail) != 'bool'
             || !('err' in v && 'active' in v && 'queued' in v && 'down_bps' in v && 'up_bps' in v
                  && 'progress' in v && 'failed' in v && 'last_event' in v && 'last_event_ts' in v))
             return false;
@@ -85,7 +196,15 @@ function check(name, v, now, age) {
             } else if (v.progress != null && (type(v.progress) != 'int' || !numeric(v.progress, 0, 100))) {
                 return false;
             }
-        } else if (!(v.err in ['unavailable', 'auth_failed'])
+            if ('fid' in v && (type(v.fid) != 'int' || !numeric(v.fid, 0, 4294967295) || (v.failed == 0 && v.fid != 0)))
+                return false;
+            if ('fname' in v && (v.failed == 0 || !utf8_text(v.fname, 1, 48)))
+                return false;
+            if ('ferr' in v && (v.failed == 0 || !(v.ferr in ['local', 'tracker'])))
+                return false;
+            if ('fack' in v && (type(v.fack) != 'int' || !numeric(v.fack, 0, 999)))
+                return false;
+        } else if (opt != 0 || !(v.err in ['unavailable', 'auth_failed'])
                    || v.active != null || v.queued != null || v.down_bps != null
                    || v.up_bps != null || v.progress != null || v.failed != null) {
             return false;
@@ -213,13 +332,13 @@ function save(file, value) {
 }
 
 function record_history(name, ts, value) {
-    const fields = { indoor: ['co2', 'pm25', 'temp', 'rh'], weather: ['temp_c'], aqi: ['pm25', 'pm10'] };
+    const fields = { indoor: ['co2', 'pm25', 'temp', 'rh', 'pm10', 'pm1'], weather: ['temp_c'], aqi: ['pm25', 'pm10'] };
     if (!(name in fields))
         return;
     const minute = int(ts / 60) * 60;
     const hour = int(minute / 3600);
     const path = directory + '/hour.' + name + '.' + (hour % 25);
-    const text = readfile(path, 8192);
+    const text = readfile(path, 16384);
     let chunk = text ? json(text) : null;
     if (!chunk || chunk.hour != hour)
         chunk = { hour, points: [] };
@@ -234,6 +353,24 @@ function record_history(name, ts, value) {
 }
 
 const recent = {};
+
+// The recorder reads retention and deletion markers once and caches day files. The
+// subscription now lasts indefinitely, so rebuild it every 80 s and as soon as a deletion
+// appears; otherwise deleted history would be written back.
+let observer = null, built = 0, cuts = null;
+function history(now) {
+    const marker = readfile(CUTS_PATH, 1024);
+    if (!observer || marker != cuts || now - built >= 80 || now < built) {
+        let keep = null;
+        try { keep = json(readfile('/etc/cgdn1-dashboard/history.json', 512)).retention_days; }
+        catch (error) { /* Default retention applies. */ }
+        observer = recorder(directory + '/history', retention_days(keep));
+        built = now;
+        cuts = marker;
+    }
+    return observer;
+}
+
 const input = open('/dev/stdin', 'r');
 let line;
 while ((line = input.read('line')) != null) {
@@ -253,7 +390,7 @@ while ((line = input.read('line')) != null) {
         const value = json(message.payload);
         const now = time();
         if (!check(name, value, now, age) ||
-            (age != null && recent[name] != null && value.ts < recent[name]))
+            (age != null && recent[name] != null && value.ts < recent[name] && recent[name] <= now))
             continue;
         recent[name] = value.ts;
         const ts = value.ts;
@@ -262,6 +399,7 @@ while ((line = input.read('line')) != null) {
         save(file, { value, ts, received: now });
         save(directory + '/connected', true);
         record_history(name, ts, value);
+        history(now)(name, age == null ? time() : ts, value);
     } catch (error) {
         // Broker payload is untrusted. Keep the last valid sample.
     }

@@ -3,57 +3,189 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <title>Smart Room Assistant</title>
 <link rel="icon" href="/icons.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
+<script src="/oled-fonts.js" defer></script>
 <script src="/oled-preview.js" defer></script>
+<script src="/dashboard-appearance.js" defer></script>
+<script src="/dashboard-settings.js" defer></script>
 <script src="/dashboard-views.js" defer></script>
 <script src="/dashboard-pages.js" defer></script>
+<script src="/dashboard-insights.js" defer></script>
+<script src="/dashboard-productivity.js" defer></script>
+<script src="/dashboard-notifications.js" defer></script>
+<script src="/dashboard-history.js" defer></script>
+<script src="/dashboard-shell.js" defer></script>
 <script src="/preview.js" defer></script>
 </head>
 <body>
 <aside class="sidebar">
-  <a class="brand" href="#overview"><svg aria-hidden="true"><use href="/icons.svg#overview"/></svg><span>Smart Room<br>Assistant</span></a>
-  <nav aria-label="Dashboard">
-    <a href="#overview"><svg aria-hidden="true"><use href="/icons.svg#overview"/></svg>Overview</a>
-    <a href="#weather"><svg aria-hidden="true"><use href="/icons.svg#weather"/></svg>Weather</a>
-    <a href="#display"><svg aria-hidden="true"><use href="/icons.svg#display"/></svg>Display</a>
-    <a href="#pages"><svg aria-hidden="true"><use href="/icons.svg#display"/></svg>Pages &amp; layouts</a>
-    <a href="#notifications"><svg aria-hidden="true"><use href="/icons.svg#notifications"/></svg>Notifications</a>
-    <a href="#lighting"><svg aria-hidden="true"><use href="/icons.svg#lighting"/></svg>Lighting</a>
-    <a href="#settings"><svg aria-hidden="true"><use href="/icons.svg#settings"/></svg>Settings</a>
-    <a href="#infrastructure"><svg aria-hidden="true"><use href="/icons.svg#infrastructure"/></svg>Infrastructure</a>
-    <a href="#system"><svg aria-hidden="true"><use href="/icons.svg#system"/></svg>System</a>
+  <a class="brand" href="#overview"><span class="brand-mark" aria-hidden="true"></span><span>Smart Room</span></a>
+  <nav class="primary" aria-label="Dashboard">
+    <a href="#overview" data-destination="home"><svg aria-hidden="true"><use href="/icons.svg#overview"/></svg><span>Home</span></a>
+    <a href="#history" data-destination="history"><svg aria-hidden="true"><use href="/icons.svg#trend"/></svg><span>History</span></a>
+    <a href="#productivity" data-destination="activity"><svg aria-hidden="true"><use href="/icons.svg#activity"/></svg><span>Activity</span></a>
+    <a href="#pages" data-destination="screens"><svg aria-hidden="true"><use href="/icons.svg#infrastructure"/></svg><span>Screens</span></a>
+    <a href="#display" data-destination="display"><svg aria-hidden="true"><use href="/icons.svg#display"/></svg><span>Display</span></a>
+    <a href="#lighting" data-destination="lighting"><svg aria-hidden="true"><use href="/icons.svg#lighting"/></svg><span>Lighting</span></a>
+    <a href="#system" data-destination="system"><svg aria-hidden="true"><use href="/icons.svg#system"/></svg><span>System health</span></a>
+    <a href="#settings" data-destination="settings"><svg aria-hidden="true"><use href="/icons.svg#settings"/></svg><span>Settings</span></a>
   </nav>
-  <label class="theme">Appearance
-    <select id="theme">
-      <option value="system">System</option>
-      <option value="light">Light</option>
-      <option value="dark">Dark</option>
-    </select>
-  </label>
 </aside>
 
 <main>
   <header class="top-header">
     <div>
       <p class="context" id="source">Local environment</p>
-      <h1 id="page-title">Overview</h1>
+      <h1 id="page-title">Home</h1>
     </div>
-    <p id="connection" class="connection" role="status">Connecting…</p>
+    <div class="header-tools">
+      <label id="page-mode-label" class="inline-select" hidden>Detail
+        <select id="page-mode"><option value="inherit">As usual</option><option value="basic">Basic</option><option value="advanced">Advanced</option></select>
+      </label>
+      <p id="connection" class="connection" role="status">Connecting…</p>
+    </div>
   </header>
+  <nav id="subtabs" class="subtabs" aria-label="Section" hidden></nav>
+  <div id="global-banner" class="banner global-banner" role="alert" hidden>
+    <span id="global-banner-text"></span>
+    <a class="action" href="#system">See what is wrong</a>
+  </div>
+
+  <div id="history" class="view" hidden>
+    <section class="card">
+      <h2>Room history</h2>
+      <p id="archive-status" class="context" role="status">Open this view to read history.</p>
+      <div class="btn-row">
+        <label>Range <select id="archive-days">
+          <option value="1">24 hours</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="90">90 days</option>
+        </select></label>
+        <label>Metric <select id="archive-metric">
+          <option value="co2">CO₂</option><option value="pm25">PM2.5</option><option value="temp">Temperature</option><option value="rh">Humidity</option>
+        </select></label>
+        <button id="archive-refresh" type="button" class="btn-secondary">Refresh</button>
+      </div>
+      <svg id="archive-chart" class="history-chart" viewBox="0 0 640 172" role="img" aria-label="Historical trend chart" hidden></svg>
+      <p id="archive-hover" class="context"></p>
+      <p id="archive-chart-range" class="context"></p>
+    </section>
+    <section class="card">
+      <h2>Reports</h2>
+      <div class="btn-row">
+        <label>Report <select id="archive-report-kind">
+          <option value="day">Daily</option><option value="night">Overnight</option><option value="week">Last 7 days</option>
+        </select></label>
+        <label>Which <select id="archive-report-back">
+          <option value="0">Latest</option><option value="1">Previous</option><option value="2">Two back</option>
+        </select></label>
+      </div>
+      <p id="archive-report-range" class="context" aria-live="polite"></p>
+      <dl id="archive-report"></dl>
+      <details>
+        <summary>Reporting windows</summary>
+        <p class="context">One setting for this view, the Overview and scheduled reports. Half-hour steps; equal start and end means 24 hours. Times are Router local time.</p>
+        <p id="archive-window-status" class="context" role="status"></p>
+        <label>Source <select id="archive-window-mode"><option value="device">Device night schedule</option><option value="custom">Independent windows</option></select></label>
+        <div class="btn-row">
+          <label>Day starts <input id="archive-day-start" type="time" step="1800"></label>
+          <label>Day ends <input id="archive-day-end" type="time" step="1800"></label>
+          <label>Night starts <input id="archive-night-start" type="time" step="1800"></label>
+          <label>Night ends <input id="archive-night-end" type="time" step="1800"></label>
+        </div>
+        <button id="archive-window-save" type="button" class="btn-secondary">Save windows</button>
+      </details>
+      <h3>Scheduled reports</h3>
+      <p class="context">Prepared by the Router after each completed period, with no browser open.</p>
+      <ul id="archive-scheduled"></ul>
+      <h3>Daily summaries</h3>
+      <ul id="archive-daily"></ul>
+    </section>
+    <section class="card" data-advanced>
+      <h2>Patterns and thresholds</h2>
+      <h3>Recurring hours</h3>
+      <ul id="archive-patterns"></ul>
+      <h3>Weekdays</h3>
+      <ul id="archive-weekdays"></ul>
+      <label>Level <select id="archive-level"></select></label>
+      <dl id="archive-threshold"></dl>
+    </section>
+    <section class="card" data-advanced>
+      <h2>Predictions and actions</h2>
+      <p class="context">A prediction that was not reached may reflect an intervention rather than an error. Results are observational.</p>
+      <dl id="archive-predictions"></dl>
+      <ul id="archive-actions"></ul>
+    </section>
+    <section class="card">
+      <h2>Activity and device health</h2>
+      <dl id="archive-activity"></dl>
+      <label>Timeline <select id="archive-filter">
+        <option value="all">All events</option><option value="environment">Environment</option><option value="productivity">Productivity</option>
+        <option value="automation">Automation and profiles</option><option value="infrastructure">Infrastructure</option><option value="device">Device</option>
+      </select></label>
+      <ul id="archive-timeline" class="timeline"></ul>
+    </section>
+    <section class="card">
+      <h2>Storage and export</h2>
+      <dl id="archive-storage"></dl>
+      <div class="btn-row">
+        <button id="archive-export-csv" type="button" disabled>Export summaries (CSV)</button>
+        <button id="archive-export-events" type="button" disabled>Export events (CSV)</button>
+        <button id="archive-export-json" type="button" disabled>Export all (JSON)</button>
+      </div>
+      <h3>Delete history</h3>
+      <div class="btn-row">
+        <label>Category <select id="archive-delete-category">
+          <option value="indoor">Indoor readings</option><option value="outdoor">Outdoor weather and AQI</option>
+          <option value="environment">Predictions and actions</option><option value="productivity">Productivity</option>
+          <option value="automation">Automation and profiles</option><option value="infrastructure">Infrastructure</option>
+          <option value="device">Device health</option>
+        </select></label>
+        <button id="archive-delete" type="button" class="btn-secondary">Delete</button>
+      </div>
+      <p id="archive-delete-status" class="context" role="status"></p>
+    </section>
+  </div>
 
   <div id="overview" class="view">
     <section class="recommendation" aria-labelledby="recommendation" data-level="WAIT">
       <div class="rec-row">
-        <div>
-          <span class="pill" id="overview-sev-pill">WAIT</span>
+        <span class="orb" aria-hidden="true"><svg><use id="overview-orb" href="/icons.svg#air"/></svg></span>
+        <div class="grow">
+          <span class="pill" id="overview-sev-pill">Waiting</span>
           <h2 id="recommendation">Waiting for readings</h2>
           <p id="explanation" aria-live="polite"></p>
         </div>
         <button id="overview-snooze" type="button" class="btn-secondary" hidden>Snooze 30m</button>
       </div>
+    </section>
+    <section class="card quick" aria-labelledby="quick-heading">
+      <h2 id="quick-heading">Quick controls</h2>
+      <p id="quick-unavailable" class="context">Available when the device is online.</p>
+      <div class="quick-grid">
+        <div>
+          <h3>Timer</h3>
+          <div class="btn-row">
+            <button type="button" data-quick-timer="5" disabled>5 min</button>
+            <button type="button" data-quick-timer="15" disabled>15 min</button>
+            <button type="button" data-quick-timer="25" disabled>25 min</button>
+            <a class="action" href="#productivity">More</a>
+          </div>
+        </div>
+        <div>
+          <h3>Screen brightness</h3>
+          <input id="quick-brightness" class="slider" type="range" min="1" max="6" step="1" value="3" aria-label="Screen brightness" disabled>
+          <p class="context" id="quick-brightness-value">Level not read yet</p>
+        </div>
+        <div class="quick-light">
+          <h3>Status light</h3>
+          <div id="quick-swatches" class="swatches"></div>
+          <a class="action" href="#lighting">All colours and effects</a>
+        </div>
+      </div>
+      <p id="quick-result" class="context" role="status"></p>
+      <a class="action" href="#history">Open today's history <span aria-hidden="true">→</span></a>
     </section>
     <div class="readings">
       <section class="card">
@@ -69,18 +201,27 @@
           <span class="pill">Modeled</span>
         </div>
         <dl id="outdoor-summary"></dl>
-        <a class="action" href="#weather">View weather &amp; 24h forecast <span aria-hidden="true">→</span></a>
-        <a class="context" href="/weather-credits.html">Open-Meteo / CAMS credits</a>
+        <p class="action-bar"><a class="action" href="#weather">View weather &amp; 24h forecast <span aria-hidden="true">→</span></a> <a class="action" href="/weather-credits.html">Open-Meteo / CAMS credits (CC BY 4.0)</a></p>
       </section>
     </div>
     <section class="infra-strip-wrap card">
       <div class="history-heading">
-        <h2>Infrastructure summary</h2>
-        <a class="action" href="#infrastructure">Details <span aria-hidden="true">→</span></a>
+        <h2>Home network and storage</h2>
+        <a class="action" href="#system">Details <span aria-hidden="true">→</span></a>
       </div>
       <div id="overview-infra" class="infra-strip"></div>
     </section>
-    <section class="history card">
+    <section id="overview-intel-card" class="card intel-strip-card">
+      <div class="card-head">
+        <div>
+          <h2>Air outlook and ventilation</h2>
+          <p id="overview-intel-summary" class="context">Loading environmental intelligence…</p>
+        </div>
+        <a class="action" href="#insights">Open Insights <span aria-hidden="true">→</span></a>
+      </div>
+      <div id="overview-intel-chips" class="chip-row"></div>
+    </section>
+    <section class="history card" data-advanced>
       <div class="history-heading">
         <div><h2>Recent trends</h2><p class="context" id="history-state">Waiting for samples</p></div>
         <label class="inline-select">Series
@@ -101,17 +242,17 @@
         <p id="history-hover" class="context"></p>
         <p id="history-range" class="context"></p>
       </div>
-      <p class="context muted-note">Up to 24 hours in collector RAM. Resets if the collector or router restarts.</p>
+      <p class="context muted-note">Up to 24 hours of recent readings. Clears if the Router restarts.</p>
     </section>
-    <section class="quick card">
-      <h2>Quick access</h2>
-      <div class="quick-links">
-        <a class="action" href="#pages">Manage OLED pages</a>
-        <a class="action" href="#display">Display &amp; clock</a>
-        <a class="action" href="#notifications">Send notification</a>
-        <a class="action" href="#settings">Device settings</a>
-      </div>
-    </section>
+    <details class="card" id="room-history">
+      <summary>Daily and overnight air reports</summary>
+      <label>Report period <select id="room-history-period">
+        <option value="day">Today</option><option value="night">Most recent overnight period (22:00–07:00)</option>
+      </select></label>
+      <p id="room-history-range" class="context" aria-live="polite"></p>
+      <dl id="room-history-stats"></dl>
+      <button id="room-history-export" type="button" disabled>Export observed minutes (CSV)</button>
+    </details>
   </div>
 
   <div id="weather" class="view" hidden>
@@ -130,7 +271,6 @@
           </div>
         </div>
         <dl id="weather-readings"></dl>
-        <p class="context"><a href="https://open-meteo.com/">Weather data by Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · Model estimates, normalized for display.</p>
       </section>
       <section class="card">
         <div class="card-head">
@@ -138,13 +278,12 @@
           <span id="aqi-severity-pill" class="pill">Unavailable</span>
         </div>
         <dl id="aqi-readings"></dl>
-        <p class="context">Air-quality data: <a href="https://atmosphere.copernicus.eu/">CAMS</a> via <a href="https://open-meteo.com/en/docs/air-quality-api">Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · Modelled outdoor air.</p>
       </section>
     </div>
 
     <section class="card">
       <div class="card-head">
-        <div><h2>Indoor vs. outdoor comparison</h2><p class="context">Indoor readings are measured on CGDN1. Outdoor estimates use Open-Meteo weather and CAMS air quality models.</p></div>
+        <div><h2>Indoor vs. outdoor comparison</h2><p class="context">Indoor readings are measured locally on CGDN1. Outdoor values are modeled estimates from <a href="/weather-credits.html">Open-Meteo &amp; CAMS (CC BY 4.0)</a>.</p></div>
       </div>
       <dl id="comparison"></dl>
     </section>
@@ -163,10 +302,70 @@
         <p id="forecast-range" class="context" hidden></p>
       </div>
       <p id="forecast-accessible-summary" class="sr-only"></p>
-      <ol id="forecast-hours" class="forecast-hours" hidden></ol>
-      <p class="context"><a href="https://open-meteo.com/">Weather data by Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/">CC BY 4.0</a> · Model estimates, normalized for display.</p>
+      <ol id="forecast-hours" class="forecast-hours" hidden data-advanced></ol>
     </section>
-    <p class="context"><a href="/weather-credits.html">Open-Meteo and CAMS data credits</a></p>
+  </div>
+
+  <div id="insights" class="view" hidden>
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2 id="insights-summary-headline">Environmental intelligence</h2>
+          <p id="insights-summary-reason" class="context">Waiting for the next sensor readings.</p>
+        </div>
+      </div>
+      <div id="insights-summary-pills" class="chip-row"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>Observed trend &amp; bounded prediction</h2>
+          <p id="insights-chart-note" class="context">Solid trace shows observed 60-minute samples; dashed projection appears only when steady rise threatens a threshold.</p>
+        </div>
+        <div class="insights-controls" data-advanced>
+          <div id="insights-horizon-tabs" class="tab-row" role="group" aria-label="Prediction horizon"></div>
+        </div>
+      </div>
+      <div id="insights-metric-tabs" class="tab-row" role="tablist" aria-label="Sensor trend metric"></div>
+      <svg id="insights-chart" class="history-chart" viewBox="0 0 680 220" role="img" aria-label="Observed measurements and bounded threshold prediction"></svg>
+      <p id="insights-chart-inspect" class="context">Hover or tap any observed point to inspect values.</p>
+      <div id="insights-trend-cards" class="trend-grid"></div>
+    </section>
+
+    <div class="readings">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Ventilation intelligence</h2>
+            <p class="context">Compares indoor CO₂ &amp; PM2.5 against Open-Meteo modeled outdoor air quality.</p>
+          </div>
+        </div>
+        <div id="insights-vent-card"></div>
+        <div id="insights-aqi-outlook" class="aqi-outlook-wrap"></div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Manual action tracker</h2>
+            <p class="context">Tracks indoor response in RAM only — does not actuate windows, fans, or purifiers.</p>
+          </div>
+        </div>
+        <div class="action-tracker-form">
+          <label>Action taken
+            <select id="insights-action-type"></select>
+          </label>
+          <div class="btn-row">
+            <button id="insights-action-start" type="button" class="btn-primary">Start tracking</button>
+            <button id="insights-action-finish" type="button" class="btn-secondary">Finish</button>
+            <button id="insights-action-cancel" type="button" class="btn-ghost">Cancel</button>
+          </div>
+          <output id="insights-action-feedback" class="context" aria-live="polite"></output>
+        </div>
+        <div id="insights-action-status"></div>
+      </section>
+    </div>
   </div>
 
   <div id="display" class="view" hidden>
@@ -179,8 +378,9 @@
         <div class="display-hero-meta">
           <div class="card-head">
             <div>
-              <h2>Live OLED state</h2>
+              <h2>On the screen now</h2>
               <p class="context" id="display-status-summary">Waiting for device connection…</p>
+              <p class="context" id="oled-auth-state">Waiting for the device to report its screen state.</p>
             </div>
             <span id="display-power-badge" class="pill">Unknown</span>
           </div>
@@ -197,18 +397,19 @@
 
     <div class="readings">
       <section class="card" id="live-display-controls">
-        <h2>Power &amp; brightness</h2>
+        <h2>Screen power and brightness</h2>
         <p class="context">Turn the panel on or off immediately, or adjust active OLED contrast level (1–6).</p>
         <div class="btn-row">
           <button id="display-on" type="button" class="btn-secondary">Turn on</button>
           <button id="display-off" type="button" class="btn-secondary">Turn off</button>
         </div>
         <form id="brightness-control" class="slider-row">
-          <label for="live-brightness">Brightness <strong id="live-brightness-val">4</strong> / 6
-            <input id="live-brightness" type="range" min="1" max="6" step="1" value="4">
+          <label for="live-brightness">Brightness <strong id="live-brightness-val">–</strong> / 6
+            <input id="live-brightness" type="range" min="1" max="6" step="1" value="4" aria-describedby="live-brightness-state" disabled>
           </label>
-          <button type="submit" class="btn-primary">Apply brightness</button>
+          <button type="submit" class="btn-secondary" disabled>Apply brightness</button>
         </form>
+        <p id="live-brightness-state" class="context" role="status">The device has not reported its brightness yet.</p>
       </section>
 
       <section class="card">
@@ -217,6 +418,11 @@
           <a class="action" href="#settings">Full settings →</a>
         </div>
         <dl id="display-protection-summary" class="compact-dl"></dl>
+        <div id="oled-protection-explainer" class="mt-md">
+          <h3>How OLED protection works</h3>
+          <p class="context">Fixed pixel shift moves screen content by up to 2 px (or 1 px, or Off) on a steady scan. When 2 px is selected on the Minimal clock style with bitmap fonts and no extra clock fields, adaptive movement expands travel up to 6 px; all other pages stay at 2 px, and 1 px and Off are unchanged.</p>
+          <p class="context muted-note">Pixel shifting, dimming, and sleep reduce uneven wear, but do not prevent OLED burn-in.</p>
+        </div>
       </section>
     </div>
 
@@ -268,41 +474,172 @@
         </fieldset>
       </section>
 
-      <section class="card">
-        <h2>Auto-rotation &amp; OLED longevity</h2>
-        <p class="context">Pixel shift and inactivity dim settings apply immediately and save to flash on schedule.</p>
+      <details class="card" id="appearance-section">
+        <summary>Fonts and typography</summary>
+        <div class="card-head">
+          <div>
+            <h2>Appearance &amp; Typography</h2>
+            <p class="context">Choose built-in 1-bpp OLED typography profiles, text size, numeral style, and page indicators.</p>
+          </div>
+          <span id="app-stage-badge" class="pill">Installed appearance</span>
+        </div>
+        <div id="appearance-cap-banner" class="banner banner-info" hidden></div>
         <div class="form-grid">
-          <label>Rotation mode
-            <select id="rotation-mode">
-              <option value="off">Off</option>
-              <option value="standard">Standard</option>
-              <option value="smart" hidden>Smart (attention priority)</option>
+          <label>Typography profile
+            <select id="app-profile">
+              <option value="0">Original (Legacy Qingping)</option>
+              <option value="1">Modern — Inter (Recommended)</option>
+              <option value="2">High Readability — Atkinson</option>
+              <option value="3">Technical — IBM Plex Mono</option>
+              <option value="4">Custom</option>
             </select>
           </label>
-          <label>Rotation interval (s)
-            <input id="rotation-seconds" type="number" min="15" max="300" step="5" value="60" required>
+          <label>Text size preset
+            <select id="app-text-size">
+              <option value="0">Compact</option>
+              <option value="1" selected>Normal</option>
+              <option value="2">Large</option>
+            </select>
           </label>
-          <label>Pixel shift interval (10–60 s)
-            <input id="protection-shift" type="number" min="10" max="60" step="5" value="20" required>
+          <label data-advanced>Clock font
+            <select id="app-clock-font">
+              <option value="0">Legacy</option>
+              <option value="1">Inter</option>
+              <option value="2">Atkinson Hyperlegible Next</option>
+              <option value="3">IBM Plex Mono</option>
+            </select>
           </label>
-          <label>Dim brightness (10–60%)
-            <input id="protection-dim" type="number" min="10" max="60" step="5" value="25" required>
+          <label data-advanced>Primary sensor font
+            <select id="app-sensor-font">
+              <option value="0">Legacy</option>
+              <option value="1">Inter</option>
+              <option value="2">Atkinson Hyperlegible Next</option>
+              <option value="3">IBM Plex Mono</option>
+            </select>
+          </label>
+          <label data-advanced>Supporting text font
+            <select id="app-body-font">
+              <option value="0">Legacy</option>
+              <option value="1">Inter</option>
+              <option value="2">Atkinson Hyperlegible Next</option>
+              <option value="3">IBM Plex Mono</option>
+            </select>
+          </label>
+          <label data-advanced>Diagnostic font
+            <select id="app-diag-font">
+              <option value="0">Legacy</option>
+              <option value="1">Inter</option>
+              <option value="2">Atkinson Hyperlegible Next</option>
+              <option value="3">IBM Plex Mono</option>
+            </select>
+          </label>
+          <label data-advanced>Numeral weight
+            <select id="app-num-weight">
+              <option value="0">Medium</option>
+              <option value="1">Bold</option>
+            </select>
+          </label>
+          <label data-advanced>Numeral style
+            <select id="app-num-style">
+              <option value="0">Filled</option>
+              <option value="1">Outlined</option>
+            </select>
+          </label>
+          <label data-advanced>Page indicator
+            <select id="app-indicator">
+              <option value="0">Off</option>
+              <option value="1">Dots (always)</option>
+              <option value="2">Compact dots</option>
+              <option value="3">Numeric (e.g. 2/6)</option>
+              <option value="4" selected>On navigation (3s)</option>
+              <option value="5">Automatic</option>
+            </select>
+          </label>
+          <label data-advanced>Icon weight
+            <select id="app-icon-style">
+              <option value="0">Standard</option>
+              <option value="1">Bold (high contrast)</option>
+            </select>
+          </label>
+          <label data-advanced>Rendering mode
+            <select id="app-render-mode">
+              <option value="0">Automatic (4-bpp on Panel B)</option>
+              <option value="1">Grayscale (4-bpp AA)</option>
+              <option value="2">Binary (1-bpp crisp)</option>
+            </select>
           </label>
         </div>
-        <label class="inline-check"><input id="night-enabled" type="checkbox"> Night mode active now</label>
-        <p class="context muted-note">Edit sleep timers and night schedule hours under <a href="#settings">Settings</a>.</p>
-      </section>
+
+        <div class="oled-preview-panel mt-md">
+          <div class="app-preview-controls">
+            <label>Preview page <select id="app-preview-page"></select></label>
+            <label>Zoom
+              <select id="app-preview-zoom">
+                <option value="1">1× Native (160×128)</option>
+                <option value="2" selected>2× (320×256)</option>
+                <option value="3">3× (480×384)</option>
+              </select>
+            </label>
+            <label class="inline-check"><input id="app-preview-dim" type="checkbox"> Dimmed (25%)</label>
+            <label class="inline-check"><input id="app-preview-live" type="checkbox" checked> Live readings</label>
+          </div>
+          <div class="oled-zoom-wrap">
+            <canvas id="app-oled-canvas" class="oled-canvas" width="160" height="128" aria-label="160 by 128 native-pixel typography preview"></canvas>
+          </div>
+          <p id="app-oled-caption" class="context">Preview at the screen's 160×128 size</p>
+        </div>
+
+        <details class="mt-md" data-advanced>
+          <summary><strong>Font Library &amp; Custom Font Import (Build-Time)</strong></summary>
+          <p class="context muted-note">Built-in fonts are pre-rasterized in firmware flash (~32 KiB total). Custom TTF/OTF files preview locally in your browser and export a build recipe for <code>tools/cgdn1_font_gen.py</code> — they are not uploaded at runtime.</p>
+          <table class="font-table">
+            <thead><tr><th>Family</th><th>Status</th><th>Licence</th><th>Roles</th></tr></thead>
+            <tbody>
+              <tr><td>Original (Qingping / Roboto Condensed)</td><td><span class="pill pill-ok">Built-in</span></td><td>Apache-2.0 / Stock</td><td>All roles</td></tr>
+              <tr><td>Inter</td><td><span class="pill pill-ok">Built-in</span></td><td>OFL-1.1</td><td>Hero, Heading, Body</td></tr>
+              <tr><td>Atkinson Hyperlegible Next</td><td><span class="pill pill-ok">Built-in</span></td><td>OFL-1.1</td><td>Hero, Heading, Body</td></tr>
+              <tr><td>IBM Plex Mono</td><td><span class="pill pill-ok">Built-in</span></td><td>OFL-1.1</td><td>Hero, Heading, Diag</td></tr>
+            </tbody>
+          </table>
+          <div class="form-grid mt-md">
+            <label>Local TTF / OTF file (max 5 MiB)
+              <input id="custom-font-file" type="file" accept=".ttf,.otf">
+            </label>
+            <label>Target role
+              <select id="custom-font-role">
+                <option value="hero_medium">Hero numerals (Medium)</option>
+                <option value="hero_bold">Hero numerals (Bold)</option>
+                <option value="heading">Headings</option>
+                <option value="body_normal" selected>Supporting text</option>
+                <option value="body_compact">Compact / Diagnostic</option>
+              </select>
+            </label>
+            <label>Target pixel size (8–48)
+              <div class="input-unit-wrap">
+                <input id="custom-font-size" type="number" min="8" max="48" value="12">
+                <span class="input-unit">px</span>
+              </div>
+            </label>
+          </div>
+          <p id="custom-font-status" class="context muted-note">No custom font selected. Built-in device fonts active in preview.</p>
+          <code id="custom-font-cmd" class="cmd-preview" aria-label="Local font generator command"></code>
+          <div class="btn-row mt-sm">
+            <button id="custom-font-export" type="button" class="btn-secondary" disabled>Export build recipe (JSON)</button>
+            <button id="custom-font-clear" type="button" class="btn-ghost" hidden>Clear browser preview</button>
+          </div>
+        </details>
+      </details>
     </div>
 
-    <div id="display-action-bar" class="action-bar" hidden>
+    <div id="display-action-bar" class="action-bar" data-dirty="false" hidden>
       <div class="action-bar-status">
         <span id="display-save-pill" class="pill">Synced</span>
         <output id="display-save-state" role="status">Matches device</output>
       </div>
       <div class="btn-row">
         <button id="display-refresh" type="button" class="btn-secondary">Refresh</button>
-        <button id="display-discard" type="button" class="btn-secondary" disabled>Discard changes</button>
-        <button id="display-apply" type="button" class="btn-primary" disabled>Apply Display changes</button>
+        <button id="display-discard" type="button" class="btn-secondary" data-pending disabled>Discard changes</button>
+        <button id="display-apply" type="button" class="btn-primary" data-pending disabled>Apply Display changes</button>
       </div>
       <ul id="display-op-results" class="op-results" hidden></ul>
     </div>
@@ -319,13 +656,49 @@
         <div class="pm-controls-col">
           <div class="card-head">
             <div>
-              <h2 id="page-manager-title">Page Manager</h2>
-              <p class="context" id="page-manager-context">Arrange pages, visibility rules, and target ranges.</p>
+              <h2 id="page-manager-title">Screens</h2>
+              <p class="context" id="page-manager-context">Choose what the device screen shows and in which order.</p>
             </div>
             <span id="page-device-status" class="pill" role="status">Synced</span>
           </div>
           <p class="banner banner-info" id="page-firmware-note" hidden></p>
+          <div class="pm-summary-strip">
+            <span id="page-count" class="context"></span>
+            <span id="page-current-badge" class="pill">Device page: —</span>
+            <span id="page-dismiss-status" class="context">Dismissed/snoozed: not reported by this firmware</span>
+          </div>
+          <div class="btn-row mt-sm">
+            <button id="page-restore-dismissed" type="button" class="btn-secondary btn-sm" disabled>Restore dismissed screens</button>
+            <output id="page-restore-dismissed-result" class="context" aria-live="polite"></output>
+          </div>
+          <p class="context">Dismissed or snoozed screens leave OLED swipe and rotation. Use Show on device (30 s) to inspect one without changing stored preferences, or Restore dismissed screens to bring them back.</p>
+        </div>
 
+        <aside class="oled-preview-panel">
+          <canvas id="pages-oled-canvas" class="oled-canvas" width="160" height="128" aria-label="160 by 128 OLED layout preview"></canvas>
+          <p id="oled-preview-title" class="preview-title">Clock</p>
+          <p id="oled-preview-caption" class="context">Approximate 160×128 OLED preview</p>
+          <div class="btn-row">
+            <button id="page-show-now" type="button" class="btn-secondary">Show on device</button>
+          </div>
+          <output id="page-preview" class="context" aria-live="polite"></output>
+        </aside>
+      </div>
+
+      <div id="pages-conflict" class="banner banner-warn" hidden>
+        <div><strong>Device page settings changed externally.</strong> Keep your edits or reload the device state.</div>
+        <div class="btn-row">
+          <button id="pages-conflict-keep" type="button" class="btn-secondary">Keep my draft</button>
+          <button id="pages-conflict-load" type="button" class="btn-secondary">Load device state</button>
+        </div>
+      </div>
+
+      <ol id="page-order" class="page-order"></ol>
+        <details id="widget-designer" hidden><summary>Create your own screen</summary>
+          <p class="context">Pick a starting template, then change only what you need. Custom screens last until the device restarts unless restored from the Router.</p>
+        </details>
+        <details id="page-options">
+          <summary>Home screen, rotation and presets</summary>
           <div class="pm-preset-panel">
             <div class="pm-preset-row">
               <label>Preset
@@ -376,34 +749,21 @@
           <label id="attention-setting" class="inline-check" hidden>
             <input id="attention-visit" type="checkbox"> Briefly visit a page when a reading stays outside its target
           </label>
-          <div class="pm-summary-strip">
-            <span id="page-count" class="context"></span>
-            <span id="page-current-badge" class="pill">Device page: —</span>
-          </div>
-        </div>
+        </details>
+          <details id="page-transfer" data-advanced hidden>
+            <summary>Transfer page presets</summary>
+            <label>Preset bundle JSON<textarea id="page-transfer-json" maxlength="12288"></textarea></label>
+            <div class="btn-row">
+              <button type="button" id="page-transfer-export">Export saved Router presets</button>
+              <button type="button" id="page-transfer-preview">Preview changes to drafts</button>
+            </div>
+            <div id="page-transfer-choices"></div>
+            <button type="button" id="page-transfer-stage" disabled>Stage selected changes</button>
+            <output id="page-transfer-feedback" aria-live="polite"></output>
+          </details>
 
-        <aside class="oled-preview-panel">
-          <canvas id="pages-oled-canvas" class="oled-canvas" width="160" height="128" aria-label="160 by 128 OLED layout preview"></canvas>
-          <p id="oled-preview-title" class="preview-title">Clock</p>
-          <p id="oled-preview-caption" class="context">Approximate 160×128 OLED preview</p>
-          <div class="btn-row">
-            <button id="page-show-now" type="button" class="btn-secondary">Show on device</button>
-          </div>
-          <output id="page-preview" class="context" aria-live="polite"></output>
-        </aside>
-      </div>
 
-      <div id="pages-conflict" class="banner banner-warn" hidden>
-        <div><strong>Device page settings changed externally.</strong> Keep your edits or reload the device state.</div>
-        <div class="btn-row">
-          <button id="pages-conflict-keep" type="button" class="btn-secondary">Keep my draft</button>
-          <button id="pages-conflict-load" type="button" class="btn-secondary">Load device state</button>
-        </div>
-      </div>
-
-      <ol id="page-order" class="page-order"></ol>
-
-      <div id="pages-action-bar" class="action-bar">
+      <div id="pages-action-bar" class="action-bar" data-dirty="false">
         <div class="action-bar-status">
           <span id="page-draft-pill" class="pill">Synced</span>
           <output id="page-save-state" role="status">Matches device</output>
@@ -411,8 +771,8 @@
         <div class="btn-row">
           <button id="page-read" type="button" class="btn-secondary" hidden>Refresh</button>
           <button id="page-restore" type="button" class="btn-secondary">Stage factory defaults</button>
-          <button id="page-discard" type="button" class="btn-secondary" disabled>Discard changes</button>
-          <button id="page-apply" type="button" class="btn-primary" hidden disabled>Apply page settings</button>
+          <button id="page-discard" type="button" class="btn-secondary" data-pending disabled>Discard changes</button>
+          <button id="page-apply" type="button" class="btn-primary" data-pending hidden disabled>Apply page settings</button>
         </div>
         <ul id="page-op-results" class="op-results" hidden></ul>
       </div>
@@ -434,39 +794,12 @@
       <output id="snooze-result" class="context" aria-live="polite"></output>
     </section>
 
-    <section class="composer card">
-      <div>
-        <h2>Send OLED notification</h2>
-        <label for="message-title">Title (optional)
-          <input id="message-title" maxlength="48" aria-describedby="title-count" placeholder="Short heading">
-        </label>
-        <output id="title-count" for="message-title">0 / 48 bytes</output>
-        <label for="message">Message body
-          <textarea id="message" rows="3" maxlength="180" aria-describedby="count" placeholder="Text to show on the CGDN1 OLED"></textarea>
-        </label>
-        <output id="count" for="message">0 / 180 bytes</output>
-        <p id="message-validation" class="context">Send messages to the OLED over the authenticated LAN gateway.</p>
-        <form id="notification-fixture" hidden>
-          <div class="form-grid">
-            <label for="notification-duration">Duration (5–120 s)
-              <input id="notification-duration" type="number" min="5" max="120" step="1" value="20" required>
-            </label>
-            <div class="check-stack">
-              <label class="inline-check"><input id="notification-wake" type="checkbox" checked> Wake display</label>
-              <label class="inline-check"><input id="notification-urgent" type="checkbox"> Urgent (bypass quiet hours)</label>
-            </div>
-          </div>
-          <div class="btn-row">
-            <button type="submit" class="btn-primary">Send notification</button>
-            <output id="notification-feedback" aria-live="polite">Fixture only</output>
-          </div>
-        </form>
+    <section class="card">
+      <h2>Custom notifications</h2>
+      <p class="context">Send immediate, persistent, or scheduled notifications from Activity.</p>
+      <div class="btn-row">
+        <a class="btn-secondary" href="#productivity">Open Send notification in Activity</a>
       </div>
-      <figure class="oled-preview-panel">
-        <canvas id="notify-oled-canvas" class="oled-canvas" width="160" height="128" aria-label="Approximate 160 by 128 notification preview"></canvas>
-        <pre id="screen" class="sr-only" aria-live="polite">Your message</pre>
-        <figcaption>Approximate 160×128 OLED card preview</figcaption>
-      </figure>
     </section>
   </div>
 
@@ -475,7 +808,7 @@
       <div class="card-head">
         <div>
           <h2>Status light</h2>
-          <p id="lighting-fallback" class="context">Waiting for device connection to load RGB LED controls.</p>
+          <p id="lighting-fallback" class="context">Light controls appear when the device is connected. <a href="#system">Check device health</a></p>
         </div>
         <button id="lighting-read" type="button" class="btn-secondary" hidden>Refresh</button>
       </div>
@@ -489,56 +822,110 @@
       <form id="lighting-form" hidden>
         <div class="form-grid">
           <label>LED Mode
-            <select id="lighting-mode"><option value="0">Auto AQI</option><option value="1">Manual color</option><option value="2">Off</option></select>
+            <select id="lighting-mode"><option value="0">Automatic</option><option value="1">Manual color</option><option value="2">Off</option></select>
           </label>
-          <label>PM scale (Auto AQI)
-            <select id="lighting-scale"><option value="0">China</option><option value="1">US</option><option value="2">EU</option><option value="3">India (CPCB-inspired)</option></select>
+        </div>
+        <div id="lighting-auto-group" class="form-grid mt-md">
+          <label>Regional PM scale
+            <select id="lighting-scale"><option value="0">China</option><option value="1">United States</option><option value="2">Europe</option><option value="3">India</option></select>
           </label>
-          <label>Auto brightness (10–100%)
-            <input id="lighting-brightness" type="number" min="10" max="100" step="5" required>
+          <label>Auto brightness
+            <div class="input-unit-wrap">
+              <input id="lighting-brightness" type="number" min="10" max="100" step="5" required>
+              <span class="input-unit">%</span>
+            </div>
           </label>
-          <label>Manual brightness (1–100%)
-            <input id="lighting-manual-brightness" type="number" min="1" max="100" required>
+        </div>
+        <fieldset id="lighting-regional" hidden data-advanced>
+          <legend>Use regional defaults</legend>
+          <p class="context">Regional links follow the selected scale. Turn off a link to return to the previous target source.</p>
+          <div class="check-grid">
+            <label class="inline-check"><input type="checkbox" data-regional-link="1"> PM2.5 page target</label>
+            <label class="inline-check"><input type="checkbox" data-regional-link="2"> PM10 page target</label>
+            <label class="inline-check"><input type="checkbox" data-regional-link="4"> Air Assistant and prediction PM2.5 threshold</label>
+          </div>
+        </fieldset>
+        <p id="lighting-regional-summary" class="context" aria-live="polite" hidden></p>
+        <div id="lighting-manual-group" class="form-grid mt-md" hidden>
+          <label>Manual brightness
+            <div class="input-unit-wrap">
+              <input id="lighting-manual-brightness" type="number" min="1" max="100" required>
+              <span class="input-unit">%</span>
+            </div>
           </label>
           <label>Manual color
-            <input id="lighting-color" type="color" value="#34a853">
+            <div class="color-picker-row">
+              <input id="lighting-color" type="color" value="#34a853">
+              <span id="lighting-color-hex" class="color-hex-code">#34A853</span>
+            </div>
           </label>
-          <div>
-            <span class="context">Quick color presets</span>
-            <div class="color-swatches" aria-label="Quick color presets">
-              <button type="button" class="btn-secondary swatch" data-rgb="#34a853">Green</button>
-              <button type="button" class="btn-secondary swatch" data-rgb="#fbbc04">Amber</button>
+          <div class="span-all">
+            <span class="context">Colour presets</span>
+            <div class="color-swatches" aria-label="Colour presets">
+              <button type="button" class="btn-secondary swatch" data-rgb="#ffffff">White</button>
+              <button type="button" class="btn-secondary swatch" data-rgb="#34d399">Mint</button>
               <button type="button" class="btn-secondary swatch" data-rgb="#4285f4">Blue</button>
+              <button type="button" class="btn-secondary swatch" data-rgb="#fbbc04">Amber</button>
               <button type="button" class="btn-secondary swatch" data-rgb="#ea4335">Red</button>
+              <button type="button" class="btn-secondary swatch" data-rgb="#a855f7">Violet</button>
             </div>
           </div>
         </div>
-        <p class="context muted-note">CPCB bands are 24-hour ambient concentration categories. Indoor LED colors use those bands as a reference for instantaneous readings.</p>
-        <div class="action-bar">
+        <p id="lighting-off-note" class="context muted-note" hidden>Status LED is off during normal monitoring. OTA and urgent notification pulses retain priority if enabled.</p>
+        <p id="lighting-cpcb-note" class="context muted-note">The LED classifies current indoor readings using regional particulate bands. Official ambient AQI uses specified averaging periods and other pollutants.</p>
+        <div class="action-bar" data-dirty="false">
           <div class="action-bar-status">
             <span id="lighting-draft-pill" class="pill">Synced</span>
             <output id="lighting-feedback" role="status">Matches device</output>
           </div>
           <div class="btn-row">
-            <button id="lighting-discard" type="button" class="btn-secondary" disabled>Discard</button>
-            <button type="submit" id="lighting-apply" class="btn-primary" disabled>Apply lighting</button>
+            <button id="lighting-discard" type="button" class="btn-secondary" data-pending disabled>Discard</button>
+            <button type="submit" id="lighting-apply" class="btn-primary" data-pending disabled>Apply lighting</button>
           </div>
         </div>
       </form>
+      <details id="profile-editor" data-advanced hidden><summary>Room profiles and screen taps</summary></details>
+      <details id="rule-editor" data-advanced hidden><summary>Automation rules</summary>
+        <p class="context">Up to 8 bounded rules. Actions are limited to a notification, LED flash, OLED wake or page change. Rules wait for fresh data, hold time, cooldown and hysteresis, and reset on reboot. Nothing runs until you apply.</p>
+      </details>
+      <details id="palette-editor" data-advanced hidden><summary>LED state colours</summary>
+        <label>Indication <select id="palette-state"></select></label>
+        <label>Colour scheme <select id="palette-preset">
+          <option value="original">Original</option><option value="standard">Standard AQI</option>
+          <option value="muted">Muted</option><option value="night">Night-friendly</option>
+          <option value="focus">Focus</option></select></label>
+        <button type="button" id="palette-stage">Stage scheme for all indications</button>
+        <output id="palette-feedback" aria-live="polite"></output>
+      </details>
     </section>
   </div>
 
   <div id="settings" class="view" hidden>
     <section class="card">
+      <h2>This dashboard</h2>
+      <div class="form-grid">
+        <label>Appearance
+          <select id="theme"><option value="dark">Ambient dark</option><option value="light">Ambient light</option><option value="system">Match system</option></select>
+        </label>
+        <label>Controls shown
+          <select id="dashboard-mode"><option value="basic">Everyday</option><option value="advanced">Everyday and advanced</option></select>
+        </label>
+      </div>
+      <p class="context">Saved in this browser only. Nothing here changes the device.</p>
+    </section>
+    <section class="card">
       <div class="card-head">
         <div>
           <h2>Device settings</h2>
-          <p id="settings-fallback" class="context">Loads automatically when a V0.4.0+ device is online.</p>
+          <p id="settings-fallback" class="context">Settings load automatically when the device is online.</p>
         </div>
         <button id="settings-read" type="button" class="btn-secondary" hidden>Refresh settings</button>
       </div>
       <div id="settings-offline-note" class="banner banner-warn" hidden>
         Device is offline. Settings cannot be submitted until the CGDN1 reconnects.
+      </div>
+      <div id="settings-v04-note" class="banner banner-info" hidden>
+        This device runs older firmware. Minute-level night times, longer popups, predictive advice and three extra screens need an update. Until then the Router estimates trends and ventilation.
       </div>
       <div id="settings-conflict" class="banner banner-warn" hidden>
         <div><strong>Settings changed externally.</strong> Keep your unsaved edits or reload from device.</div>
@@ -550,20 +937,26 @@
 
       <form id="settings-form" hidden>
         <div class="settings-sections">
-          <fieldset>
+          <fieldset data-advanced>
             <div class="fieldset-head">
               <legend>Environmental Assistant</legend>
               <button type="button" class="btn-ghost" data-restore-group="assistant">Restore defaults</button>
             </div>
             <p class="context">Thresholds used by the on-device Air Assistant and available as linked targets in Page Manager.</p>
             <div class="form-grid">
-              <label>PM2.5 elevated threshold (15–50 µg/m³)
-                <input id="set-pm25-thresh" type="number" min="15" max="50" step="5" required>
-                <span class="field-hint">Triggers Notice/elevated guidance. Default 25 µg/m³.</span>
+              <label>PM2.5 elevated threshold
+                <div class="input-unit-wrap">
+                  <input id="set-pm25-thresh" type="number" min="15" max="50" step="5" required>
+                  <span class="input-unit">µg/m³</span>
+                </div>
+                <span class="field-hint">15–50 µg/m³. Triggers Notice guidance. Default 25.</span>
               </label>
-              <label>CO₂ advisory threshold (800–1400 ppm)
-                <input id="set-co2-thresh" type="number" min="800" max="1400" step="50" required>
-                <span class="field-hint">Triggers High ventilation advisory. Default 1000 ppm.</span>
+              <label>CO₂ advisory threshold
+                <div class="input-unit-wrap">
+                  <input id="set-co2-thresh" type="number" min="800" max="1400" step="50" required>
+                  <span class="input-unit">ppm</span>
+                </div>
+                <span class="field-hint">800–1400 ppm. Triggers High ventilation advisory. Default 1000.</span>
               </label>
             </div>
           </fieldset>
@@ -573,33 +966,76 @@
               <legend>OLED Protection</legend>
               <button type="button" class="btn-ghost" data-restore-group="oled">Restore defaults</button>
             </div>
-            <p class="context">Longevity timers and pixel-shift protection. Select 0 to disable dimming or auto-sleep.</p>
+            <label>Protection profile
+              <select id="protection-preset">
+                <option value="custom">Custom</option>
+                <option value="visible">Always visible</option>
+                <option value="balanced">Balanced (recommended)</option>
+                <option value="maximum">Maximum protection</option>
+              </select>
+            </label>
+            <p class="context">Presets stage changes for review. Night Schedule controls when the display turns off overnight.</p>
+            <ul id="protection-changes" aria-live="polite" hidden></ul>
             <div class="form-grid">
-              <label>Protection profile
-                <select id="set-protect-mode">
-                  <option value="0">Balanced (recommended)</option>
-                  <option value="1">Maximum protection</option>
-                  <option value="2">Always-on</option>
+              <label>Active brightness
+                <select id="set-protect-brightness">
+                  <option value="">Awaiting device</option>
+                  <option value="1">1 / 6</option><option value="2">2 / 6</option><option value="3">3 / 6</option>
+                  <option value="4">4 / 6</option><option value="5">5 / 6</option><option value="6">6 / 6</option>
                 </select>
               </label>
-              <label>Dim after inactivity (<span id="dim-after-label">2 min</span>)
-                <input id="set-dim-after" type="number" min="0" max="30" step="1" required>
-                <span class="field-hint">0 = Never dim, 1–30 minutes.</span>
+              <label data-advanced>Firmware protection behavior
+                <select id="set-protect-mode">
+                  <option value="0">Balanced</option>
+                  <option value="1">Maximum protection</option>
+                  <option value="2">Always visible</option>
+                </select>
               </label>
-              <label>Sleep display after (<span id="sleep-after-label">15 min</span>)
-                <input id="set-sleep-after" type="number" min="0" max="60" step="1" required>
-                <span class="field-hint">0 = Never auto-sleep, 1–60 minutes.</span>
+              <label data-advanced>Dim after inactivity
+                <select id="set-dim-after"></select>
               </label>
-              <label>Pixel shift interval (10–60 s)
-                <input id="set-shift-sec" type="number" min="10" max="60" step="5" value="20" required>
-                <span class="field-hint">Bounded ±2 px scan interval.</span>
+              <label data-advanced>Sleep display after inactivity
+                <select id="set-sleep-after"></select>
               </label>
-              <label>Dim brightness (10–60%)
-                <input id="set-dim-pct" type="number" min="10" max="60" step="5" value="25" required>
-                <span class="field-hint">Percentage of active OLED contrast.</span>
+              <label data-advanced>Pixel shift interval
+                <select id="set-shift-sec">
+                  <option value="10">10 s</option>
+                  <option value="20" selected>20 s (default)</option>
+                  <option value="30">30 s</option>
+                  <option value="60">60 s</option>
+                  <option value="120">120 s</option>
+                </select>
+                <span class="field-hint">Bounded serpentine scan interval.</span>
               </label>
+              <label data-advanced>Pixel shift distance
+                <select id="set-shift-dist">
+                  <option value="2" selected>2 px</option>
+                  <option value="1">1 px</option>
+                </select>
+              </label>
+              <label data-advanced>Dim brightness
+                <div class="input-unit-wrap">
+                  <input id="set-dim-pct" type="number" min="10" max="60" step="5" value="25" required>
+                  <span class="input-unit">%</span>
+                </div>
+                <span class="field-hint">10–60% of active OLED contrast.</span>
+              </label>
+              <label class="inline-check" data-advanced><input id="set-shift-on" type="checkbox" checked> Enable pixel shift</label>
+              <p class="field-hint" id="shift-disabled-warn" hidden>Disabling pixel shift increases uneven OLED pixel wear on static elements.</p>
               <label class="inline-check"><input id="set-touch-wake" type="checkbox"> Touch-to-wake (first touch wakes display only)</label>
             </div>
+            <details id="protection-diagnostics" data-advanced>
+              <summary>Diagnostics</summary>
+              <p id="shift-live-offset">Live offset unavailable</p>
+              <div class="btn-row">
+                <button type="button" class="btn-ghost" id="btn-shift-refresh">Refresh live offset</button>
+                <button type="button" class="btn-ghost" id="btn-shift-preview">Preview movement</button>
+                <button type="button" class="btn-ghost" id="btn-grayscale-cal">Show 16-step grayscale ramp (2 min)</button>
+                <button type="button" class="btn-ghost" id="btn-grayscale-off" hidden>Exit calibration</button>
+              </div>
+              <canvas id="shift-movement-preview" width="160" height="64" role="img" hidden></canvas>
+              <p id="protection-diagnostics-feedback" role="status"></p>
+            </details>
           </fieldset>
 
           <fieldset>
@@ -607,16 +1043,20 @@
               <legend>Night Schedule</legend>
               <button type="button" class="btn-ghost" data-restore-group="night">Restore defaults</button>
             </div>
-            <p class="context">Whole-hour schedule window (matching firmware precision) when OLED sleeps and non-urgent alerts stay quiet.</p>
+            <p class="context" id="night-precision-hint">Whole hours only. Newer device firmware allows minutes.</p>
             <div class="form-grid">
-              <label>Night starts at
-                <select id="set-night-start"></select>
+              <label>Night starts
+                <input id="set-night-start-time" class="input-time" type="time" value="22:00" step="60">
+                <select id="set-night-start" hidden aria-hidden="true"></select>
+                <input id="set-night-start-m" type="number" min="0" max="59" step="1" value="0" hidden aria-hidden="true">
               </label>
-              <label>Night ends at
-                <select id="set-night-end"></select>
+              <label>Night ends
+                <input id="set-night-end-time" class="input-time" type="time" value="07:00" step="60">
+                <select id="set-night-end" hidden aria-hidden="true"></select>
+                <input id="set-night-end-m" type="number" min="0" max="59" step="1" value="0" hidden aria-hidden="true">
               </label>
-              <label class="inline-check"><input id="set-night-active" type="checkbox"> Night mode active right now</label>
-              <p class="context" id="night-window-summary">22:00 → 07:00 (9 hours)</p>
+              <label class="inline-check"><input id="set-night-active" type="checkbox"> Enable scheduled night mode</label>
+              <p class="context" id="night-window-summary">22:00 → 07:00 (9h overnight)</p>
             </div>
           </fieldset>
 
@@ -636,27 +1076,48 @@
             <div class="form-grid">
               <label>Default popup duration (<span id="notify-ttl-summary">20 s</span>)
                 <input id="set-notify-ttl" type="number" min="5" max="60" step="5" required>
-                <span class="field-hint">5–60 seconds (MQTT settings limit).</span>
+                <span class="field-hint" id="set-notify-ttl-hint">5–60 seconds (MQTT settings limit).</span>
               </label>
+            </div>
+          </fieldset>
+
+          <fieldset id="settings-v05-card" data-v05-only hidden>
+            <div class="fieldset-head">
+              <legend>Predictions &amp; ventilation</legend>
+            </div>
+            <p class="context">Configure on-device threshold predictions, ventilation guidance, and conservative popup alerts.</p>
+            <div class="form-grid">
+              <label class="inline-check"><input id="set-pred-on" type="checkbox"> Predictive threshold warnings enabled</label>
+              <label>Default prediction horizon
+                <select id="set-pred-h">
+                  <option value="5">5 minutes</option>
+                  <option value="15">15 minutes (recommended)</option>
+                  <option value="30">30 minutes</option>
+                </select>
+              </label>
+              <label class="inline-check"><input id="set-vent-on" type="checkbox"> Outdoor-aware ventilation guidance</label>
+              <label class="inline-check"><input id="set-notify-pred" type="checkbox"> OLED popup on predictive warning</label>
+              <label class="inline-check"><input id="set-notify-vent" type="checkbox"> OLED popup on clean air window</label>
+              <label class="inline-check"><input id="set-notify-act" type="checkbox"> OLED popup on action milestone</label>
             </div>
           </fieldset>
         </div>
 
-        <div id="settings-action-bar" class="action-bar">
+        <div id="settings-action-bar" class="action-bar" data-dirty="false">
           <div class="action-bar-status">
             <span id="settings-draft-pill" class="pill">Synced</span>
             <output id="settings-feedback" role="status">Matches device</output>
           </div>
           <div class="btn-row">
-            <button id="settings-discard" type="button" class="btn-secondary" disabled>Discard changes</button>
-            <button id="settings-apply" type="submit" class="btn-primary" disabled>Apply settings</button>
+            <button id="settings-discard" type="button" class="btn-secondary" data-pending disabled>Discard changes</button>
+            <button id="settings-apply" type="submit" class="btn-primary" data-pending disabled>Apply settings</button>
           </div>
           <ul id="settings-op-results" class="op-results" hidden></ul>
         </div>
       </form>
     </section>
 
-    <section class="card">
+    <section class="card" data-advanced>
       <div class="fieldset-head">
         <h2>Advanced preferences &amp; backups</h2>
       </div>
@@ -697,6 +1158,23 @@
     </section>
   </div>
 
+  <div id="system" class="view" hidden>
+    <section class="card" aria-labelledby="health-title">
+      <h2 id="health-title" data-level="unknown">Checking…</h2>
+      <p id="health-quiet-hours" class="context">Quiet hours: not loaded yet.</p>
+      <ul id="health-rows" class="health-list"></ul>
+    </section>
+    <details class="card" data-advanced>
+      <summary>Technical diagnostics</summary>
+      <p class="context" id="system-summary">Read-only details about the device and the data feeds.</p>
+      <dl id="diagnostics"></dl>
+    </details>
+    <section class="card">
+      <h2>Maintenance</h2>
+      <p>Calibration, restart, Safe Mode and firmware slot switching are only on the device's own password-protected page.</p>
+      <p id="webui-link-wrap" hidden><a id="webui-link" class="action" href="#" target="_blank" rel="noopener noreferrer">Open authenticated device Web UI →</a></p>
+    </section>
+  </div>
   <div id="infrastructure" class="view" hidden>
     <section class="card infra-summary-card">
       <div class="card-head">
@@ -715,7 +1193,10 @@
             <h2 id="transmission-heading">Transmission</h2>
             <p class="context" id="transmission-state">Transmission status unavailable</p>
           </div>
-          <span id="transmission-badge" class="infra-badge">Unavailable</span>
+          <div class="tx-head-actions">
+            <a id="transmission-web-link" class="tx-web-link" target="_blank" rel="noopener noreferrer" hidden>Open Transmission</a>
+            <span id="transmission-badge" class="infra-badge">Unavailable</span>
+          </div>
         </div>
         <div id="transmission-progress-wrap" class="infra-progress" hidden>
           <div class="infra-progress-label"><span>Download progress</span><strong id="transmission-progress-text">0%</strong></div>
@@ -726,7 +1207,8 @@
         </div>
         <p id="transmission-summary-line" class="infra-headline"></p>
         <dl id="transmission-readings" class="infra-kv"></dl>
-        <details id="transmission-idle-details" class="infra-details" hidden>
+        <div id="transmission-failures" class="tx-fail-box" hidden></div>
+        <details id="transmission-idle-details" class="infra-details" hidden data-advanced>
           <summary>Idle counters &amp; timestamps</summary>
           <dl id="transmission-extra" class="infra-kv"></dl>
         </details>
@@ -783,7 +1265,7 @@
         <h3 class="subhead">Connectivity &amp; services</h3>
         <div id="network-services" class="status-chips"></div>
 
-        <h3 class="subhead">Collector host health &amp; LAN traffic</h3>
+        <h3 class="subhead">This Router's health &amp; home network traffic</h3>
         <dl id="network-hardware" class="infra-kv"></dl>
         <p id="network-traffic-note" class="context muted-note"></p>
 
@@ -795,18 +1277,165 @@
     </div>
   </div>
 
-  <div id="system" class="view" hidden>
+  <section id="productivity" class="view" hidden>
+    <p id="productivity-status" role="status">Waiting for device state.</p>
+    <p id="productivity-feedback" role="status"></p>
     <section class="card">
-      <h2>System diagnostics</h2>
-      <p class="context" id="system-summary">Read-only telemetry and collector feed health.</p>
-      <dl id="diagnostics"></dl>
+      <h2>Quick timer</h2>
+      <div id="productivity-presets" class="btn-row" aria-label="Timer presets"></div>
+      <form id="productivity-timer" data-advanced>
+        <label>Minutes (1–1,440) <input name="minutes" type="number" min="1" max="1440" value="25" required></label>
+        <label>Label <input name="title" maxlength="24"></label>
+        <button type="submit">Start custom timer</button>
+      </form>
+      <div id="productivity-timers"></div>
+    </section>
+    <section id="send-notification" class="composer card">
+      <div>
+        <h2>Send notification</h2>
+        <p id="notify-offline-note" class="context">Notification controls appear when the device is connected.</p>
+        <form id="notification-fixture" hidden>
+          <div class="btn-row notify-mode-row" role="radiogroup" aria-label="Delivery timing">
+            <label class="inline-check"><input id="notify-delivery-now" name="notify-delivery" type="radio" value="now" checked> Send now</label>
+            <label class="inline-check"><input id="notify-delivery-schedule" name="notify-delivery" type="radio" value="schedule"> Schedule (Agenda)</label>
+          </div>
+          <p id="notify-sched-unavail" class="field-hint" hidden>Agenda scheduler is unavailable on the Router.</p>
+          <label for="message-title">Title (optional when sending now)
+            <input id="message-title" aria-describedby="title-count" placeholder="Short heading">
+          </label>
+          <output id="title-count" for="message-title">0 / 48 bytes</output>
+          <label for="message">Message
+            <textarea id="message" rows="3" aria-describedby="count notify-wire-meter" placeholder="Text to show on the CGDN1 OLED"></textarea>
+          </label>
+          <output id="count" for="message">0 / 180 bytes</output>
+          <p id="notify-wire-meter" class="wire-meter" aria-live="polite"></p>
+          <p id="message-validation" class="context">Send a message to the device screen over your home network.</p>
+          <div id="notify-immediate-opts">
+            <div class="btn-row notify-mode-row" role="radiogroup" aria-label="Display persistence">
+              <label class="inline-check"><input id="notify-mode-timed" name="notify-persist" type="radio" value="timed" checked> Timed</label>
+              <label class="inline-check"><input id="notify-mode-persistent" name="notify-persist" type="radio" value="persistent"> Persistent until acknowledged</label>
+            </div>
+            <div id="notify-duration-wrap">
+              <div class="btn-row">
+                <button type="button" class="btn-secondary" data-notify-preset="10">10 s</button>
+                <button type="button" class="btn-secondary" data-notify-preset="20">20 s</button>
+                <button type="button" class="btn-secondary" data-notify-preset="60">60 s</button>
+                <button type="button" class="btn-secondary" data-notify-preset="120">2 min</button>
+              </div>
+              <label for="notification-duration">Custom duration (5–120 s)
+                <input id="notification-duration" type="number" min="5" max="120" step="1" value="20" required>
+              </label>
+            </div>
+            <p id="notify-persistent-note" class="context" hidden>Stays active until dismissed on the device or below. Display still dims and sleeps normally; urgent and timed alerts interrupt and it returns afterwards. Cleared on device reboot.</p>
+            <p id="notify-compat-note" class="field-hint" hidden></p>
+            <div class="check-stack">
+              <label class="inline-check"><input id="notification-wake" type="checkbox" checked> Wake display</label>
+              <label class="inline-check"><input id="notification-led" type="checkbox" checked> Pulse status light</label>
+              <label class="inline-check"><input id="notification-urgent" type="checkbox"> Urgent (bypass quiet hours)</label>
+            </div>
+          </div>
+          <div id="notify-schedule-opts" hidden>
+            <div class="btn-row">
+              <button type="button" class="btn-secondary" data-notify-delay="15">In 15 min</button>
+              <button type="button" class="btn-secondary" data-notify-delay="30">In 30 min</button>
+              <button type="button" class="btn-secondary" data-notify-delay="60">In 1 hour</button>
+            </div>
+            <div class="form-grid">
+              <label for="notify-sched-at">Deliver at
+                <input id="notify-sched-at" type="datetime-local">
+              </label>
+              <label for="notify-sched-kind">Agenda type
+                <select id="notify-sched-kind"><option value="reminder">Reminder</option><option value="alarm">Visual alarm</option></select>
+              </label>
+            </div>
+            <p class="context">Uses the existing Agenda scheduler (ASCII only: title 1–24 chars required, message 0–48 chars optional). Edit or remove it in Agenda below.</p>
+          </div>
+          <div class="btn-row">
+            <button type="submit" class="btn-primary">Send notification</button>
+            <output id="notification-feedback" aria-live="polite">Not sent yet</output>
+          </div>
+          <div id="notify-ack-bar" class="notify-ack-bar">
+            <span class="context">Current persistent notice on device:</span>
+            <div class="btn-row">
+              <button id="notify-ack-dismiss" type="button" class="btn-secondary">Dismiss</button>
+              <button id="notify-ack-snooze" type="button" class="btn-secondary">Snooze 5m</button>
+              <output id="notify-ack-feedback" aria-live="polite"></output>
+            </div>
+          </div>
+        </form>
+      </div>
+      <figure class="oled-preview-panel">
+        <canvas id="notify-oled-canvas" class="oled-canvas" width="160" height="128" aria-label="Approximate 160 by 128 notification preview"></canvas>
+        <pre id="screen" class="sr-only" aria-live="polite">Your message</pre>
+        <figcaption>Approximate 160×128 OLED card preview</figcaption>
+      </figure>
     </section>
     <section class="card">
-      <h2>Protected maintenance</h2>
-      <p>CO₂ forced calibration, device restart, Safe Mode, and OTA slot switching remain strictly in the authenticated device Web UI.</p>
-      <p id="webui-link-wrap" hidden><a id="webui-link" class="action" href="#" target="_blank" rel="noopener noreferrer">Open authenticated device Web UI →</a></p>
+      <h2>Stopwatch</h2>
+      <div id="productivity-stopwatch"></div>
     </section>
-  </div>
+    <section class="card">
+      <h2>Focus</h2>
+      <form id="productivity-focus">
+        <label>Focus preset <select name="preset"><option value="classic">Classic</option><option value="extended">Extended</option><option value="short">Short focus</option><option value="custom">Custom</option></select></label>
+        <fieldset data-advanced>
+          <legend>Focus cycle</legend>
+          <label>Focus minutes <input name="work" type="number" min="1" max="180" value="25" required></label>
+          <label>Short break minutes <input name="rest" type="number" min="1" max="180" value="5" required></label>
+          <label>Long break minutes <input name="long" type="number" min="1" max="180" value="15" required></label>
+          <label>Focus intervals before a long break <input name="cycles" type="number" min="1" max="12" value="4" required></label>
+          <label class="inline-check"><input name="automatic" type="checkbox"> Start the next phase automatically</label>
+          <label class="inline-check"><input name="notify" type="checkbox" checked> Show phase alerts</label>
+          <label>Environmental advisories <select name="environment"><option value="0">Show as usual</option><option value="1">Show subtle focus context</option><option value="2">Wait until a break</option><option value="3">Urgent only</option></select></label>
+          <label>Session label <input name="label" maxlength="24"></label>
+        </fieldset>
+        <button type="submit">Start focus</button>
+      </form>
+      <div id="productivity-focus-session"></div>
+    </section>
+    <section class="card">
+      <h2>Agenda</h2>
+      <p id="productivity-zone" class="context"></p>
+      <p id="productivity-next"></p>
+      <ol id="productivity-agenda"></ol>
+      <details id="productivity-new-reminder">
+        <summary>New reminder</summary>
+      <form id="productivity-schedule">
+        <label>Template <select name="template"><option value="">General reminder</option><option>Drink water</option><option>Stretch</option><option>Take a break</option><option>Check air quality</option><option>Open windows when appropriate</option></select></label>
+        <label>Title <input name="title" required maxlength="24"></label>
+        <label>Remind after (minutes) <input name="minutes" type="number" min="1" max="1440" value="15" required></label>
+        <fieldset data-advanced>
+          <legend>Schedule options</legend>
+          <label>Type <select name="kind"><option value="reminder">Reminder</option><option value="alarm">Visual alarm</option><option value="profile1">Activate room profile 1</option><option value="profile2">Activate room profile 2</option><option value="profile3">Activate room profile 3</option><option value="profile4">Activate room profile 4</option><option value="profile5">Activate room profile 5</option><option value="profile6">Activate room profile 6</option><option value="profile7">Activate room profile 7</option><option value="profile8">Activate room profile 8</option></select></label>
+          <label>Start at <input name="start" type="datetime-local"></label>
+          <label>UTC offset in minutes <input name="offset" type="number" min="-720" max="840" required></label>
+          <label>Repeat <select name="repeat"><option value="once">Once</option><option value="daily">Daily</option><option value="weekdays">Selected weekdays</option><option value="weekly">Weekly</option><option value="interval">Interval</option></select></label>
+          <div id="productivity-days" class="btn-row" aria-label="Selected weekdays"></div>
+          <label>Repeat interval (minutes) <input name="interval" type="number" min="15" max="10080" value="60"></label>
+          <label>End at <input name="end" type="datetime-local"></label>
+          <label>Message <input name="body" maxlength="48"></label>
+          <label class="inline-check"><input name="enabled" type="checkbox" checked> Enabled</label>
+        </fieldset>
+        <div class="action-bar"><button type="submit">Save reminder</button><button type="reset">Clear draft</button></div>
+      </form>
+      </details>
+      <p id="productivity-draft" role="status"></p>
+      <ul id="productivity-definitions" data-advanced></ul>
+    </section>
+    <section class="card">
+      <h2>Productivity notifications</h2>
+      <ul id="productivity-notices"></ul>
+      <form id="productivity-policy" data-advanced>
+        <label>Category <select name="category"><option value="0">Timer completion</option><option value="1">Focus phase</option><option value="2">Alarm</option><option value="3">Reminder</option><option value="4">Environmental advice</option><option value="5">Infrastructure</option><option value="6">General message</option></select></label>
+        <label class="inline-check"><input name="enabled" type="checkbox"> Enable alerts</label>
+        <label class="inline-check"><input name="oled" type="checkbox"> Display on OLED</label>
+        <label class="inline-check"><input name="led" type="checkbox"> Pulse status light</label>
+        <label class="inline-check"><input name="wake" type="checkbox"> Request temporary wake</label>
+        <p class="context">Uses the device’s notification permissions and quiet hours. Overrides last until the device restarts.</p>
+        <button type="submit">Apply alert options</button>
+      </form>
+    </section>
+  </section>
 </main>
 </body>
 </html>

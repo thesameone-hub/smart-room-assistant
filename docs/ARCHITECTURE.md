@@ -18,8 +18,8 @@ flowchart LR
 ## How Connected works
 
 - The Connected build adds an MQTT adapter to the same firmware. It publishes indoor telemetry and status, receives allowed controls, and returns a device result for each request.
-- The authenticated Python dashboard serves the browser and communicates with the broker. Browser code uses the dashboard’s API. The optional OpenWrt adapter shares the frontend and control schema.
-- The weather publisher retrieves modeled data from Open-Meteo. Infrastructure collectors translate local service status into bounded MQTT feeds. Firmware and dashboard interpret missing or expired feeds as unavailable.
+- `integrations/dashboard/backend.py` provides a loopback HTTP Basic Auth host dashboard (read-only over live MQTT telemetry; interactive in fixture demo mode). The experimental OpenWrt adapter (`integrations/dashboard/router/http.uc` + `control.uc`) shares the frontend and has its own bounded operation allow-list, over local `/24` LAN + origin/CSRF checks without HTTP login.
+- Optional weather and infrastructure publishers supply outdoor context (`home/outdoor/*`) and host status (`home/infra/*`). Firmware and dashboard treat missing or expired feeds as unavailable.
 - The embedded Web UI serves device diagnostics and permitted maintenance directly. Native OTA uses the existing bootloader and partition layout. See [Dashboard](DASHBOARD.md), [Configuration](CONFIGURATION.md) and [Recovery](OTA_AND_RECOVERY.md).
 
 ## Design constraints

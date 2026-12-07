@@ -39,7 +39,7 @@ def test_oled_protection_and_nav_yaml_controls_v022():
     numbers = {n["id"]: n for n in cfg["number"]}
     assert numbers["oled_shift_sec"]["initial_value"] == 20
     assert numbers["oled_shift_sec"]["min_value"] == 10
-    assert numbers["oled_shift_sec"]["max_value"] == 60
+    assert numbers["oled_shift_sec"]["max_value"] == 120
     assert numbers["oled_dim_pct"]["initial_value"] == 25
     assert numbers["oled_dim_min"]["initial_value"] == 2
     assert numbers["oled_sleep_min"]["initial_value"] == 15
@@ -212,9 +212,9 @@ int main() {
     assert(std::strcmp(t, "15:45") == 0 && ap[0] == '\0');
   }
 
-  // 7. Curated 24-icon library & WMO weather mapper.
+  // 7. Curated icon library and day/night WMO weather mapper.
   {
-    assert(UI_ICON_COUNT == 28);
+    assert(UI_ICON_COUNT == 33);
     int lit = 0;
     draw_ui_icon(UI_ICON_PURIFIER, 4, 37, [&](int x, int y) {
       assert(x >= 4 && x < 20 && y >= 37 && y < 53);
@@ -223,6 +223,8 @@ int main() {
     assert(lit > 20);
     assert(&weather_icon_for_wmo(0, false) == &UI_ICON_SUN);
     assert(&weather_icon_for_wmo(0, true) == &UI_ICON_MOON);
+    assert(&weather_icon_for_wmo(2, false) == &UI_ICON_PARTLY_CLOUDY);
+    assert(&weather_icon_for_wmo(2, true) == &UI_ICON_PARTLY_CLOUDY_NIGHT);
     assert(&weather_icon_for_wmo(45, false) == &UI_ICON_HAZE);
     assert(&weather_icon_for_wmo(61, false) == &UI_ICON_RAIN);
   }

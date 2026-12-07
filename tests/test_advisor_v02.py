@@ -30,7 +30,7 @@ _Loader.add_multi_constructor("!", _untagged)
 
 def test_v022_yaml_web_auth_log_off_confirmation_and_advisor():
     cfg = yaml.load(PROD_YAML.read_text(encoding="utf-8"), Loader=_Loader)
-    assert re.fullmatch(r"0\.[34]\.\d+", cfg["substitutions"]["fw_version"])
+    assert re.fullmatch(r"(0\.[3-9]|1\.[0-9])\.\d+(-[a-z0-9.]+)?", cfg["substitutions"]["fw_version"])
 
     # Local Web UI (v3, offline local assets, Digest Auth enabled, browser log stream OFF, OTA strictly disabled)
     ws = cfg["web_server"]

@@ -7,6 +7,7 @@ substitutions:
 esphome:
   includes:
     - components/cgdn1_mqtt/
+    - components/cgdn1_display/briefing.h
 
 mqtt:
   id: prod_mqtt
@@ -25,7 +26,7 @@ mqtt:
   keepalive: 15s
   birth_message:
     topic: ${mqtt_device_namespace}/status
-    payload: '{"v":1,"ts":null,"fw":"${fw_version}","state":"online"}'
+    payload: '{"v":1,"ts":null,"fw":"${fw_version}","state":"online","custom_schema":1,"custom_types":127}'
     qos: 1
     retain: true
   will_message:
@@ -39,6 +40,52 @@ mqtt:
     qos: 1
     retain: true
   on_message:
+    - topic: home/productivity/agenda
+      qos: 1
+      then:
+        - lambda: |-
+            static cgdn1_mqtt::ProductivityAgenda agenda;
+            JsonDocument doc;
+            const auto root = cgdn1_mqtt::object(x, doc);
+            const auto clock = id(wall_clock).now();
+            if (root && clock.is_valid()) {
+              id(productivity_tick).execute();
+              agenda.accept(root, clock.timestamp, id(productivity));
+            }
+    - topic: ${mqtt_device_namespace}/productivity/set
+      qos: 1
+      then:
+        - lambda: |-
+            const auto clock = id(wall_clock).now();
+            if (!clock.is_valid()) return;
+            static cgdn1_mqtt::RecentIds ids;
+            JsonDocument doc;
+            const auto root = cgdn1_mqtt::object(x, doc);
+            std::string command_id, command;
+            if (!root) return;
+            const char *status = cgdn1_mqtt::productivity_command(root, clock.timestamp, ids, command_id, command);
+            if (!status) return;
+            if (std::string_view(status) == "applied") {
+              id(productivity_tick).execute();
+              if (!cgdn1_productivity::apply_command(id(productivity), command, millis(), clock.timestamp)) {
+                status = "blocked";
+              } else {
+                id(productivity_apply_focus).execute();
+                id(productivity_tick).execute();
+                id(oled_protect_sync).execute();
+                if (id(oled).is_on()) id(oled).update();
+              }
+            }
+            JsonDocument ack;
+            ack["v"] = 1;
+            ack["ts"] = clock.timestamp;
+            ack["id"] = command_id;
+            ack["op"] = "productivity";
+            ack["status"] = status;
+            ack["rev"] = id(productivity).revision;
+            std::string payload;
+            serializeJson(ack, payload);
+            id(prod_mqtt).publish("${mqtt_device_namespace}/productivity/result", payload, 1, false);
     - topic: ${mqtt_weather_topic}
       qos: 1
       then:
@@ -68,6 +115,30 @@ mqtt:
             if (!root) return;
             const auto clock = id(wall_clock).now();
             cgdn1_mqtt::context().accept_forecast(root, clock.is_valid() ? clock.timestamp : 0);
+    - topic: home/outdoor/aqi_forecast
+      qos: 1
+      then:
+        - lambda: |-
+            JsonDocument doc;
+            const auto root = cgdn1_mqtt::object(x, doc);
+            if (!root) return;
+            const auto clock = id(wall_clock).now();
+            if (cgdn1_mqtt::context().accept_aqi_forecast(root, clock.is_valid() ? clock.timestamp : 0)) {
+              id(advisor_refresh).execute();
+            }
+    - topic: home/intel/action
+      qos: 1
+      then:
+        - lambda: |-
+            JsonDocument doc;
+            const auto root = cgdn1_mqtt::object(x, doc);
+            if (!root) return;
+            const auto clock = id(wall_clock).now();
+            if (cgdn1_mqtt::context().accept_intel_action(root, clock.is_valid() ? clock.timestamp : 0)) {
+              id(advisor_refresh).execute();
+              id(sync_page_ring).execute(-1);
+              if (id(oled).is_on()) id(oled).update();
+            }
     - topic: home/infra/transmission/status
       qos: 1
       then:
@@ -128,6 +199,25 @@ mqtt:
               id(sync_page_ring).execute(-1);
               if (id(oled).is_on()) id(oled).update();
             }
+    - topic: home/calendar/events
+      qos: 1
+      then:
+        - lambda: |-
+            JsonDocument doc;
+            const auto root = cgdn1_mqtt::object(x, doc);
+            if (!root) return;
+            const auto clock = id(wall_clock).now();
+            const uint32_t wall = clock.is_valid() ? clock.timestamp : 0;
+            if (cgdn1_mqtt::context().accept_calendar(root, wall)) {
+              if (wall) {
+                id(productivity_tick).execute();
+                if (const auto *cal = cgdn1_mqtt::context().calendar(wall)) {
+                  cgdn1_mqtt::sync_calendar_reminders(*cal, id(productivity), wall);
+                }
+              }
+              id(sync_page_ring).execute(-1);
+              if (id(oled).is_on()) id(oled).update();
+            }
     - topic: ${mqtt_device_namespace}/control/set
       qos: 1
       then:
@@ -141,25 +231,141 @@ mqtt:
             Control command;
             if (!root || !parse_control(root, clock.timestamp, command)) return;
             JsonDocument result;
+            std::string response;
+            const char *op_name = root["op"].as<JsonString>().c_str();
             result["v"] = 1;
             result["ts"] = clock.timestamp;
             result["id"] = command.id;
-            result["op"] = root["op"].as<JsonString>().c_str();
+            result["op"] = op_name;
             result["status"] = "applied";
             const uint32_t now = millis();
             if (!control_ids().admit(command.id, command.expires, clock.timestamp)) {
               result["status"] = "replayed_or_busy";
+            } else if (command.op == Operation::CUSTOM_READ || command.op == Operation::CUSTOM_SET || command.op == Operation::PROFILE_APPLY) {
+              static const uint32_t boot = esphome::random_uint32();
+              auto &nav = id(smart_navigation);
+              auto &profiles = id(profile_library);
+              if (command.custom_profile) id(profile_snapshot).execute();
+              if (command.op == Operation::PROFILE_APPLY) {
+                if (command.boot_id != boot || command.base_revision != nav.custom_revision() ||
+                    command.expected != profiles.live.encode()) {
+                  result["status"] = "blocked"; result["reason"] = "conflict";
+                } else if (profiles.slots[command.value-1].name.empty() || !id(ui_prefs_ready)) {
+                  result["status"] = "blocked"; result["reason"] = "unavailable";
+                } else {
+                  id(profile_activate).execute(command.value, std::string("manual-")+command.id);
+                  if (profiles.failed) result["status"] = "partial";
+                }
+              } else if (command.op == Operation::CUSTOM_SET) {
+                if (command.boot_id != boot || command.base_revision != nav.custom_revision()) {
+                  result["status"] = "blocked";
+                  result["reason"] = "conflict";
+                } else if (command.custom_touch) {
+                  nav.configure_taps(command.left, command.centre, command.right);
+                } else if (command.custom_profile) {
+                  profiles.slots[command.value-1] = command.profile;
+                  if (profiles.active == command.value) profiles.active = 0;
+                  nav.note_custom_change();
+                } else if (command.custom_rule) {
+                  cgdn1_advisor::automation::Rule rule;
+                  rule.id = command.value; rule.enabled = command.enabled;
+                  rule.metric = static_cast<cgdn1_advisor::automation::Metric>(command.rule_metric);
+                  rule.compare = static_cast<cgdn1_advisor::automation::Compare>(command.rule_compare);
+                  rule.threshold = command.rule_threshold; rule.hysteresis = command.rule_hysteresis;
+                  rule.duration_s = command.rule_duration;
+                  rule.window_start = command.rule_wstart; rule.window_end = command.rule_wend;
+                  rule.cooldown_s = command.rule_cooldown;
+                  rule.action = static_cast<cgdn1_advisor::automation::Action>(command.rule_action);
+                  rule.param = command.rule_param;
+                  if (id(automation_engine).set_rule(rule)) nav.note_custom_change();
+                  else { result["status"] = "blocked"; result["reason"] = "invalid"; }
+                } else if (command.custom_effect) {
+                  if (id(led_ctrl).configure_behaviour(command.led_source, command.led_effect,
+                      command.effect_period, command.quiet_pct)) nav.note_custom_change();
+                  id(led_refresh).execute();
+                } else if (command.custom_palette) {
+                  if (id(led_ctrl).configure_colour(command.value, command.color, command.enabled)) nav.note_custom_change();
+                  id(led_refresh).execute();
+                } else if (command.custom_layout) {
+                  nav.configure_widget_page(command.value, command.widget);
+                  id(sync_page_ring).execute(-1);
+                  id(oled_protect_sync).execute();
+                } else if (command.custom_clock) {
+                  nav.configure_clock(command.duration, command.enabled);
+                } else {
+                  nav.configure_dwell(command.value, command.duration, command.enabled);
+                  id(oled_protect_sync).execute();
+                }
+              }
+              result["schema"] = 1;
+              result["kind"] = command.custom_profile ? "profile" : root["kind"].as<JsonString>().c_str();
+              result["key"] = command.value;
+              result["boot"] = boot;
+              result["revision"] = nav.custom_revision();
+              if (command.custom_touch) {
+                result["left"] = int(nav.tap(0)); result["centre"] = int(nav.tap(1)); result["right"] = int(nav.tap(2));
+              } else if (command.custom_profile) {
+                const auto &slot = profiles.slots[command.value-1];
+                result["name"] = slot.name;
+                result["values"] = slot.values.encode();
+                result["current"] = profiles.live.encode();
+                result["active"] = profiles.active;
+                result["failed"] = profiles.failed;
+                result["sequence"] = profiles.sequence;
+                result["cause"] = profiles.cause;
+              } else if (command.custom_rule) {
+                const auto &rule = id(automation_engine).rule(command.value);
+                const auto &st = id(automation_engine).status(command.value);
+                result["enabled"] = rule.enabled; result["metric"] = static_cast<unsigned>(rule.metric);
+                result["compare"] = static_cast<unsigned>(rule.compare);
+                result["threshold"] = rule.threshold; result["hysteresis"] = rule.hysteresis;
+                result["duration"] = rule.duration_s; result["wstart"] = rule.window_start;
+                result["wend"] = rule.window_end; result["cooldown"] = rule.cooldown_s;
+                result["action"] = static_cast<unsigned>(rule.action); result["param"] = rule.param;
+                result["outcome"] = static_cast<unsigned>(st.last); result["fired"] = st.fired;
+              } else if (command.custom_effect) {
+                const auto cfg = id(led_ctrl).behaviour();
+                result["source"] = cfg.source; result["effect"] = cfg.effect;
+                result["period"] = cfg.period; result["quiet_pct"] = cfg.quiet_pct;
+              } else if (command.custom_palette) {
+                result["rgb"] = id(led_ctrl).colour_value(command.value);
+                result["enabled"] = id(led_ctrl).colour_enabled(command.value);
+              } else if (command.custom_layout) {
+                const auto &page = nav.widget(command.value);
+                result["name"] = page.name.data();
+                result["layout"] = static_cast<unsigned>(page.layout);
+                result["widgets"] = page.sources.data();
+                result["before"] = page.before;
+                result["visible"] = page.visible;
+                result["rotate"] = page.rotate;
+                result["home"] = page.home;
+              } else if (command.custom_clock) {
+                result["footer"] = nav.clock_footer();
+                result["show_time"] = nav.show_clock_time();
+              } else {
+                result["seconds"] = nav.dwell_seconds(command.value, 0);
+                result["pinned"] = nav.pinned(command.value);
+              }
+              result["storage"] = "ram";
             } else if (command.op == Operation::DISPLAY) {
               if (command.enabled) id(display_switch).turn_on();
               else id(display_switch).turn_off();
               const bool on = id(oled).is_on();
               result["on"] = on;
+              result["oled_state"] = OledProtectionEngine::state_code(id(oled_protect).state());
+              result["display_level"] = (int) lroundf(id(display_level).state);
               if (on != command.enabled) result["status"] = "blocked";
             } else if (command.op == Operation::BRIGHTNESS) {
               auto call = id(display_level).make_call();
               call.set_value(command.value);
               call.perform();
               result["value"] = (int) id(display_level).state;
+              result["oled_state"] = OledProtectionEngine::state_code(id(oled_protect).state());
+              result["display_level"] = (int) id(display_level).state;
+            } else if (command.op == Operation::RESTORE_DISMISSED) {
+              id(smart_navigation).restore_dismissed();
+              id(sync_page_ring).execute(-1);
+              result["dismissed"] = id(smart_navigation).acknowledged_mask();
             } else if (command.op == Operation::SNOOZE) {
               id(advisor_engine).acknowledge(now);
               id(advisor_refresh).execute();
@@ -170,24 +376,36 @@ mqtt:
               if (command.enabled) id(night_switch).turn_on();
               else id(night_switch).turn_off();
               result["on"] = id(night_switch).state;
-            } else if (command.op == Operation::READ_SETTINGS || command.op == Operation::SETTINGS) {
-              if (command.op == Operation::SETTINGS) {
+            } else if (command.op == Operation::READ_SETTINGS || command.op == Operation::SETTINGS ||
+                       command.op == Operation::OLED_TIMERS) {
+              if (command.op != Operation::READ_SETTINGS) {
+                const bool mode_changed = id(oled_protect_mode).active_index().value_or(0) != command.protect_mode;
                 auto pm = id(oled_protect_mode).make_call();
                 pm.set_index(command.protect_mode);
+                id(oled_mode_from_mqtt) = true;
                 pm.perform();
-                auto dm = id(oled_dim_min).make_call();
-                dm.set_value(command.dim_after);
-                dm.perform();
-                auto sm = id(oled_sleep_min).make_call();
-                sm.set_value(command.sleep_after);
-                sm.perform();
+                id(oled_mode_from_mqtt) = false;
+                if (mode_changed || id(oled_dim_min).state != command.dim_after) {
+                  auto dm = id(oled_dim_min).make_call();
+                  dm.set_value(command.dim_after);
+                  dm.perform();
+                }
+                if (mode_changed || id(oled_sleep_min).state != command.sleep_after) {
+                  auto sm = id(oled_sleep_min).make_call();
+                  sm.set_value(command.sleep_after);
+                  sm.perform();
+                }
                 if (command.touch_wake) id(oled_touch_wake).turn_on();
                 else id(oled_touch_wake).turn_off();
+              }
+              if (command.op == Operation::SETTINGS) {
                 auto ns = id(night_start).make_call();
-                ns.set_time(command.night_start, 0, 0);
+                ns.set_time(command.night_start,
+                            command.night_has_min ? command.night_start_m : id(night_start).minute, 0);
                 ns.perform();
                 auto ne = id(night_end).make_call();
-                ne.set_time(command.night_end, 0, 0);
+                ne.set_time(command.night_end,
+                            command.night_has_min ? command.night_end_m : id(night_end).minute, 0);
                 ne.perform();
                 auto pt = id(advisor_pm25_elevated).make_call();
                 pt.set_value(command.pm25_thresh);
@@ -208,15 +426,25 @@ mqtt:
                 auto nt = id(notify_default_ttl).make_call();
                 nt.set_value(command.notify_ttl);
                 nt.perform();
+                if (command.has_intel_prefs && id(ui_prefs_ready)) {
+                  auto ps = id(ui_prefs).settings();
+                  apply_preferences(command, ps);
+                  id(ui_prefs).update(ps, now);
+                }
                 id(oled_protect_sync).execute();
                 id(advisor_refresh).execute();
+                id(sync_page_ring).execute(-1);
               }
+              if (command.op == Operation::OLED_TIMERS) id(oled_protect_sync).execute();
+              const auto &ps_read = id(ui_prefs).settings();
               result["protect_mode"] = id(oled_protect_mode).active_index().value_or(0);
               result["dim_after"] = int(lroundf(id(oled_dim_min).state));
               result["sleep_after"] = int(lroundf(id(oled_sleep_min).state));
               result["touch_wake"] = id(oled_touch_wake).state;
               result["night_start"] = id(night_start).hour;
+              result["night_start_m"] = id(night_start).minute;
               result["night_end"] = id(night_end).hour;
+              result["night_end_m"] = id(night_end).minute;
               result["pm25_thresh"] = int(lroundf(id(advisor_pm25_elevated).state));
               result["co2_thresh"] = int(lroundf(id(advisor_co2_high).state));
               result["notify_on"] = id(notify_enabled).state;
@@ -225,8 +453,19 @@ mqtt:
               result["notify_quiet"] = id(notify_quiet_night).state;
               result["notify_led"] = id(notify_led_pulse).state;
               result["notify_ttl"] = int(lroundf(id(notify_default_ttl).state));
+              result["pred_on"] = ps_read.pred_enabled;
+              result["pred_h"] = ps_read.pred_horizon_idx == 0 ? 5 : (ps_read.pred_horizon_idx == 2 ? 30 : 15);
+              result["n_pred"] = ps_read.notify_pred;
+              result["n_vent"] = ps_read.notify_vent;
+              result["n_act"] = ps_read.notify_action;
+              result["vent_on"] = ps_read.vent_guidance;
             } else if (command.op == Operation::LIGHTING || command.op == Operation::READ_LIGHTING) {
-              if (command.op == Operation::LIGHTING) {
+              if (command.op == Operation::LIGHTING && command.regional_links >= 0) {
+                auto prefs = id(ui_prefs).settings();
+                prefs.regional_links = command.regional_links;
+                if (!id(ui_prefs_ready) || !id(ui_prefs).update(prefs, now)) result["status"] = "blocked";
+              }
+              if (command.op == Operation::LIGHTING && result["status"] == "applied") {
                 auto scale = id(led_pm_standard).make_call();
                 scale.set_index(command.led_scale);
                 scale.perform();
@@ -247,6 +486,8 @@ mqtt:
                 mode.set_index(command.led_mode);
                 mode.perform();
                 id(led_refresh).execute();
+                id(advisor_refresh).execute();
+                id(sync_page_ring).execute(-1);
               }
               const auto &manual = id(manual_led).remote_values;
               const float peak = manual.get_color_brightness() * 255;
@@ -255,28 +496,96 @@ mqtt:
                        unsigned(lroundf(manual.get_green() * peak)), unsigned(lroundf(manual.get_blue() * peak)));
               result["mode"] = id(led_mode).active_index().value_or(0);
               result["scale"] = id(led_pm_standard).active_index().value_or(0);
+              result["regional"] = id(ui_prefs).settings().regional_links;
+              result["storage"] = id(ui_prefs).status();
+              JsonArray targets = result["pm_targets"].to<JsonArray>();
+              for (unsigned i = 0; i < 4; ++i) {
+                const auto &profile = cgdn1_led::regional_pm(i);
+                targets.add(profile.pm25_target);
+                targets.add(profile.pm10_target);
+              }
+              result["pm25_buffer"] = cgdn1_led::PM25_RECOVERY_BUFFER;
+              result["pm10_buffer"] = cgdn1_led::PM10_RECOVERY_BUFFER;
               result["brightness"] = int(id(led_auto_brightness).state);
               result["manual_brightness"] = int(lroundf(manual.get_brightness() * 100));
               result["color"] = std::string(color);
+            } else if (command.op == Operation::READ_APPEARANCE || command.op == Operation::APPEARANCE) {
+              if (!id(ui_prefs_ready)) {
+                result["status"] = "blocked";
+              } else {
+                if (command.op == Operation::APPEARANCE) {
+                  auto ps = id(ui_prefs).settings();
+                  apply_preferences(command, ps);
+                  if (!id(ui_prefs).update(ps, now)) {
+                    result["status"] = "blocked";
+                  } else if (id(oled).is_on()) {
+                    id(oled).update();
+                  }
+                }
+                const auto &ap = id(ui_prefs).settings().appearance;
+                result["storage"] = id(ui_prefs).status();
+                result["profile"] = ap.profile;
+                result["clock_font"] = ap.clock_font;
+                result["sensor_font"] = ap.sensor_font;
+                result["body_font"] = ap.body_font;
+                result["diag_font"] = ap.diag_font;
+                result["text_size"] = ap.text_size;
+                result["num_weight"] = ap.num_weight;
+                result["num_style"] = ap.num_style;
+                result["indicator"] = ap.indicator_mode;
+                result["icon_style"] = ap.icon_style;
+                result["overrides"] = std::string(overrides_to_str(ap).data());
+                result["shift_on"] = ap.shift_enabled;
+                result["shift_dist"] = ap.shift_distance_px;
+                result["shift_x"] = id(oled_protect).last().shift_x;
+                result["shift_y"] = id(oled_protect).last().shift_y;
+                result["render_mode"] = ap.render_mode;
+                result["gray_hw"] = id(oled).supports_grayscale();
+                result["pattern"] = id(display_test_pattern).current_option() == "grayscale" ? "grayscale" : "off";
+              }
+            } else if (command.op == Operation::TEST_PATTERN) {
+              id(oled).set_test_pattern(command.title.c_str());
+              id(display_test_pattern).publish_state(command.title);
+              result["pattern"] = command.title;
+              result["gray_hw"] = id(oled).supports_grayscale();
             } else if (command.op == Operation::NOTIFY) {
+              const auto alert_policy = id(productivity).alert_policy(cgdn1_productivity::Category::General);
               const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
-              if (!id(notify_enabled).state || (quiet && !command.urgent) || id(notify_q).size() > cgdn1_notify::MAX_WAITING) {
+              const bool full = command.persistent
+                  ? id(notify_q).persistent_full()
+                  : (id(notify_q).timed_size() > cgdn1_notify::MAX_WAITING);
+              if (!id(notify_enabled).state || (quiet && !command.urgent) || full) {
                 result["status"] = "blocked";
               } else {
                 cgdn1_notify::Message message;
                 message.id = "ctl:" + command.id;
                 message.title = std::move(command.title);
                 message.text = std::move(command.body);
-                message.timeout_s = command.duration;
+                message.persistent = command.persistent;
+                message.timeout_s = command.persistent ? 0 : command.duration;
                 message.urgent = command.urgent;
                 message.wake = command.enabled && id(notify_wake).state && !quiet;
                 message.track_delivery = true;
-                message.has_expiry = true;
-                message.expires_at_ms = now + 30000u;
+                if (!command.persistent) {
+                  message.has_expiry = true;
+                  message.expires_at_ms = now + 30000u;
+                }
                 result["wake"] = message.wake;
                 result["duration"] = message.timeout_s;
-                result["status"] = id(notify_q).push(std::move(message)) ? "accepted" : "blocked";
+                if (command.persistent) result["persistent"] = true;
+                message.wake = message.wake && alert_policy.wake;
+                message.led = command.led && alert_policy.led;
+                if (alert_policy.enabled && !alert_policy.oled && message.led)
+                  id(productivity_led_until) = now + 5000;
+                result["status"] = alert_policy.enabled && alert_policy.oled && id(notify_q).push(std::move(message)) ? "accepted" : "blocked";
               }
+            } else if (command.op == Operation::NOTIFY_ACK) {
+              const std::string target = command.target.empty() ? std::string() : ("ctl:" + command.target);
+              const bool ok = id(notify_q).ack_persistent(target, command.enabled, now);
+              result["status"] = ok ? "applied" : "blocked";
+              if (!ok) result["reason"] = "none";
+              result["action"] = command.enabled ? "snooze" : "dismiss";
+              result["active"] = static_cast<unsigned>(id(notify_q).persistent_size());
             } else {
               if (!id(ui_prefs_ready)) return;
               auto p = id(ui_prefs).settings();
@@ -284,7 +593,10 @@ mqtt:
               if (command.op == Operation::SHOW_PAGE) {
                 if (!id(pages).begun() || !id(smart_navigation).show(p, command.value, now))
                   result["status"] = "blocked";
-                else page = command.value;
+                else {
+                  page = command.value;
+                  if (page != PRODUCTIVITY_PAGE) id(productivity).release_hold();
+                }
               } else if (command.op != Operation::READ_PAGES) {
                 apply_preferences(command, p);
                 if (!id(ui_prefs).update(p, now)) result["status"] = "blocked";
@@ -302,36 +614,47 @@ mqtt:
                 id(apply_page_layout).execute(page);
               p = id(ui_prefs).settings();
               const auto &layout = id(active_page_layout);
-              result["page"] = layout.ids[id(pages).target_page()];
-              result["home"] = p.home_page;
-              result["visible"] = p.page_mask;
-              result["rotate"] = p.rotation_mask;
-              result["return_minutes"] = p.home_return_min;
               char order[PAGE_COUNT + 1];
-              for (int i = 0; i < PAGE_COUNT; ++i) order[i] = "0123456789abcd"[p.order[i]];
+              for (int i = 0; i < PAGE_COUNT; ++i) order[i] = PAGE_ALPHABET[p.order[i]];
               order[PAGE_COUNT] = 0;
-              result["order"] = order;
-              result["style"] = p.style;
-              result["fields"] = p.clock_fields;
-              result["row"] = p.bottom_row;
-              result["battery"] = p.battery_icon;
-              result["format24"] = p.clock_24h != 0;
-              result["rotation_on"] = p.auto_rotate != 0;
-              result["seconds"] = p.rotate_interval_s;
-              result["shift"] = p.shift_interval_s;
-              result["dim"] = p.dim_ratio_pct;
               const auto sensor_state = smart_wire::extension_hex(p);
-              result["sensors"] = std::string(sensor_state.data());
-              result["effective"] = id(smart_navigation).effective().page_mask;
-              result["storage"] = id(ui_prefs).status();
-              result["night"] = id(night_switch).state;
               const auto &nav = id(smart_navigation);
-              result["reason"] = std::string(nav.reasons());
+              PagesResultFields pr;
+              pr.ts = clock.timestamp;
+              pr.id = command.id;
+              pr.op = op_name;
+              pr.status = result["status"] | "applied";
+              pr.page = layout.ids[id(pages).target_page()];
+              pr.home = p.home_page;
+              pr.visible = p.page_mask;
+              pr.rotate = p.rotation_mask;
+              pr.return_minutes = p.home_return_min;
+              pr.order = order;
+              pr.style = p.style;
+              pr.fields = p.clock_fields;
+              pr.row = p.bottom_row;
+              pr.battery = p.battery_icon;
+              pr.format24 = p.clock_24h != 0;
+              pr.rotation_on = p.auto_rotate != 0;
+              pr.seconds = p.rotate_interval_s;
+              pr.shift = p.shift_interval_s;
+              pr.dim = p.dim_ratio_pct;
+              pr.sensors = sensor_state.data();
+              pr.effective = nav.effective().page_mask;
+              pr.p_mode = p.productivity_mode;
+              pr.storage = id(ui_prefs).status();
+              pr.night = id(night_switch).state;
+              pr.reason = nav.reasons();
+              pr.dismissed = nav.acknowledged_mask();
+              pr.snoozed_pages = nav.snoozed_mask();
+              response = format_pages_result(pr);
             }
-            std::string response;
-            serializeJson(result, response);
-            id(prod_mqtt).publish("${mqtt_device_namespace}/control/result", response, 1, false);
-            if (command.op == Operation::NOTIFY && result["status"] == "accepted") id(notify_sync).execute();
+            if (response.empty()) serializeJson(result, response);
+            if (response.size() <= cgdn1_mqtt::MAX_PAYLOAD)
+              id(prod_mqtt).publish("${mqtt_device_namespace}/control/result", response, 1, false);
+            if ((command.op == Operation::NOTIFY && result["status"] == "accepted") ||
+                (command.op == Operation::NOTIFY_ACK && result["status"] == "applied"))
+              id(notify_sync).execute();
     - topic: ${mqtt_device_namespace}/notify/push
       qos: 1
       then:
@@ -345,6 +668,12 @@ mqtt:
             if (!root || !cgdn1_mqtt::notification(root, clock.timestamp, note)) return;
             const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
             if ((quiet && !note.urgent) || !cgdn1_mqtt::recent_ids().admit(note, clock.timestamp)) return;
+            const auto policy = id(productivity).alert_policy(cgdn1_productivity::external_category(note.id));
+            if (!policy.enabled) return;
+            if (!policy.oled) {
+              if (policy.led) id(productivity_led_until) = millis() + 5000;
+              return;
+            }
             cgdn1_notify::Message message;
             message.id = "mqtt:" + note.id;
             message.title = std::move(note.title);
@@ -352,7 +681,8 @@ mqtt:
             message.timeout_s = note.expires - clock.timestamp;
             message.expires_at_ms = millis() + 1000u * message.timeout_s;
             message.has_expiry = true;
-            message.wake = id(notify_wake).state && !quiet;
+            message.wake = policy.wake && id(notify_wake).state && !quiet;
+            message.led = policy.led;
             message.urgent = note.urgent;
             if (id(notify_q).push(std::move(message))) id(notify_sync).execute();
 
@@ -368,7 +698,75 @@ text_sensor:
     lambda: |-
       return {id(prod_mqtt).is_connected() ? "Connected" : "Retrying"};
 
+select:
+  - platform: template
+    id: daily_briefing_hour
+    name: "Daily briefing hour"
+    icon: mdi:calendar-clock
+    entity_category: config
+    options:
+      - "Off"
+      - "00:00"
+      - "01:00"
+      - "02:00"
+      - "03:00"
+      - "04:00"
+      - "05:00"
+      - "06:00"
+      - "07:00"
+      - "08:00"
+      - "09:00"
+      - "10:00"
+      - "11:00"
+      - "12:00"
+      - "13:00"
+      - "14:00"
+      - "15:00"
+      - "16:00"
+      - "17:00"
+      - "18:00"
+      - "19:00"
+      - "20:00"
+      - "21:00"
+      - "22:00"
+      - "23:00"
+    initial_option: "Off"
+    optimistic: true
+    restore_value: false
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 58
+
 interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static uint32_t revision = UINT32_MAX, sent = 0;
+          static bool connected = false;
+          if (!id(prod_mqtt).is_connected()) {
+            connected = false;
+            return;
+          }
+          const auto clock = id(wall_clock).now();
+          if (!clock.is_valid()) return;
+          const auto &state = id(productivity);
+          const uint32_t now = millis();
+          if (connected && state.revision == revision && now - sent < 15000) return;
+          connected = true;
+          sent = now;
+          revision = state.revision;
+          const auto publish = [&](const char *topic, const JsonDocument &doc) {
+            if (measureJson(doc) > cgdn1_mqtt::MAX_PAYLOAD) return;
+            std::string payload;
+            serializeJson(doc, payload);
+            id(prod_mqtt).publish(topic, payload, 1, false);
+          };
+          JsonDocument telemetry;
+          cgdn1_mqtt::productivity_sessions(telemetry, state, clock.timestamp);
+          publish("${mqtt_device_namespace}/productivity/sessions", telemetry);
+          telemetry.clear();
+          cgdn1_mqtt::productivity_events(telemetry, state, clock.timestamp);
+          publish("${mqtt_device_namespace}/productivity/events", telemetry);
   - interval: 60s
     then:
       - lambda: |-
@@ -393,9 +791,127 @@ interval:
           add_reading("rh", id(rh_comp).state, id(humi_last_ms));
           const auto &rec = id(advisor_engine).current();
           doc["snoozed"] = rec.snoozed;
-          const auto copy = cgdn1_display::assistant_copy(rec.code, rec.outdoor_air);
-          doc["act"] = std::string(copy.headline).substr(0, 40);
-          doc["rsn"] = std::string(copy.detail).substr(0, 60);
+          doc["act"] = std::string(rec.headline).substr(0, 40);
+          doc["rsn"] = std::string(rec.detail).substr(0, 60);
+          doc["oled"] = cgdn1_display::OledProtectionEngine::state_code(id(oled_protect).state());
+          doc["lvl"] = (int) lroundf(id(display_level).state);
           std::string payload;
           serializeJson(doc, payload);
           id(prod_mqtt).publish("${mqtt_device_namespace}/telemetry/summary", payload, 0, false);
+
+          const auto ts = id(trend_tracker).snapshot(now);
+          JsonDocument idoc;
+          idoc["v"] = 1;
+          idoc["ts"] = clock.timestamp;
+          idoc["tier"] = rec.tier;
+          idoc["sev"] = cgdn1_advisor::severity_tag(rec.severity);
+          idoc["code"] = (int) rec.code;
+          idoc["conf"] = cgdn1_advisor::confidence_label(rec.confidence);
+          idoc["pred"] = cgdn1_advisor::pred_state_code(rec.prediction.state);
+          idoc["pm"] = (int) rec.prediction.metric;
+          if (std::isfinite(rec.prediction.rate_per_min)) idoc["pr"] = roundf(rec.prediction.rate_per_min * 10.0f) / 10.0f;
+          else idoc["pr"] = nullptr;
+          idoc["plo"] = rec.prediction.eta_low_min;
+          idoc["phi"] = rec.prediction.eta_high_min;
+          if (std::isfinite(rec.prediction.target)) idoc["pt"] = (int) lroundf(rec.prediction.target);
+          else idoc["pt"] = nullptr;
+          idoc["vent"] = cgdn1_advisor::vent_state_code(rec.ventilation.state);
+          idoc["vopp"] = rec.ventilation.opportunity_in_hours;
+          idoc["ot"] = (int) rec.ventilation.outdoor_trend;
+          idoc["act_st"] = cgdn1_advisor::action_outcome_label(rec.action.outcome);
+          idoc["act_id"] = rec.action.id.substr(0, 12);
+          if (std::isfinite(rec.action.primary_baseline)) idoc["act_b"] = roundf(rec.action.primary_baseline * 10.0f) / 10.0f;
+          else idoc["act_b"] = nullptr;
+          if (std::isfinite(rec.action.primary_current)) idoc["act_c"] = roundf(rec.action.primary_current * 10.0f) / 10.0f;
+          else idoc["act_c"] = nullptr;
+          idoc["act_e"] = rec.action.elapsed_s;
+          idoc["c_r"] = std::isfinite(ts.co2_detail.rate_per_min) ? (roundf(ts.co2_detail.rate_per_min * 10.0f) / 10.0f) : 0.0f;
+          idoc["c_c"] = ts.co2_detail.coverage_pct;
+          std::string ipayload;
+          serializeJson(idoc, ipayload);
+          if (ipayload.size() <= cgdn1_mqtt::MAX_PAYLOAD)
+            id(prod_mqtt).publish("${mqtt_device_namespace}/telemetry/intel", ipayload, 0, false);
+  - interval: 60s
+    then:
+      - lambda: |-
+          static cgdn1_briefing::NightAirTracker air_tracker;
+          static cgdn1_briefing::DailyBriefingGate briefing_gate;
+          const auto clock = id(wall_clock).now();
+          if (!clock.is_valid()) return;
+          const uint32_t now = millis();
+          const uint32_t local_day = static_cast<uint32_t>(clock.year) * 1000u + static_cast<uint32_t>(clock.day_of_year);
+          air_tracker.reset_if_new_day(local_day);
+          const float co2_v = (id(co2_last_ms) && now - id(co2_last_ms) < 180000u) ? id(co2).state : NAN;
+          const float pm25_v = (id(pm25_last_ms) && now - id(pm25_last_ms) < 180000u) ? id(pm25).state : NAN;
+          const float temp_v = (id(temp_last_ms) && now - id(temp_last_ms) < 180000u) ? id(temp_comp).state : NAN;
+          const bool alert_now = id(advisor_engine).current().severity >= cgdn1_advisor::Severity::ADVISORY;
+          air_tracker.record(now, co2_v, pm25_v, temp_v, alert_now);
+
+          if (const auto *cal = cgdn1_mqtt::context().calendar(clock.timestamp)) {
+            cgdn1_mqtt::sync_calendar_reminders(*cal, id(productivity), clock.timestamp);
+          }
+
+          const int target_hour = cgdn1_briefing::briefing_target_hour(id(daily_briefing_hour).active_index().value_or(0));
+          if (target_hour < 0 || clock.hour != target_hour) return;
+          if (!id(notify_enabled).state) return;
+          const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+          if (quiet) return;
+          if (!briefing_gate.allow_daily(local_day)) return;
+
+          cgdn1_briefing::BriefingInput in;
+          in.air = air_tracker.summary(now);
+          if (const auto *fc = cgdn1_mqtt::context().forecast(clock.timestamp)) {
+            if (fc->until > 0) {
+              in.forecast.fresh = true;
+              in.forecast.low_c = fc->low;
+              in.forecast.high_c = fc->high;
+              uint8_t max_rain = 255;
+              for (const auto &h : fc->hours) {
+                if (h.rain <= 100 && (max_rain == 255 || h.rain > max_rain)) max_rain = h.rain;
+              }
+              in.forecast.rain_pct = max_rain;
+            }
+          }
+          if (const auto *cal = cgdn1_mqtt::context().calendar(clock.timestamp)) {
+            in.calendar_fresh = true;
+            for (uint8_t i = 0; i < cal->count; ++i) {
+              if (cal->events[i].end > clock.timestamp) {
+                in.next_event.present = true;
+                in.next_event.all_day = cal->events[i].all_day;
+                const auto ev_t = ESPTime::from_epoch_local(cal->events[i].start);
+                in.next_event.hour = ev_t.hour;
+                in.next_event.minute = ev_t.minute;
+                in.next_event.title = cal->events[i].title;
+                break;
+              }
+            }
+          }
+          for (const auto &item : id(productivity).agenda) {
+            if (item.id[0] && (item.disposition == cgdn1_productivity::Disposition::Upcoming ||
+                               item.disposition == cgdn1_productivity::Disposition::Active ||
+                               item.disposition == cgdn1_productivity::Disposition::Snoozed)) {
+              if (in.pending_reminders < 99) ++in.pending_reminders;
+            }
+          }
+
+          const bool overnight = cgdn1_briefing::is_overnight_hour(static_cast<uint8_t>(target_hour));
+          const auto brief = overnight ? cgdn1_briefing::overnight_briefing(in)
+                                       : cgdn1_briefing::morning_briefing(in);
+          cgdn1_notify::Message message;
+          message.id = "brief:" + std::to_string(local_day);
+          message.title = overnight ? "Overnight" : "Morning";
+          message.text = brief.body();
+          message.timeout_s = 15;
+          message.has_expiry = true;
+          message.expires_at_ms = now + 30000u;
+          message.urgent = false;
+          message.wake = id(notify_wake).state && !quiet;
+          message.led = false;
+          if (id(notify_q).push(std::move(message))) id(notify_sync).execute();
+
+          // Automation and profile history. Needs its own broker ACL line (router/history.acl).
+          id(prod_mqtt).publish("${mqtt_device_namespace}/telemetry/history",
+              id(history_log).payload(clock.timestamp, millis(),
+                  id(night_start).hour * 60 + id(night_start).minute,
+                  id(night_end).hour * 60 + id(night_end).minute, esphome::random_uint32(),
+                  cgdn1_mqtt::MAX_PAYLOAD), 0, false);
