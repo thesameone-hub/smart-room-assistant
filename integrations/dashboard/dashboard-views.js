@@ -285,6 +285,180 @@
     accSummary.textContent = `24-hour forecast spans ${low}°C to ${high}°C across ${points.length} available hours.`;
   }
 
+  const TX_STATUS = ["Stopped", "Check queued", "Checking", "Queued", "Downloading", "Seed queued", "Seeding"];
+  const txDet = { doc: null, at: 0, busy: false, csrf: "", msg: "", record: null, now: 0 };
+
+  function txWebUrl(port) {
+    const h = String(root.location?.hostname || "");
+    if (!h || !/^[A-Za-z0-9.:-]+$/.test(h)) return "";
+    const host = h.includes(":") && !h.startsWith("[") ? `[${h}]` : h;
+    const p = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : 9091;
+    return `http://${host}:${p}/transmission/web/`;
+  }
+
+  async function getTxCsrf(force) {
+    if (txDet.csrf && !force) return txDet.csrf;
+    const r = await fetch("/api/v1/control/session", { credentials: "same-origin", cache: "no-store" });
+    if (!r.ok) return "";
+    const d = await r.json();
+    txDet.csrf = typeof d?.csrf === "string" ? d.csrf : "";
+    return txDet.csrf;
+  }
+
+  async function fetchTxFailures(force) {
+    if (typeof fetch !== "function" || txDet.busy) return;
+    const nowMs = Date.now();
+    if (!force && txDet.at && nowMs - txDet.at < 15000) return;
+    txDet.busy = true;
+    txDet.at = nowMs;
+    try {
+      const r = await fetch("/api/v1/transmission/failures", { credentials: "same-origin", cache: "no-store" });
+      txDet.doc = r.ok ? await r.json() : { state: "missing", avail: false, items: [] };
+    } catch {
+      txDet.doc = { state: "missing", avail: false, items: [] };
+    } finally {
+      txDet.busy = false;
+      renderTxFailures(txDet.record, txDet.now || Math.floor(Date.now() / 1000));
+    }
+  }
+
+  async function postTxAck(op, key, btn) {
+    if (btn) btn.disabled = true;
+    txDet.msg = "";
+    try {
+      const send = async tok => fetch("/api/v1/transmission/ack", {
+        method: "POST", credentials: "same-origin", cache: "no-store",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ csrf: tok, op, key }),
+      });
+      let tok = await getTxCsrf(false);
+      let r = tok ? await send(tok) : null;
+      if (r && r.status === 403) { tok = await getTxCsrf(true); r = tok ? await send(tok) : r; }
+      if (r && r.ok) {
+        txDet.doc = await r.json();
+        txDet.at = Date.now();
+      } else {
+        txDet.msg = r?.status === 429 ? "Please wait a moment before updating another item."
+          : r?.status === 405 ? "Dashboard controls are disabled on this Router."
+          : "Could not update acknowledgement.";
+      }
+    } catch {
+      txDet.msg = "Could not reach Router to save acknowledgement.";
+    } finally {
+      if (btn) btn.disabled = false;
+      renderTxFailures(txDet.record, txDet.now || Math.floor(Date.now() / 1000));
+    }
+  }
+
+  function makeFailRow(it, ackEnabled, nowSec) {
+    const row = document.createElement("div");
+    row.className = "tx-fail-item" + (it.acked ? " is-acked" : "");
+    const top = document.createElement("div");
+    top.className = "tx-fail-top";
+    const name = document.createElement("strong");
+    name.className = "tx-fail-name";
+    name.textContent = it.name || it.short_name || `Torrent ${it.tid}`;
+    const pill = document.createElement("span");
+    pill.className = "tx-pill " + (it.error_code === 3 ? "is-local" : "is-tracker");
+    pill.textContent = `${it.error_code === 3 ? "Local error" : "Tracker error"} · ${TX_STATUS[it.status] || "Unknown"}`;
+    top.append(name, pill);
+    row.append(top);
+    if (it.error_msg) {
+      const msg = document.createElement("p");
+      msg.className = "tx-fail-msg";
+      msg.textContent = it.error_msg;
+      row.append(msg);
+    }
+    const meta = document.createElement("div");
+    meta.className = "tx-fail-meta";
+    const info = document.createElement("span");
+    const ts = it.detected_ts || it.activity_ts;
+    const when = it.detected_ts ? `Detected ${formatRelativeAge(it.detected_ts, nowSec)}`
+      : it.activity_ts ? `Last activity ${formatRelativeAge(it.activity_ts, nowSec)}`
+      : "Time unavailable";
+    info.textContent = `${it.progress ?? 0}% · ${when}`;
+    if (ts) info.title = formatTime.format(ts * 1000);
+    meta.append(info);
+    if (ackEnabled) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tx-ack-btn";
+      btn.textContent = it.acked ? "Restore" : "Acknowledge";
+      btn.title = "Hides or restores alerts only; does not modify Transmission";
+      btn.addEventListener("click", () => postTxAck(it.acked ? "unack" : "ack", it.ack_key, btn));
+      meta.append(btn);
+    }
+    row.append(meta);
+    return row;
+  }
+
+  function renderTxFailures(record, nowSec) {
+    const link = document.querySelector("#transmission-web-link");
+    const box = document.querySelector("#transmission-failures");
+    if (link) {
+      const url = txWebUrl(txDet.doc?.web_port || 9091);
+      if (url) { link.href = url; link.hidden = false; }
+      else link.hidden = true;
+    }
+    if (!box) return;
+    const data = record?.data;
+    const doc = txDet.doc;
+    box.replaceChildren();
+    if (doc?.state === "fresh" && doc.avail && Array.isArray(doc.items) && doc.items.length > 0) {
+      const unacked = doc.items.filter(i => !i.acked);
+      const acked = doc.items.filter(i => i.acked);
+      if (unacked.length) {
+        const hdr = document.createElement("h3");
+        hdr.className = "tx-fail-head";
+        hdr.textContent = `Failed transfers (${unacked.length})`;
+        box.append(hdr, ...unacked.map(i => makeFailRow(i, !!doc.ack_enabled, nowSec)));
+      }
+      if (acked.length) {
+        const det = document.createElement("details");
+        det.className = "tx-acked-group";
+        const sum = document.createElement("summary");
+        sum.textContent = `Acknowledged (${acked.length})`;
+        det.append(sum, ...acked.map(i => makeFailRow(i, !!doc.ack_enabled, nowSec)));
+        box.append(det);
+      }
+      if (doc.truncated) {
+        const t = document.createElement("p");
+        t.className = "context";
+        t.textContent = "Showing first 32 failed tasks.";
+        box.append(t);
+      }
+      if (doc.ack_enabled) {
+        const n = document.createElement("p");
+        n.className = "context";
+        n.textContent = "Acknowledge hides alerts only; it does not change Transmission.";
+        box.append(n);
+      }
+      if (txDet.msg) {
+        const m = document.createElement("p");
+        m.className = "context tx-ack-err";
+        m.textContent = txDet.msg;
+        box.append(m);
+      }
+      box.hidden = false;
+      return;
+    }
+    if (data?.avail && (data.failed > 0 || data.fack > 0)) {
+      const p = document.createElement("p");
+      p.className = "tx-fail-msg";
+      if (data.failed > 0 && data.fname) {
+        const kind = data.ferr === "local" ? "Local error" : data.ferr === "tracker" ? "Tracker error" : "Error";
+        const more = data.failed > 1 ? ` (+${data.failed - 1} more)` : "";
+        p.textContent = `${kind}: ${data.fname}${more}`;
+      } else {
+        p.textContent = `${data.failed || data.fack} failed transfer(s). Detailed list unavailable on this Router.`;
+      }
+      box.append(p);
+      box.hidden = false;
+      return;
+    }
+    box.hidden = true;
+  }
+
   function renderTransmission(record, nowSec) {
     const card = document.querySelector("#infra-transmission");
     const badge = document.querySelector("#transmission-badge");
@@ -295,13 +469,19 @@
     const headline = document.querySelector("#transmission-summary-line");
     const idleDetails = document.querySelector("#transmission-idle-details");
     if (!card) return;
+    txDet.record = record;
+    txDet.now = nowSec;
 
     const data = record?.data;
+    const hasFail = Boolean(data?.avail && data.failed > 0);
     const kind = !record || record.state === "missing" ? "missing"
       : record.state === "stale" ? "stale"
-      : data?.avail ? "available" : data?.err === "auth_failed" ? "auth_failed" : "unavailable";
+      : !data?.avail ? (data?.err === "auth_failed" ? "auth_failed" : "unavailable")
+      : hasFail ? (data.ferr === "local" ? "fault" : "warning")
+      : "available";
     card.dataset.state = kind;
-    badge.textContent = { available: data?.active > 0 ? "Active" : "Idle", unavailable: "Unavailable", auth_failed: "Auth error", stale: "Stale", missing: "Missing" }[kind];
+    badge.textContent = hasFail ? `${data.failed} failed`
+      : { available: data?.active > 0 ? "Active" : "Idle", unavailable: "Unavailable", auth_failed: "Auth error", stale: "Stale", missing: "Missing" }[kind];
     state.textContent = timestamp(record, "Transmission", nowSec);
 
     const recent = !data ? "—"
@@ -312,10 +492,11 @@
     if (!data || !data.avail) {
       wrap.hidden = true;
       idleDetails.hidden = true;
-      headline.textContent = kind === "stale" ? "Telemetry stale — waiting for the collector."
-        : data?.err === "auth_failed" ? "Transmission RPC authentication failed."
+      headline.textContent = kind === "stale" ? "Download status is out of date. Check the Router if it stays this way."
+        : data?.err === "auth_failed" ? "The Router could not sign in to the download service. Check its password setting."
         : "Transmission daemon unavailable or unreachable.";
       renderReadings("transmission-readings", [["Service", badge.textContent], ["Recent event", recent]]);
+      renderTxFailures(record, nowSec);
       return;
     }
 
@@ -337,9 +518,9 @@
         ["Recent event", recent, data.last_event_ts ? formatTime.format(data.last_event_ts * 1000) : ""],
       ]);
     } else {
-      headline.textContent = data.failed > 0 ? `Idle · ${data.failed} failed transfer(s) in queue` : "Idle — no active or queued transfers.";
+      headline.textContent = data.failed > 0 ? `${data.failed} failed transfer(s) need attention` : "Idle — no active or queued transfers.";
       renderReadings("transmission-readings", [
-        ["Status", "Available (idle)"],
+        ["Status", data.failed > 0 ? `${data.failed} failed` : "Available (idle)"],
         ["Recent event", recent, data.last_event_ts ? formatTime.format(data.last_event_ts * 1000) : ""],
       ]);
       idleDetails.hidden = false;
@@ -350,6 +531,10 @@
         ["Last event timestamp", data.last_event_ts ? formatTime.format(data.last_event_ts * 1000) : "None"],
       ]);
     }
+    renderTxFailures(record, nowSec);
+    const infraSec = document.querySelector("#infrastructure");
+    if ((infraSec && !infraSec.hidden) || data.failed > 0 || data.fack > 0)
+      fetchTxFailures(false);
   }
 
   function renderNas(record, nowSec) {
@@ -433,7 +618,7 @@
     }
 
     expl.textContent = data.state === "unknown"
-      ? "Awaiting the first configured backup run."
+      ? "Waiting for the first weekly backup, Sunday 03:30."
       : data.state === "completed" ? `Last run succeeded across ${data.r_ok ?? "?"}/${data.r_total ?? "?"} routers.`
       : data.state === "running" ? "Weekly router backup is currently running."
       : data.state === "overdue" ? "Expected weekly backup run is overdue."
@@ -461,7 +646,7 @@
     }
   }
 
-  function renderNetwork(netRecord, rtrRecord, nowSec, labels) {
+  function renderNetwork(netRecord, rtrRecord, nowSec) {
     const card = document.querySelector("#infra-network");
     const badge = document.querySelector("#network-badge");
     const state = document.querySelector("#network-state");
@@ -472,24 +657,26 @@
 
     const n = netRecord?.data, r = rtrRecord?.data;
     const fresh = netRecord?.state === "fresh";
-    const hasFault = fresh && (n.err === "partial" || n.err === "unavailable" || n.restarted || n.svc_down > 0 || (r && r.online < r.total && !n.maint));
+    const hasFault = fresh && (n.err === "partial" || n.err === "unavailable" || n.restarted || n.svc_down > 0 || (r && r.online < r.total && !n.maint) ||
+      (r && [1, 2, 3, 4].some(i => typeof r[`r${i}`] !== "string")));
     const kind = !netRecord || netRecord.state === "missing" ? "missing"
       : netRecord.state === "stale" ? "stale"
       : n.maint ? "warning"
       : hasFault ? "fault" : "healthy";
     card.dataset.state = kind;
-    badge.textContent = { healthy: "Healthy", warning: "Maintenance", fault: "Attention", stale: "Stale", missing: "Missing" }[kind];
+    badge.textContent = { healthy: "Healthy", warning: "04:00 Maint", fault: "Attention", stale: "Stale", missing: "Missing" }[kind];
     state.textContent = timestamp(netRecord, "Network monitor", nowSec);
 
     if (r) {
       const rows = [1, 2, 3, 4].map(idx => {
-        const st = r[`r${idx}`];
+        // A router missing from the report is shown as such, never as healthy.
+        const st = typeof r[`r${idx}`] === "string" ? r[`r${idx}`] : "no data";
         const ms = r[`r${idx}_ms`];
         const f = r[`r${idx}_f`];
         const row = document.createElement("div");
         row.className = "router-row";
         const name = document.createElement("strong");
-        name.textContent = labels?.[idx - 1] || `Router ${idx}`;
+        name.textContent = idx === 3 ? "Primary router (host)" : `Router ${idx}`;
         const reach = document.createElement("span");
         reach.className = "pill";
         reach.dataset.tone = st === "ok" ? "ok" : st === "down" ? "danger" : "warn";
@@ -510,13 +697,13 @@
 
     if (n) {
       const chips = [
-        ["Gateway", n.gw, n.gw === "ok" ? "ok" : n.gw === "down" ? "danger" : "warn"],
+        ["Upstream router", n.gw, n.gw === "ok" ? "ok" : n.gw === "down" ? "danger" : "warn"],
         ["Internet", n.inet, n.inet === "ok" ? "ok" : n.inet === "down" ? "danger" : "warn"],
         ["DNS", n.dns, n.dns === "ok" ? "ok" : n.dns === "down" ? "danger" : "warn"],
         ["MQTT", n.mqtt, n.mqtt === "ok" ? "ok" : "warn"],
         ["Tailscale", n.ts_online ? "Online" : n.ts_state, n.ts_online ? "ok" : "warn"],
         ["Services", n.svc_down === 0 ? "All active" : `${n.svc_down} down`, n.svc_down === 0 ? "ok" : "danger"],
-      ].map(([k, v, tone]) => {
+      ].map(([k, v, tone]) => [k, v ?? "no data", tone]).map(([k, v, tone]) => {
         const span = document.createElement("span");
         span.className = "pill";
         span.dataset.tone = tone;
@@ -525,21 +712,22 @@
       });
       svcChips.replaceChildren(...chips);
 
-      const trafficVal = (n.rx_kbs != null && n.tx_kbs != null)
+      const trafficVal = (Number.isFinite(n.rx_kbs) && Number.isFinite(n.tx_kbs))
         ? `↓ ${n.rx_kbs.toFixed(1)} · ↑ ${n.tx_kbs.toFixed(1)} KB/s`
         : "Collecting baseline";
+      const fixed = (value, digits) => Number.isFinite(value) ? value.toFixed(digits) : "—";
       renderReadings("network-hardware", [
-        ["CPU load (1m)", n.load != null ? n.load.toFixed(2) : "—"],
+        ["CPU load (1m)", fixed(n.load, 2)],
         ["Memory used", n.ram_pct != null ? `${n.ram_pct}% (${n.ram_mb ?? "--"} MiB avail)` : "—"],
-        ["Collector host temperature", n.temp_c != null ? `${n.temp_c} °C` : "—"],
-        ["Uptime", `${formatDurationSec(n.up_s ?? 0)}${n.restarted ? " (unexpected restart!)" : n.maint ? " (maintenance)" : ""}`],
+        ["Router temperature", n.temp_c != null ? `${n.temp_c} °C` : "—"],
+        ["Uptime", `${formatDurationSec(n.up_s ?? 0)}${n.restarted ? " (unexpected restart!)" : n.maint ? " (04:00 maint)" : ""}`],
       ]);
       trafficNote.textContent = `Interface ${n.iface} traffic (LAN bridge — not internet bandwidth): ${trafficVal}`;
       renderReadings("network-diagnostics", [
         ["Monitored routers", r ? `${r.online} / ${r.total} reachable` : "—"],
         ["Monitor error flag", n.err || "None"],
         ["Tailscale daemon", `${n.ts_state} (${n.ts_online ? "peer online" : "offline"})`],
-        ["Unexpected restart", n.restarted ? "Yes (outside maintenance)" : "No"],
+        ["Unexpected restart", n.restarted ? "Yes (outside 04:00 window)" : "No"],
       ]);
     } else {
       svcChips.replaceChildren();
@@ -552,13 +740,13 @@
   function renderInfraSummary(snapshot) {
     const tx = snapshot?.transmission, nas = snapshot?.nas, bkp = snapshot?.backup, net = snapshot?.network, rtr = snapshot?.routers;
     const items = [
-      ["Downloads", tx?.state !== "fresh" ? "Unavailable" : (!tx.data?.avail ? "Error" : tx.data.active ? `${tx.data.active} active` : "Idle"),
-        tx?.state === "fresh" && tx.data?.avail ? "available" : (tx?.state === "stale" ? "stale" : "unavailable")],
+      ["Downloads", tx?.state !== "fresh" ? "Unavailable" : (!tx.data?.avail ? "Error" : tx.data.failed > 0 ? (tx.data.active ? `${tx.data.active} act · ${tx.data.failed} fail` : `${tx.data.failed} failed`) : tx.data.active ? `${tx.data.active} active` : "Idle"),
+        tx?.state === "fresh" && tx.data?.avail ? (tx.data.failed > 0 ? (tx.data.ferr === "local" ? "fault" : "warning") : "available") : (tx?.state === "stale" ? "stale" : "unavailable")],
       ["NAS", nas?.state !== "fresh" ? "Unavailable" : (!nas.data?.mounted ? "Unmounted" : !nas.data?.disk_ok ? "Mismatch" : nas.data.power === "standby" ? `Standby (${nas.data.used_pct ?? "--"}%)` : `${nas.data.used_pct ?? "--"}% · ${nas.data.avail_gb ?? "--"}G free`),
         nas?.state !== "fresh" ? "stale" : (!nas.data?.mounted || !nas.data?.disk_ok || nas.data?.smart === "failed" ? "fault" : nas.data?.used_pct >= 85 ? "warning" : nas.data?.power === "standby" ? "standby" : "available")],
       ["Backups", bkp?.state !== "fresh" ? "Unavailable" : (bkp.data?.state === "completed" ? `${bkp.data.r_ok}/${bkp.data.r_total} OK` : bkp.data?.state === "unknown" ? "Awaiting run" : bkp.data?.state ?? "Unknown"),
         bkp?.state !== "fresh" ? "stale" : (bkp.data?.state === "failed" ? "failed" : bkp.data?.state === "overdue" ? "overdue" : "available")],
-      ["Network", net?.state !== "fresh" ? "Unavailable" : (net.data?.maint ? "Maintenance" : rtr?.data ? `${rtr.data.online}/${rtr.data.total} routers · WAN ${net.data?.inet?.toUpperCase()}` : "OK"),
+      ["Network", net?.state !== "fresh" ? "Unavailable" : (net.data?.maint ? "Maintenance" : rtr?.data ? `${rtr.data.online ?? "?"}/${rtr.data.total ?? "?"} routers · WAN ${String(net.data?.inet ?? "?").toUpperCase()}` : "OK"),
         net?.state !== "fresh" ? "stale" : (net.data?.err ? "fault" : net.data?.maint ? "warning" : "available")],
     ];
     for (const id of ["#overview-infra", "#infra-overall-summary"]) {
@@ -577,11 +765,92 @@
         return a;
       }));
     }
+    const strip = document.querySelector(".infra-strip-wrap");
+    if (strip) strip.dataset.quiet = String(items.every(([, , st]) => ["available", "healthy", "completed", "standby"].includes(st)));
     const overallText = document.querySelector("#infra-overall-text");
     if (overallText) {
       const issues = items.filter(([, , st]) => ["fault", "failed", "unavailable", "warning", "stale", "overdue"].includes(st));
-      overallText.textContent = issues.length ? `${issues.length} subsystem(s) need attention or are unavailable.` : "All monitored subsystems are healthy or in normal standby.";
+      overallText.textContent = issues.length ? `${issues.length} service(s) need attention or are unavailable.` : "All monitored services are healthy or in normal standby.";
     }
+  }
+
+  // The same canonical windows and arithmetic as the History view.
+  function reportWindow(period, epoch, view) {
+    const H = window.Cgdn1History, windows = H.windowsFrom(view);
+    const [start, end] = H.windowAt(epoch, ...windows[period === "night" ? "night" : "day"], 0, view?.tz_offset_min);
+    // Only completed minute bins contribute to coverage and exposure.
+    return [start, Math.min(end, Math.floor(epoch/60)*60)];
+  }
+
+  function roomReport(points, start, end) {
+    const bins = new Map();
+    for (const row of points) {
+      if (!Array.isArray(row) || row.length !== 5) continue;
+      const t = row[0];
+      if (Number.isSafeInteger(t) && !(t%60) && t >= start && t < end)
+        bins.set(t, row.map((v,i) => i && !Number.isFinite(v) ? null : v));
+    }
+    const rows = [...bins.values()].sort((a,b)=>a[0]-b[0]);
+    const stats = [1,2,3,4].map(col => {
+      const values = rows.map(r=>r[col]).filter(Number.isFinite);
+      if (!values.length) return null;
+      const sum = values.reduce((a,b)=>a+b,0);
+      return {count:values.length, mean:sum/values.length, min:Math.min(...values), max:Math.max(...values), exposure:sum/60};
+    });
+    return {rows, stats, minutes:(end-start)/60};
+  }
+
+  function bindRoomReports() {
+    const panel = document.querySelector("#room-history"), period = document.querySelector("#room-history-period");
+    const status = document.querySelector("#room-history-range"), list = document.querySelector("#room-history-stats");
+    const download = document.querySelector("#room-history-export");
+    let generation = 0, rows = [];
+    async function refresh() {
+      const token = ++generation;
+      rows = []; download.disabled = true; list.replaceChildren();
+      if (!panel.open) return;
+      status.textContent = "Reading recorded minutes…";
+      try {
+        const response = await fetch("/api/v1/history/indoor", {cache:"no-store",signal:AbortSignal.timeout(5000)});
+        if (!response.ok) throw Error();
+        const data = await response.json();
+        if (token !== generation) return;
+        if (data.metric !== "indoor" || !Number.isSafeInteger(data.generated_at) || !Array.isArray(data.points) || data.points.length > 1441) throw Error();
+        let view = null;
+        try {
+          const config = await fetch("/api/v1/report-config", {cache:"no-store",signal:AbortSignal.timeout(5000)});
+          if (config.ok) view = await config.json();
+        } catch { /* Servers without Router history use the default windows. */ }
+        if (token !== generation) return;
+        const [start,end] = reportWindow(period.value,data.generated_at,view);
+        const report = roomReport(data.points,start,end);
+        rows = report.rows;
+        download.disabled = !rows.length;
+        status.textContent = formatTime.format(start*1000)+" – "+formatTime.format(end*1000)+(view ? " · Router reporting window" : " · default window");
+        const labels = ["CO₂ average / peak","PM2.5 average / observed exposure","Temperature range","Humidity range"];
+        const describe = [(s)=>s.mean.toFixed(0)+" / "+s.max+" ppm",
+          (s)=>s.mean.toFixed(1)+" µg/m³ / "+s.exposure.toFixed(1)+" µg·h/m³",
+          (s)=>s.min+"–"+s.max+" °C",(s)=>s.min+"–"+s.max+"%"];
+        report.stats.forEach((s,i)=>{
+          const title=document.createElement("dt"), value=document.createElement("dd");
+          title.textContent=labels[i];
+          value.textContent=(s ? describe[i](s) : "Unavailable")+" · "+(s?.count || 0)+"/"+report.minutes+" observed minutes";
+          list.append(title,value);
+        });
+      } catch {
+        if (token === generation) status.textContent = "Room history is unavailable.";
+      }
+    }
+    panel.addEventListener("toggle",refresh);
+    period.addEventListener("change",refresh);
+    setInterval(()=>{ if (panel.open && !panel.closest("section[hidden]") && !document.hidden) refresh(); },60000);
+    download.onclick = () => {
+      const csv=["timestamp_utc,co2_ppm,pm25_ug_m3,temperature_c,humidity_pct",
+        ...rows.map(([t,...values]) => [new Date(t*1000).toISOString(),...values].join(","))].join("\r\n");
+      const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));
+      const link=document.createElement("a"); link.href=url; link.download="room-"+period.value+".csv"; link.click();
+      setTimeout(()=>URL.revokeObjectURL(url),1000);
+    };
   }
 
   let lastHistoryRequest = 0;
@@ -700,23 +969,46 @@
       schema: "cgdn1-dashboard-config-v1",
       exported_at: new Date().toISOString(),
       fw: ctx.getFw() || "0.4.0",
-      capabilities: { v4: ctx.isV4(), smart: ctx.isSmart() },
+      capabilities: { v4: ctx.isV4(), v5: Boolean(ctx.isV5?.()), v51: Boolean(ctx.isV51?.()), smart: ctx.isSmart() },
       pages: cloneObj(ctx.draft.pages),
       display: cloneObj(ctx.draft.display),
       settings: cloneObj(ctx.draft.settings),
       lighting: cloneObj(ctx.draft.lighting),
+      appearance: ctx.draft.appearance ? cloneObj(ctx.draft.appearance) : undefined,
     });
 
-    const validateImportedConfig = obj => {
-      if (!obj || typeof obj !== "object" || obj.schema !== "cgdn1-dashboard-config-v1") {
+    const validateImportedConfig = rawObj => {
+      if (!rawObj || typeof rawObj !== "object" || rawObj.schema !== "cgdn1-dashboard-config-v1") {
         return { ok: false, error: "Unsupported schema. Expected cgdn1-dashboard-config-v1." };
       }
-      if (!obj.pages || !Array.isArray(obj.pages.order) || !obj.display || !obj.settings) {
+      if (!rawObj.pages || !Array.isArray(rawObj.pages.order) || !rawObj.display || !rawObj.settings) {
         return { ok: false, error: "Missing required pages, display, or settings blocks." };
       }
-      const expectedLen = ctx.isV4() ? 14 : 10;
-      if (obj.pages.order.length !== expectedLen) {
-        return { ok: false, error: `Page count mismatch: exported ${obj.pages.order.length} pages, active firmware expects ${expectedLen}.` };
+      const obj = cloneObj(rawObj);
+      const isV5 = Boolean(ctx.isV5?.());
+      const expectedLen = ctx.draft.pages.order.length === 18 ? 18 : isV5 ? 17 : (ctx.isV4() ? 14 : 10);
+      const gotLen = obj.pages.order.length;
+      const notes = [];
+      if (gotLen !== expectedLen) {
+        if (expectedLen === 18 && (gotLen === 14 || gotLen === 17)) {
+          obj.pages.order = [...obj.pages.order.filter(p => p !== 8), ...(gotLen === 14 ? [14,15,16] : []),17,8];
+          obj.pages.productivityMode = 3;
+          if (gotLen === 14) obj.pages.intelModes = obj.pages.intelModes || [1,1,2];
+          notes.push("Added missing built-in pages before System Info.");
+        } else if (isV5 && gotLen === 14) {
+          const base = obj.pages.order.filter(p => p !== 8 && p < 14);
+          obj.pages.order = [...base, 14, 15, 16, 8];
+          obj.pages.intelModes = obj.pages.intelModes || [1, 1, 2];
+          notes.push("Migrated 14-page V0.4 order to 17-page V0.5 order (pages 14–16 added before System Info)");
+        } else if (!isV5 && ctx.isV4() && gotLen === 17) {
+          obj.pages.order = obj.pages.order.filter(p => p < 14);
+          obj.pages.visible = obj.pages.visible & 16383;
+          obj.pages.rotate = obj.pages.rotate & 16383;
+          if (obj.pages.home >= 14) obj.pages.home = 0;
+          notes.push("Projected 17-page V0.5 export onto V0.4 14-page layout");
+        } else {
+          return { ok: false, error: `Page count mismatch: exported ${gotLen} pages, active firmware expects ${expectedLen}.` };
+        }
       }
       const errs = root.Cgdn1Pages.validatePagesDraft(obj.pages, ctx.isSmart());
       if (errs.length) return { ok: false, error: errs[0] };
@@ -725,11 +1017,24 @@
           s.dim_after < 0 || s.dim_after > 30 || s.sleep_after < 0 || s.sleep_after > 60) {
         return { ok: false, error: "Settings thresholds or timers are out of firmware-supported bounds." };
       }
-      const diffs = [];
+      const diffs = [...notes];
       if (!eqObj(obj.pages, ctx.draft.pages)) diffs.push("Pages & layouts (order, visibility, or targets)");
       if (!eqObj(obj.display, ctx.draft.display)) diffs.push("Display (clock style, rotation, or longevity)");
       if (!eqObj(obj.settings, ctx.draft.settings)) diffs.push("Settings (thresholds, timers, night schedule, or notifications)");
       if (obj.lighting && !eqObj(obj.lighting, ctx.draft.lighting)) diffs.push("Lighting (LED mode, scale, or color)");
+      if (obj.appearance && root.Cgdn1Appearance) {
+        const rawApp = obj.appearance;
+        const cleanApp = root.Cgdn1Appearance.sanitizeAppearance(rawApp);
+        const fontFields = ["clock_font", "sensor_font", "body_font", "diag_font"];
+        const missingFont = fontFields.some(k => rawApp[k] != null && (Number(rawApp[k]) < 0 || Number(rawApp[k]) > 3));
+        if (missingFont) {
+          diffs.push("Warning: imported profile referenced an unavailable font — fell back to built-in Legacy");
+        }
+        obj.appearance = cleanApp;
+        if (ctx.draft.appearance && !eqObj(cleanApp, ctx.draft.appearance)) {
+          diffs.push("Appearance & Typography (profile, fonts, size, or page indicator)");
+        }
+      }
       return { ok: true, config: obj, diffs };
     };
 
@@ -828,9 +1133,44 @@
     renderProfiles();
   }
 
+  function addCredit(host, cams) {
+    if (!host || host.querySelector('a[href="https://open-meteo.com/"]')) return;
+    const p = document.createElement("p");
+    p.className = "context muted-note";
+    const a = document.createElement("a");
+    a.href = "https://open-meteo.com/";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "Weather data by Open-Meteo.com";
+    p.append(a);
+    if (cams) {
+      const c = document.createElement("a");
+      c.href = "/weather-credits.html";
+      c.textContent = "CAMS";
+      p.append(" · ", c, " (CC BY 4.0)");
+    }
+    host.append(p);
+  }
+
+  function mountCredits() {
+    for (const [sel, cams, near] of [
+      [".recommendation", 1], ["#outdoor-summary", 1, 1], ["#overview-intel-card", 1],
+      ["#history-chart", 1, 1], ["#weather-hero-temp", 0, 1], ["#aqi-readings", 1, 1],
+      ["#comparison", 1, 1], ["#forecast-heading", 0, 1], ["#insights-summary-headline", 1, 1],
+      ["#insights-vent-card", 1, 1], ["#archive-chart", 1, 1], ["#archive-report", 1, 1],
+      ["#archive-patterns", 1, 1], ["#display-oled-caption", 1, 1], ["#app-oled-caption", 1, 1],
+      ["#oled-preview-caption", 1, 1], ["#notify-advisor-card", 1],
+    ]) {
+      const el = document.querySelector(sel);
+      addCredit(near ? el?.closest(".card,.oled-frame-col,.oled-preview-panel") : el, cams);
+    }
+  }
+  if (typeof document !== "undefined") mountCredits();
+
   root.Cgdn1Views = {
+    addCredit,
     formatTime, shortTime, hourTime, formatRelativeAge, formatDurationSec, measurement, timestamp,
     renderReadings, aqiCategory, renderWeather, renderForecast, renderTransmission, renderNas,
-    renderBackup, renderNetwork, renderInfraSummary, refreshHistory, wireConfigAndProfiles,
+    renderBackup, renderNetwork, renderInfraSummary, refreshHistory, reportWindow, roomReport, bindRoomReports, wireConfigAndProfiles,
   };
 })(window);

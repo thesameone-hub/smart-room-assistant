@@ -1,0 +1,119 @@
+#!/bin/sh /etc/rc.common
+START=93
+STOP=15
+USE_PROCD=1
+
+start_service() {
+    local state bind mask cache productivity
+    cache=/tmp/cgdn1-dashboard
+    awk '$2=="/tmp" && $3=="tmpfs" {ok=1} END{exit !ok}' /proc/mounts || return 1
+    state=$(ubus call network.interface.lan status) || return 1
+    [ "$(jsonfilter -s "$state" -e '@.up')" = true ] || return 1
+    [ "$(jsonfilter -s "$state" -e '@.l3_device')" = br-lan ] || return 1
+    bind=$(jsonfilter -s "$state" -e '@["ipv4-address"][0].address')
+    mask=$(jsonfilter -s "$state" -e '@["ipv4-address"][0].mask')
+    [ "$mask" = 24 ] && printf '%s\n' "$bind" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || return 1
+    [ ! -L "$cache" ] || return 1
+    mkdir -p "$cache" && chown cgdn1-dashfeed:cgdn1-dashboard "$cache" && chmod 2750 "$cache" || return 1
+    [ ! -L "$cache/history" ] || return 1
+    mkdir -p "$cache/history" && chown cgdn1-dashfeed:cgdn1-dashboard "$cache/history" && chmod 2750 "$cache/history" || return 1
+    # Operator report settings and deletion markers. Written only on explicit dashboard actions.
+    [ ! -L /etc/cgdn1-history ] || return 1
+    if [ ! -d /etc/cgdn1-history ]; then
+        mkdir /etc/cgdn1-history && chown cgdn1-dashboard:cgdn1-dashboard /etc/cgdn1-history && chmod 0755 /etc/cgdn1-history || return 1
+    fi
+    # Persistent Transmission failure acknowledgements. Written only on explicit user POST.
+    [ ! -L /etc/cgdn1-dashboard-state ] || return 1
+    if [ ! -d /etc/cgdn1-dashboard-state ]; then
+        mkdir /etc/cgdn1-dashboard-state && chown cgdn1-dashboard:cgdn1-dashboard /etc/cgdn1-dashboard-state && chmod 0755 /etc/cgdn1-dashboard-state || return 1
+    fi
+    rm -f "$cache/connected" "$cache/status" "$cache/productivity_sessions" "$cache/productivity_events"
+    local auth_dir=/etc/cgdn1-dashboard
+    [ ! -L "$auth_dir" ] || return 1
+    [ -f "$auth_dir/tls.crt" ] && [ -s "$auth_dir/tls.crt" ] && [ ! -L "$auth_dir/tls.crt" ] || return 1
+    [ -f "$auth_dir/tls.key" ] && [ -s "$auth_dir/tls.key" ] && [ ! -L "$auth_dir/tls.key" ] || return 1
+    [ -f "$auth_dir/auth.json" ] && [ -s "$auth_dir/auth.json" ] && [ ! -L "$auth_dir/auth.json" ] || return 1
+    local control=/tmp/cgdn1-dashboard-control
+    [ ! -L "$control" ] || return 1
+    mkdir -p "$control" && chown cgdn1-dashboard:cgdn1-dashboard "$control" && chmod 0700 "$control" || return 1
+    [ ! -L "$control/sessions" ] || return 1
+    mkdir -p "$control/sessions" && chown cgdn1-dashboard:cgdn1-dashboard "$control/sessions" && chmod 0700 "$control/sessions" || return 1
+    rm -f "$control/auth-ratelimit.json"
+    umask 077
+    hexdump -vn16 -e '16/1 "%02x"' /dev/urandom > "$control/csrf" || return 1
+    chown cgdn1-dashboard:cgdn1-dashboard "$control/csrf" || return 1
+    rm -f "$control/enabled"
+    if [ -f /etc/cgdn1-dashboard-control/enabled ]; then
+        printf '1\n' > "$control/enabled"
+        chown cgdn1-dashboard:cgdn1-dashboard "$control/enabled" || return 1
+    fi
+
+    productivity=0
+    if [ "$(cat /etc/cgdn1-productivity/enabled 2>/dev/null)" = 1 ] &&
+       [ -s /etc/cgdn1-productivity/mqtt/mosquitto_pub ]; then
+        productivity=1
+    fi
+
+    procd_open_instance feed
+    procd_set_param command /bin/sh /usr/share/cgdn1-dashboard/router/collector.sh
+    procd_set_param env CGDN1_PRODUCTIVITY_ENABLED="$productivity"
+    procd_set_param user cgdn1-dashfeed
+    procd_set_param group cgdn1-dashfeed
+    procd_set_param respawn 3600 10 3
+    procd_close_instance
+
+    # Runs as root for the drive power-state query. Writes nothing to disk unless history.json enables it.
+    # Drop the previous published policy; the archive instance writes the current one.
+    rm -f /tmp/cgdn1-history-restore/policy.json
+    local policy
+    policy=$(jsonfilter -i /etc/cgdn1-dashboard/history.json -e '@.policy' 2>/dev/null)
+    if [ "$policy" = awake ] || [ "$policy" = daily ]; then
+        procd_open_instance archive
+        procd_set_param command /bin/sh /usr/share/cgdn1-dashboard/router/history_archive.sh --service
+        procd_set_param respawn 3600 10 3
+        procd_close_instance
+    fi
+
+    procd_open_instance http
+    procd_set_param command /usr/sbin/uhttpd -f -c /dev/null -s "$bind:8089" \
+        -C /etc/cgdn1-dashboard/tls.crt -K /etc/cgdn1-dashboard/tls.key \
+        -h /usr/share/cgdn1-dashboard/www -x /cgi-bin -y /=/cgi-bin/dashboard \
+        -S -D -R -n 4 -N 20 -t 4 -T 5
+    procd_set_param user cgdn1-dashboard
+    procd_set_param group cgdn1-dashboard
+    procd_set_param respawn 3600 10 3
+    procd_close_instance
+
+    if [ -f "$control/enabled" ]; then
+        procd_open_instance control_events
+        procd_set_param command /bin/sh /usr/share/cgdn1-dashboard/router/control_events.sh
+        procd_set_param env CGDN1_PRODUCTIVITY_ENABLED="$productivity"
+        procd_set_param user cgdn1-dashboard
+        procd_set_param group cgdn1-dashboard
+        procd_set_param respawn 3600 10 3
+        procd_close_instance
+    fi
+
+    # Opt-in: reapply acknowledged customizations after a device restart.
+    if [ -f "$control/enabled" ] && [ -f /etc/cgdn1-dashboard-control/restore ]; then
+        procd_open_instance restore
+        procd_set_param command /bin/sh /usr/share/cgdn1-dashboard/router/restore.sh
+        procd_set_param user cgdn1-dashboard
+        procd_set_param group cgdn1-dashboard
+        procd_set_param respawn 3600 10 3
+        procd_close_instance
+    fi
+
+    if [ "$productivity" = 1 ]; then
+        procd_open_instance productivity
+        procd_set_param command /bin/sh /usr/share/cgdn1-dashboard/router/productivity_publish.sh
+        procd_set_param user cgdn1-dashboard
+        procd_set_param group cgdn1-dashboard
+        procd_set_param respawn 3600 10 3
+        procd_close_instance
+    fi
+}
+
+service_triggers() {
+    procd_add_interface_trigger "interface.*" lan /etc/init.d/cgdn1-dashboard restart
+}

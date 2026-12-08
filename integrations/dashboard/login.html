@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Sign in — Smart Room</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/login.js" defer></script>
+</head>
+<body class="login-body">
+<main class="card login-card">
+  <h1>Smart Room</h1>
+  <p class="context">Sign in to view sensors and manage the display.</p>
+  <p id="login-error" class="login-error" role="alert" hidden></p>
+  <form id="login-form" class="login-form" method="post">
+    <label for="login-user">Username
+      <input id="login-user" name="username" type="text" autocomplete="username" required maxlength="64" autofocus>
+    </label>
+    <label for="login-pass">Password
+      <input id="login-pass" name="password" type="password" autocomplete="current-password" required maxlength="128">
+    </label>
+    <button id="login-submit" type="submit" class="btn-primary">Sign in</button>
+  </form>
+</main>
+</body>
+</html>

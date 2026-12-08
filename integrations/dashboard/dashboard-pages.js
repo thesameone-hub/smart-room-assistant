@@ -4,11 +4,18 @@
 (function (root) {
   const PAGE_NAMES = [
     "Clock", "Air Assistant", "PM1.0", "PM2.5", "PM10", "CO₂", "Temperature", "Humidity",
-    "System Info", "Weather Forecast", "Downloads", "NAS Storage", "Router Backups", "Network"
+    "System Info", "Weather Forecast", "Downloads", "NAS Storage", "Router Backups", "Network",
+    "Environmental Outlook", "Ventilation", "Action Progress", "Productivity",
   ];
   const SYSTEM_PAGE = 8;
   const LEGACY_ORDER = [0, 1, 9, 2, 3, 4, 5, 6, 7, 8];
   const DEFAULT_ORDER_V4 = [0, 1, 9, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 8];
+  const DEFAULT_ORDER_V5 = [0, 1, 9, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 8];
+  const INTEL_MODE_NAMES = [
+    [[0, "Always"], [1, "When prediction warns"], [3, "Hidden"]],
+    [[0, "Always"], [1, "When relevant"], [2, "When opportunity exists"], [3, "Hidden"]],
+    [[0, "Always"], [1, "While tracking"], [2, "While tracking or recent"], [3, "Hidden"]],
+  ];
   const SENSOR_LAYOUT_NAMES = ["Classic", "Modern", "Detailed", "Minimal"];
   const SENSOR_META = [
     { name: "PM1.0", unit: "µg/m³", scale: 1, min: 0, max: 10000, step: 1, recommended: null, note: "User-defined target only (no universal regulatory limit)." },
@@ -47,24 +54,37 @@
   };
 
   const defaultSensor = () => ({ conditional: false, layout: 0, target: ["", "", ""] });
-  const defaultPagesDraft = v4 => ({
-    order: v4 ? [...DEFAULT_ORDER_V4] : [...LEGACY_ORDER],
-    visible: v4 ? 16383 : 1023,
-    rotate: (v4 ? 16383 : 1023) & ~(1 << SYSTEM_PAGE),
-    home: 0,
-    returnMinutes: 2,
-    smart: false,
-    attention: false,
-    assistant: false,
-    forecast: false,
-    sensors: SENSOR_META.map(defaultSensor),
-    infraModes: [1, 2, 2, 2],
-    rotationOn: false,
-    seconds: 60,
-  });
+  const defaultPagesDraft = (v4, v5) => {
+    const order = v5 ? [...DEFAULT_ORDER_V5] : (v4 ? [...DEFAULT_ORDER_V4] : [...LEGACY_ORDER]);
+    const visible = v5 ? 131071 : (v4 ? 16383 : 1023);
+    return {
+      order,
+      visible,
+      rotate: visible & ~(1 << SYSTEM_PAGE),
+      home: 0,
+      returnMinutes: 2,
+      smart: false,
+      attention: false,
+      assistant: false,
+      forecast: false,
+      sensors: SENSOR_META.map(defaultSensor),
+      infraModes: [1, 2, 2, 2],
+      intelModes: [1, 1, 2],
+      followPm25: false,
+      followCo2: false,
+      predEnabled: true,
+      predHorizonIdx: 1,
+      notifyPred: true,
+      notifyVent: false,
+      notifyAction: true,
+      ventGuidance: true,
+      rotationOn: false,
+      seconds: 60,
+    };
+  };
 
   function decodeSensors(hex) {
-    if (!/^[0-9a-f]{80}$/.test(hex ?? "")) return null;
+    if (!/^[0-9a-f]{80}([0-9a-f]{4})?$/.test(hex ?? "")) return null;
     const bytes = Uint8Array.from(hex.match(/../g), b => Number.parseInt(b, 16));
     const view = new DataView(bytes.buffer);
     const sensors = SENSOR_META.map((meta, i) => {
@@ -74,6 +94,9 @@
       return { conditional: Boolean(bytes[0] & (1 << i)), layout, target };
     });
     const l16 = view.getUint16(1, true);
+    const hasV5 = bytes.length >= 42;
+    const b40 = hasV5 ? bytes[40] : 0;
+    const b41 = hasV5 ? bytes[41] : 0;
     return {
       smart: Boolean(bytes[3] & 1),
       attention: Boolean(bytes[3] & 2),
@@ -81,6 +104,15 @@
       forecast: Boolean(bytes[3] & 8),
       sensors,
       infraModes: [(bytes[0] >> 6) & 3, (l16 >> 12) & 3, (l16 >> 14) & 3, (bytes[3] >> 4) & 3],
+      intelModes: hasV5 ? [b40 & 3, (b40 >> 2) & 3, (b40 >> 4) & 3] : [1, 1, 2],
+      followPm25: hasV5 && Boolean(b40 & 64),
+      followCo2: hasV5 && Boolean(b40 & 128),
+      predEnabled: !hasV5 || Boolean(b41 & 1),
+      predHorizonIdx: hasV5 ? Math.min(2, (b41 >> 1) & 3) : 1,
+      notifyPred: !hasV5 || Boolean(b41 & 8),
+      notifyVent: hasV5 && Boolean(b41 & 16),
+      notifyAction: !hasV5 || Boolean(b41 & 32),
+      ventGuidance: !hasV5 || Boolean(b41 & 64),
     };
   }
 
@@ -151,8 +183,9 @@
     return { ok: true, values: [low, high, hyst] };
   }
 
-  function encodeSensors(pagesDraft) {
-    const bytes = new Uint8Array(40);
+  function encodeSensors(pagesDraft, isV5) {
+    const useV5 = Boolean(isV5 || pagesDraft?.order?.length >= 17);
+    const bytes = new Uint8Array(useV5 ? 42 : 40);
     const view = new DataView(bytes.buffer);
     let layouts = 0;
     bytes[3] = Number(pagesDraft.smart) | (Number(pagesDraft.attention) << 1) |
@@ -169,6 +202,17 @@
     bytes[0] |= (pagesDraft.infraModes[0] & 3) << 6;
     layouts |= ((pagesDraft.infraModes[1] & 3) << 12) | ((pagesDraft.infraModes[2] & 3) << 14);
     view.setUint16(1, layouts, true);
+    if (useV5) {
+      const im = pagesDraft.intelModes || [1, 1, 2];
+      bytes[40] = (im[0] & 3) | ((im[1] & 3) << 2) | ((im[2] & 3) << 4) |
+        (pagesDraft.followPm25 ? 64 : 0) | (pagesDraft.followCo2 ? 128 : 0);
+      bytes[41] = (pagesDraft.predEnabled !== false ? 1 : 0) |
+        (((pagesDraft.predHorizonIdx ?? 1) & 3) << 1) |
+        (pagesDraft.notifyPred !== false ? 8 : 0) |
+        (pagesDraft.notifyVent ? 16 : 0) |
+        (pagesDraft.notifyAction !== false ? 32 : 0) |
+        (pagesDraft.ventGuidance !== false ? 64 : 0);
+    }
     return [...bytes].map(v => v.toString(16).padStart(2, "0")).join("");
   }
 
@@ -190,22 +234,24 @@
   }
 
   function computePresetResult(baseDraft, preset) {
-    const isV4 = baseDraft.order.length === 14;
+    const isV5 = baseDraft.order.length >= 17;
+    const isV4 = isV5 || baseDraft.order.length === 14;
     const sensorMask = 252;
     const infraMask = isV4 ? 15360 : 0;
+    const intelMask = isV5 ? 114688 : 0;
     const smart = preset === "smart";
     const alerts = preset === "alerts";
     const infraPreset = preset === "infrastructure";
     const fixed = {
-      all: isV4 ? 16383 : 1023,
+      all: (1 << baseDraft.order.length) - 1,
       core: 1023,
       essentials: 491,
       compact: 299,
       minimal: 259,
       infrastructure: isV4 ? (1 | infraMask | (1 << SYSTEM_PAGE)) : 259,
     };
-    const visible = smart ? ((baseDraft.visible & ~sensorMask) | sensorMask | (1 << SYSTEM_PAGE))
-      : alerts ? ((1 << 1) | infraMask | (1 << SYSTEM_PAGE)) : (fixed[preset] ?? 1023);
+    const visible = smart ? ((baseDraft.visible & ~sensorMask) | sensorMask | intelMask | (1 << SYSTEM_PAGE))
+      : alerts ? ((1 << 1) | infraMask | intelMask | (1 << SYSTEM_PAGE)) : (fixed[preset] ?? 1023);
     let home = baseDraft.home;
     let fallbackReason = null;
     if (!(visible & (1 << home))) {
@@ -214,6 +260,7 @@
       home = nextHome;
     }
     const infraModes = alerts ? [2, 2, 2, 2] : infraPreset ? [3, 0, 0, 0] : [1, 2, 2, 2];
+    const intelModes = alerts ? [1, 1, 1] : [1, 1, 2];
     const sensors = baseDraft.sensors.map((sensor, i) => {
       if (!smart) return { ...sensor, conditional: false };
       let nextTarget = [...sensor.target];
@@ -232,6 +279,8 @@
         assistant: alerts || (smart && baseDraft.assistant),
         forecast: smart && baseDraft.forecast,
         infraModes,
+        intelModes,
+        ...(baseDraft.order.includes(17) ? { productivityMode: visible & (1 << 17) ? 3 : 4 } : {}),
         sensors,
       },
     };
@@ -239,13 +288,14 @@
 
   function detectPreset(d) {
     const candidates = ["all", "core", "essentials", "compact", "minimal", "smart", "alerts"];
-    if (d.order.length === 14) candidates.push("infrastructure");
+    if (d.order.length >= 14) candidates.push("infrastructure");
     for (const name of candidates) {
       const sim = computePresetResult(d, name).draft;
       const sameSensors = sim.sensors.every((s, i) => s.conditional === d.sensors[i].conditional);
       const sameInfra = sim.infraModes.every((m, i) => m === d.infraModes[i]);
+      const sameIntel = d.order.length < 17 || sim.intelModes.every((m, i) => m === (d.intelModes || [1, 1, 2])[i]);
       if (sim.visible === d.visible && sim.smart === d.smart && sim.assistant === d.assistant &&
-          sim.forecast === d.forecast && sameSensors && sameInfra) {
+          sim.forecast === d.forecast && sameSensors && sameInfra && sameIntel) {
         return name;
       }
     }
@@ -258,8 +308,10 @@
     if (!ctx.liveSmartPages) {
       return { shown: inDraft, tone: inDraft ? "ok" : "", badge: inDraft ? "Visible" : "Hidden", reason: inDraft ? "Always shown" : "Hidden in draft" };
     }
-    const idx = page >= 2 && page <= 7 ? page - 2 : (page >= 10 && page <= 13 ? 6 + (page - 10) : -1);
+    const idx = page >= 2 && page <= 7 ? page - 2 : (page >= 10 && page <= 13 ? 6 + (page - 10) : (page >= 14 && page <= 16 ? 10 + (page - 14) : -1));
     const onDeviceEff = Boolean(ctx.effectivePages & bit);
+    const isDismissed = Number.isInteger(ctx.dismissedMask) && Boolean(ctx.dismissedMask & bit);
+    const isSnoozed = Number.isInteger(ctx.snoozedMask) && Boolean(ctx.snoozedMask & bit);
     const code = idx >= 0 ? ctx.deviceReasons[idx] : null;
     if (!inDraft) return { shown: false, tone: "", badge: "Hidden (draft)", reason: "Hidden by configuration" };
     if (ctx.isPagesDirty()) {
@@ -268,6 +320,22 @@
         tone: onDeviceEff ? "info" : "warn",
         badge: onDeviceEff ? "Device: Shown" : "Device: Skipped",
         reason: (code && REASON_TEXT[code]) ? `${REASON_TEXT[code]} · Unsaved draft` : "Apply changes to evaluate on device",
+      };
+    }
+    if (isDismissed && !onDeviceEff) {
+      return {
+        shown: false,
+        tone: "warn",
+        badge: "Dismissed",
+        reason: "Hidden from OLED swipe & rotation; use Show on device (30 s) or Restore",
+      };
+    }
+    if (isSnoozed && !onDeviceEff) {
+      return {
+        shown: false,
+        tone: "info",
+        badge: "Snoozed (5m)",
+        reason: "Hidden from OLED swipe & rotation until snooze expires; Show on device inspects",
       };
     }
     return {
@@ -291,12 +359,567 @@
     return { ok: true, text: `Effective visibility: Shown outside ${lo}–${hi} ${meta.unit}; hidden when inside ${lo + hy}–${hi - hy} ${meta.unit}.` };
   }
 
+  function regionalTarget(ctx, index) {
+    const light = ctx.auth.lighting;
+    if (!ctx.regionalPm || !light) return null;
+    const flag = index === 1 ? 1 : index === 2 ? 2 : 0;
+    return light.regional & flag ? ctx.regionalPm.targets[light.scale * 2 + index - 1] : null;
+  }
+
+  function assistantPmTarget(ctx) {
+    const light = ctx.auth.lighting;
+    return ctx.regionalPm && (light?.regional & 4)
+      ? ctx.regionalPm.targets[light.scale * 2]
+      : ctx.draft.settings.pm25_thresh;
+  }
+
+  const clockFooters = ["Stored layout", "PM1.0", "PM2.5", "PM10", "Environmental status",
+    "USB or battery power", "Next cached reminder", "Active focus or timer", "Hide footer"];
+  const widgetLayouts = ["Single metric", "Stacked rows", "Columns", "Three rows", "Summary grid", "Hero and details"];
+  const widgetCapacity = [1, 2, 2, 3, 4, 3];
+  const widgetLabels = ["Time","Date","PM1.0","PM2.5","PM10","CO2","Temperature","Humidity","Air status",
+    "Ventilation","Power","Battery","Focus / timer","Stopwatch","Reminder","Outdoor temp","Outdoor AQI",
+    "Downloads","Progress","NAS used","Backup","Network","Routers","Device","CO2 6h","PM2.5 6h","CO2 6h avg","PM2.5 6h avg"];
+  const paletteKeys = ["Good","Moderate","Poor","Critical","Focus","Break","Timer completion","Reminder","General notification","Idle"];
+  const colours = ["00ff00","ffff00","ff6600","ff0000","539bff","00a884","ffad40","ffc266","0099d9","202020"];
+  const ledSources = ["Original automatic","Environmental status","PM1.0 personal target","PM2.5","PM10","CO2","Temperature","Humidity","Focus or break","Timer"];
+  const ledEffects = ["Static","Gentle pulse","Three slow blinks","Timer progress"];
+  const ruleMetrics = ["CO2 (ppm)","PM1.0","PM2.5","PM10","Temperature (C)","Humidity (%)","Focus session active","Timer or reminder needs attention"];
+  const ruleRanges = [[400,5000],[1,1000],[1,1000],[1,1000],[-10,50],[5,95],[1,1],[1,1]];
+  const ruleActions = ["Show notification","Flash LED colour","Wake OLED","Show page","Activate room profile"];
+  const ruleTemplates = [["CO2 high",{metric:0,compare:0,threshold:1200,hysteresis:100,duration:300,wstart:0,wend:0,cooldown:1800,action:0,param:1}],
+    ["PM2.5 high",{metric:2,compare:0,threshold:35,hysteresis:5,duration:120,wstart:0,wend:0,cooldown:3600,action:1,param:3}],
+    ["Air too dry",{metric:5,compare:1,threshold:30,hysteresis:3,duration:900,wstart:0,wend:0,cooldown:7200,action:0,param:2}],
+    ["Room too warm",{metric:4,compare:0,threshold:28,hysteresis:1,duration:600,wstart:0,wend:0,cooldown:3600,action:3,param:4}],
+    ["Timer needs attention",{metric:7,compare:0,threshold:1,hysteresis:0,duration:0,wstart:0,wend:0,cooldown:60,action:2,param:0}]];
+  const ruleInt = (v,lo,hi) => Number.isInteger(v) && v >= lo && v <= hi;
+  const ruleValid = o => typeof o.enabled === "boolean" && ruleInt(o.metric,0,7) && ruleInt(o.compare,0,1) &&
+    Number.isFinite(o.threshold) && o.threshold >= ruleRanges[o.metric][0] && o.threshold <= ruleRanges[o.metric][1] &&
+    Number.isFinite(o.hysteresis) && o.hysteresis >= 0 && o.hysteresis <= 2500 &&
+    (o.metric >= 6 || o.hysteresis <= Math.abs(o.threshold) * 0.5 + 1) &&
+    ruleInt(o.duration,0,3600) && ruleInt(o.wstart,0,1439) && ruleInt(o.wend,0,1439) && ruleInt(o.cooldown,60,86400) &&
+    ruleInt(o.action,0,4) && ruleInt(o.param,0,17) && (o.action === 0 ? o.param <= 7 : o.action === 1 ? o.param <= 9 : o.action === 3 ? true : o.action === 4 ? o.param >= 1 && o.param <= 8 : o.param === 0);
+  // Pure dry-run: evaluates a rule against a hypothetical reading without touching the device.
+  function ruleDryRun(o, value, heldSeconds, inWindow = true) {
+    if (!o.enabled) return "Rule is disabled; nothing would run.";
+    const hit = o.compare === 0 ? value >= o.threshold : value <= o.threshold;
+    if (!hit) return "Condition is not met; nothing would run.";
+    if (!inWindow) return "Outside the time window; nothing would run.";
+    if (heldSeconds < o.duration) return `Waiting: needs ${o.duration - heldSeconds} more seconds.`;
+    return `Would run "${ruleActions[o.action]}" once, then wait ${o.cooldown} s and clear only after crossing back by ${o.hysteresis}.`;
+  }
+  const tapActions = ["Dismiss page","Page details / action","Snooze page (5 min)","Next page (falls back to default)","Previous page (falls back to default)"];
+  const profileFields = [["co2",800,1400,50,"CO₂ advisory (ppm)"],["pm25",15,50,5,"PM2.5 advisory (µg/m³)"],["brightness",1,6,1,"Display brightness"],["home",0,17,1,"Home page ID"],["rotate",0,1,1,"Automatic rotation"],["effect",0,3,1,"LED effect"],["focus_rgb",0,16777215,1,"Focus LED colour (RGB integer)"],["focus_colour",0,1,1,"Use focus colour"],["start",0,1439,1,"Quiet hours start (minute of day)"],["end",0,1439,1,"Quiet hours end (minute of day)"],["quiet",0,1,1,"Quiet notifications at night"],["notify",0,1,1,"Wake for notifications"],["productivity",0,4,1,"Productivity page mode"],["automation",0,1,1,"Run automation rules"]];
+  const profileTemplates = {
+    Work:{brightness:4,rotate:1}, Sleep:{brightness:1,quiet:1,notify:0},
+    Away:{notify:0,rotate:0}, Relax:{brightness:2,effect:0}, Focus:{productivity:1,focus_colour:1}, Custom:{}
+  };
+  const encodeProfile = settings => profileFields.map(([key]) => settings[key] ?? "-").join(",");
+  function validProfile(o) {
+    if (typeof o.name !== "string" || o.name.length > 20 || /[^ -~]/.test(o.name) || (o.name && !o.name.trim()) ||
+        typeof o.values !== "string") return false;
+    const parts = o.values.split(",");
+    return parts.length === profileFields.length && parts.every((v,i) => {
+      const [,lo,hi,step] = profileFields[i];
+      return v === "-" || (o.name && /^(0|[1-9][0-9]{0,7})$/.test(v) && +v >= lo && +v <= hi && (+v-lo)%step === 0);
+    });
+  }
+  const customTypes = {
+    touch:{maxKey:0,fields:["left","centre","right"],valid:o=>[o.left,o.centre,o.right].every(v=>ruleInt(v,0,4)),
+      describe:o=>[o.left,o.centre,o.right].map(i=>tapActions[i]).join(" / ")},
+    profile:{minKey:1,maxKey:8,fields:["name","values"],valid:validProfile,describe:o=>o.name || "Empty slot"},
+    rule:{minKey:1,maxKey:8,fields:["enabled","metric","compare","threshold","hysteresis","duration","wstart","wend","cooldown","action","param"],
+      valid:ruleValid,
+      describe:o=>`${o.enabled?"on":"off"}: ${ruleMetrics[o.metric]} ${o.compare?"<=":">="} ${o.threshold} for ${o.duration} s, ${ruleActions[o.action]}`},
+    led_effect:{maxKey:0,fields:["source","effect","period","quiet_pct"],
+      valid:o=>Number.isInteger(o.source) && o.source>=0 && o.source<10 && Number.isInteger(o.effect) && o.effect>=0 && o.effect<4 &&
+        Number.isInteger(o.period) && o.period>=2 && o.period<=10 && Number.isInteger(o.quiet_pct) && o.quiet_pct>=0 && o.quiet_pct<=100,
+      describe:o=>`${ledSources[o.source]}, ${ledEffects[o.effect]}, ${o.period} s, quiet ${o.quiet_pct}%`},
+    palette: {maxKey:9, fields:["rgb","enabled"],
+      valid: o => Number.isInteger(o.rgb) && o.rgb >= 0 && o.rgb <= 0xffffff && typeof o.enabled === "boolean",
+      describe: o => `#${o.rgb.toString(16).padStart(6,"0")}, ${o.enabled ? "enabled" : "original"}`},
+    layout: {
+      minKey: 18, maxKey: 19, fields: ["name","layout","widgets","before","visible","rotate","home"],
+      describe: o => `${o.name || "Empty"} · ${widgetLayouts[o.layout]} · ${o.widgets || "empty"} · before ${PAGE_NAMES[o.before]} · ${o.visible ? "enabled" : "hidden"}${o.rotate ? " · rotates" : ""}${o.home ? " · Home" : ""}`,
+      valid: o => typeof o.name === "string" && o.name.length <= 20 && !/[^ -~]/.test(o.name) &&
+        (!o.name.length || o.name.trim().length > 0) && Number.isInteger(o.layout) && o.layout >= 0 && o.layout < 6 &&
+        typeof o.widgets === "string" && !/[^a-z01]/.test(o.widgets) && o.widgets.length <= widgetCapacity[o.layout] &&
+        Number.isInteger(o.before) && o.before >= 0 && o.before < 18 &&
+        [o.visible,o.rotate,o.home].every(v => typeof v === "boolean") &&
+        (o.visible ? o.name.length > 0 && o.widgets.length > 0 : !o.rotate && !o.home) &&
+        (o.name.length > 0 || (!o.widgets && o.layout === 0 && o.before === 8)),
+    },
+    clock: {
+      maxKey: 0, fields: ["footer", "show_time"],
+      valid: value => Number.isInteger(value.footer) && value.footer >= 0 && value.footer < clockFooters.length &&
+        typeof value.show_time === "boolean",
+      describe: object => `${clockFooters[object.footer]}, time ${object.show_time ? "shown" : "hidden"}`,
+    },
+    dwell: {
+      describe: object => `${object.seconds || "global"} dwell, pin ${object.pinned ? "on" : "off"}`,
+      maxKey: 19,
+      fields: ["seconds", "pinned"],
+      valid: value => Number.isInteger(value.seconds) &&
+        (value.seconds === 0 || (value.seconds >= 15 && value.seconds <= 300)) &&
+        typeof value.pinned === "boolean",
+    },
+  };
+
+  function customObject(kind, key, value) {
+    const type = Object.hasOwn(customTypes, kind) && customTypes[kind];
+    if (!type || !Number.isInteger(key) || key < (type.minKey || 0) || key > type.maxKey ||
+        !value || !type.valid(value)) throw new Error("Invalid customization fields");
+    return {schema: 1, kind, key, ...Object.fromEntries(type.fields.map(field => [field, value[field]]))};
+  }
+
+  function importCustom(text, kind, key) {
+    if (typeof text !== "string" || new TextEncoder().encode(text).length > 512)
+      throw new Error("Configuration exceeds 512 bytes");
+    const data = JSON.parse(text);
+    if (data?.schema !== 1 || data.kind !== kind || data.key !== key)
+      throw new Error("Schema, object type or page ID differs");
+    const object = customObject(kind, key, data);
+    if (Object.keys(data).some(field => !Object.hasOwn(object, field)))
+      throw new Error("Unsupported configuration field");
+    return object;
+  }
+
+  const customEditors = new Map();
+  function parsePresetBundle(text) {
+    if (typeof text !== "string" || new TextEncoder().encode(text).length > 12288)
+      throw new Error("Bundle exceeds 12288 bytes");
+    const bundle = JSON.parse(text);
+    if (bundle?.config_schema_version !== 1 || Object.keys(bundle).length !== 2 ||
+        !Array.isArray(bundle.objects) || bundle.objects.length > 51)
+      throw new Error("Unsupported preset bundle");
+    const seen = new Set();
+    return bundle.objects.map(entry => {
+      const object = importCustom(JSON.stringify(entry), entry?.kind, entry?.key);
+      const id = object.kind + "/" + object.key;
+      if (seen.has(id)) throw new Error("Repeated object ID");
+      seen.add(id);
+      return object;
+    });
+  }
+
+  function bindPresetTransfer() {
+    const json = document.querySelector("#page-transfer-json");
+    const choices = document.querySelector("#page-transfer-choices");
+    const feedback = document.querySelector("#page-transfer-feedback");
+    const stage = document.querySelector("#page-transfer-stage");
+    const clear = () => { choices.replaceChildren(); stage.disabled = true; };
+    json.oninput = () => { clear(); feedback.textContent = ""; };
+    document.querySelector("#page-transfer-export").onclick = async event => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      const initial = json.value;
+      try {
+        const response = await fetch("/api/v1/customization", {cache: "no-store", signal: AbortSignal.timeout(5000)});
+        if (!response.ok) throw new Error("Router preset library unavailable");
+        const data = await response.json();
+        if (data.schema !== 1) throw new Error("Unsupported library version");
+        const bundle = JSON.stringify({config_schema_version: 1, objects: data.objects});
+        const objects = parsePresetBundle(bundle);
+        if (json.value !== initial) throw new Error("JSON changed during export. Your edits were kept.");
+        json.value = bundle;
+        clear();
+        feedback.textContent = `Exported ${objects.length} saved Router presets.`;
+      } catch (e) { feedback.textContent = e.message; }
+      finally { button.disabled = false; }
+    };
+    document.querySelector("#page-transfer-preview").onclick = () => {
+      clear();
+      try {
+        const changes = [];
+
+        for (const object of parsePresetBundle(json.value)) {
+          const editor = customEditors.get(object.kind + "/" + object.key);
+          const describe = customTypes[object.kind].describe;
+          if (!editor) throw new Error("Page editor unavailable");
+          const before = editor.draft();
+          if (JSON.stringify(before) === JSON.stringify(object)) continue;
+          const box = document.createElement("input");
+          box.type = "checkbox";
+          box.checked = true;
+          const label = document.createElement("label");
+          const name = object.kind === "touch" ? "Page tap mappings" : object.kind === "profile" ? "Room profile "+object.key : object.kind === "rule" ? "Automation rule " + object.key : object.kind === "led_effect" ? "Automatic LED behaviour" : object.kind === "palette" ? paletteKeys[object.key] + " LED" :
+            PAGE_NAMES[object.key] || "Custom page " + (object.key - 17);
+          label.append(box, `${name}: ${describe(before)} → ${describe(object)}`);
+          changes.push({box, label, editor, object, before});
+        }
+        choices.replaceChildren(...changes.map(change => change.label));
+        const selected = () => changes.filter(change => change.box.checked);
+        choices.onchange = () => { stage.disabled = selected().length === 0; };
+        choices.onchange();
+        feedback.textContent = `${changes.length} page drafts differ.`;
+        stage.onclick = () => {
+          try {
+            const items = selected();
+            if (items.some(({editor}) => editor.busy()))
+              throw new Error("A page operation is in progress. Preview again after it finishes.");
+            if (items.some(({editor, before}) => JSON.stringify(editor.draft()) !== JSON.stringify(before)))
+              throw new Error("A page draft changed. Preview again.");
+            for (const item of items) item.editor.stage(item.object);
+            feedback.textContent = `Staged ${items.length} page drafts. Apply or save each reviewed page in its drawer.`;
+          } catch (e) { feedback.textContent = e.message; }
+          clear();
+        };
+      } catch (e) { feedback.textContent = e.message; }
+    };
+  }
+  function customEditor(kind, page, ctx) {
+    const id = kind + "/" + page;
+    const type = customTypes[kind];
+    if (customEditors.has(id)) {
+      const editor = customEditors.get(id);
+      editor.online(ctx.customOnline);
+      return editor.node;
+    }
+    const node = document.createElement("fieldset");
+    if (kind !== "layout") node.dataset.advanced = "";
+    const add = (tag, text, parent = node) => {
+      const el = document.createElement(tag);
+      if (text) el.textContent = text;
+      parent.append(el);
+      return el;
+    };
+    const clock = kind === "clock";
+    const layout = kind === "layout";
+    add("legend", kind === "touch" ? "Page tap mappings" : kind === "profile" ? `Room profile ${page}` : kind === "rule" ? `Automation rule ${page}` : kind === "led_effect" ? "Automatic LED behaviour" : kind === "palette" ? paletteKeys[page] : layout ? `Custom page ${page - 17}` : page >= 18 ? `Custom page ${page-17} rotation` : clock ? "Clock summary" : "Rotation override");
+    const inputs = add("fieldset");
+    const input = (tag, label) => add(tag, "", add("label", label, inputs));
+    let fields, load;
+    if (kind === "touch") {
+      const names = ["left","centre","right"];
+      const note = add("p", "Swipes always navigate between pages; taps never change pages.", inputs);
+      note.className = "context";
+      const selectors = names.map((key,i) => {
+        const el = input("select",key);
+        tapActions.slice(0, 3).forEach((label,j)=>el.add(new Option(label,j)));
+        el.value = i;
+        return el;
+      });
+      fields = () => Object.fromEntries(names.map((key,i)=>[key,Number(selectors[i].value)]));
+      load = o => names.forEach((key,i)=>{ const v = Number(o[key]); selectors[i].value = (v >= 0 && v <= 2) ? v : i; });
+      inputs.oninput = () => change();
+    } else if (kind === "profile") {
+      const name = input("input","Profile name"); name.maxLength = 20;
+      const template = input("select","Starting template");
+      Object.keys(profileTemplates).forEach(key => template.add(new Option(key,key)));
+      const controls = profileFields.map(([,lo,hi,step,label]) => {
+        const el = input("input",label); el.type = "number"; el.min = lo; el.max = hi; el.step = step;
+        el.placeholder = "Leave unchanged"; return el;
+      });
+      fields = () => ({name:name.value,values:controls.map(el => el.value || "-").join(",")});
+      load = item => { name.value = item.name; item.values.split(",").forEach((v,i) => controls[i].value = v === "-" ? "" : v); };
+      const action = (label, fn) => { const b = add("button",label,inputs); b.type = "button"; b.onclick = fn; };
+      action("Stage template",() => { load({name:template.value,values:encodeProfile(profileTemplates[template.value])}); change(); });
+      const source = input("select","Copy from slot");
+      for (let i=1;i<=8;i++) if (i !== page) source.add(new Option(String(i),String(i)));
+      action("Duplicate draft",() => { try { load(customEditors.get("profile/"+source.value).draft()); change(); }
+        catch(e) { status.textContent = e.message; } });
+      action("Stage deletion",() => { load({name:"",values:encodeProfile({})}); change(); });
+      inputs.oninput = () => change();
+    } else if (kind === "rule") {
+      const enabled = input("input","Rule enabled"); enabled.type = "checkbox";
+      const metric = input("select","When"), compare = input("select","Is");
+      ruleMetrics.forEach((label,i)=>metric.add(new Option(label,String(i))));
+      compare.add(new Option("At or above","0")); compare.add(new Option("At or below","1"));
+      const num = (label,min,max,value,step="any") => { const el = input("input",label); el.type="number"; el.min=String(min); el.max=String(max); el.step=String(step); el.value=String(value); return el; };
+      const threshold = num("Threshold",-10,5000,1200), hysteresis = num("Clear margin (hysteresis)",0,2500,100);
+      const duration = num("Must hold for (seconds)",0,3600,300,1), cooldown = num("Cooldown (seconds)",60,86400,1800,1);
+      const wstart = num("Window start (minute of day, equal values = always)",0,1439,0,1), wend = num("Window end (minute of day)",0,1439,0,1);
+      const action = input("select","Then"), param = num("Action option (template, colour or page number)",0,17,1,1);
+      ruleActions.forEach((label,i)=>action.add(new Option(label,String(i))));
+      const tpl = input("select","Starting template");
+      ruleTemplates.forEach(([label],i)=>tpl.add(new Option(label,String(i))));
+      const useTpl = add("button","Stage template",inputs); useTpl.type = "button";
+      const sample = num("Dry run: hypothetical reading",-10,5000,1500), held = num("Dry run: seconds condition has held",0,86400,600,1);
+      const dry = add("output","",inputs); dry.setAttribute("aria-live","polite");
+      const dryBtn = add("button","Preview (dry run, nothing is sent)",inputs); dryBtn.type = "button";
+      fields = () => ({enabled:enabled.checked,metric:Number(metric.value),compare:Number(compare.value),threshold:threshold.valueAsNumber,
+        hysteresis:hysteresis.valueAsNumber,duration:duration.valueAsNumber,wstart:wstart.valueAsNumber,wend:wend.valueAsNumber,
+        cooldown:cooldown.valueAsNumber,action:Number(action.value),param:param.valueAsNumber});
+      load = o => { enabled.checked=o.enabled; metric.value=String(o.metric); compare.value=String(o.compare); threshold.value=String(o.threshold);
+        hysteresis.value=String(o.hysteresis); duration.value=String(o.duration); wstart.value=String(o.wstart); wend.value=String(o.wend);
+        cooldown.value=String(o.cooldown); action.value=String(o.action); param.value=String(o.param); };
+      useTpl.onclick = () => { load({enabled:true,...ruleTemplates[Number(tpl.value)][1]}); change(); };
+      dryBtn.onclick = () => { try { const o = draft(); dry.textContent = ruleDryRun(o, sample.valueAsNumber, held.valueAsNumber); } catch (e) { dry.textContent = e.message; } };
+      inputs.oninput = () => change();
+    } else if (kind === "led_effect") {      const source = input("select","Colour source"), effect = input("select","Effect");
+      ledSources.forEach((label,i)=>source.add(new Option(label,String(i))));
+      ledEffects.forEach((label,i)=>effect.add(new Option(label,String(i))));
+      const period = input("input","Effect period (seconds)"), quiet = input("input","Night brightness (%)");
+      for (const [field,min,max,value] of [[period,2,10,4],[quiet,0,100,100]]) {
+        field.type="number"; field.min=String(min); field.max=String(max); field.value=String(value);
+      }
+      fields = () => ({source:Number(source.value),effect:Number(effect.value),period:period.valueAsNumber,quiet_pct:quiet.valueAsNumber});
+      load = o => { source.value=String(o.source); effect.value=String(o.effect); period.value=String(o.period); quiet.value=String(o.quiet_pct); };
+      inputs.oninput=()=>change();
+    } else if (kind === "palette") {
+      const colour = input("input","Event colour");
+      colour.type = "color";
+      colour.value = "#" + colours[page];
+      const enabled = input("input","Use custom colour");
+      enabled.type = "checkbox";
+      fields = () => ({rgb:parseInt(colour.value.slice(1),16),enabled:enabled.checked});
+      load = item => { colour.value = "#" + item.rgb.toString(16).padStart(6,"0"); enabled.checked = item.enabled; };
+      const reset = add("button","Stage original colour",inputs);
+      reset.type = "button";
+      reset.onclick = () => { load({rgb:parseInt(colours[page],16),enabled:false}); change(); };
+      inputs.oninput = () => change();
+    } else if (layout) {
+      const name = input("input", "Page name");
+      name.maxLength = 20;
+      const select = (label, names) => {
+        const el = input("select", label);
+        names.forEach((title, index) => el.add(new Option(title, String(index))));
+        return el;
+      };
+      const grid = select("Layout", widgetLayouts);
+      const before = select("Insert before", PAGE_NAMES.slice(0,18));
+      before.value = "8";
+      const cells = Array.from({length:4}, (_, i) => select(`Widget ${i + 1}`, ["Empty", ...widgetLabels]));
+      const toggle = label => {
+        const el = input("input", label);
+        el.type = "checkbox";
+        return el;
+      };
+      const visible = toggle("Include in navigation"), rotate = toggle("Include in rotation"), home = toggle("Make Home");
+      const templates = [["Minimal clock",0,"a"],["Environment overview",4,"fghd"],["Air quality dashboard",4,"cdef"],
+        ["Work desk",5,"afg"],["Focus dashboard",3,"mno"],["Weather clock",3,"apq"],
+        ["Infrastructure",4,"rtuv"],["Night clock",1,"al"]];
+      const template = select("Starting template", templates.map(t => t[0]));
+      const action = (label, callback) => {
+        const button = add("button", label, inputs);
+        button.type = "button";
+        button.onclick = callback;
+      };
+      const canvas = add("canvas","",inputs);
+      canvas.width = 160;
+      canvas.height = 128;
+      canvas.setAttribute("aria-label", "Custom page layout preview");
+      const credit = add("div","",inputs);
+      root.Cgdn1Views?.addCredit(credit, true);
+      const zoom = select("Preview scale", ["1×","2×","3×"]);
+      const dim = toggle("Dim preview");
+      const dataMode = select("Preview readings", ["Current", "Sample", "Unavailable"]);
+      const bounds = toggle("Show safe margin");
+      fields = () => ({
+        name:name.value, layout:Number(grid.value), before:Number(before.value), visible:visible.checked,
+        rotate:rotate.checked, home:home.checked, widgets:cells.slice(0,widgetCapacity[Number(grid.value)])
+          .filter(c => Number(c.value)).map(c => Number(c.value) <= 26 ? String.fromCharCode(96 + Number(c.value)) : String(Number(c.value) - 27)).join(""),
+      });
+      const preview = () => {
+        cells.forEach((c,i) => { c.parentElement.hidden = i >= widgetCapacity[Number(grid.value)]; });
+        canvas.style.width = (160 * (Number(zoom.value) + 1)) + "px";
+        canvas.style.maxWidth = "100%";
+        canvas.style.imageRendering = "pixelated";
+        // Credit only a draft that shows outdoor widgets (p: temperature, q: AQI).
+        credit.hidden = !/[pq]/.test(fields().widgets);
+        root.Cgdn1OledPreview?.renderWidgets(canvas, fields(), widgetLabels, dim.checked,
+          ctx.widgetPreviewContext(page), Number(dataMode.value), bounds.checked);
+      };
+      load = item => {
+        name.value = item.name; grid.value = String(item.layout); before.value = String(item.before);
+        cells.forEach((c,i) => { const s = item.widgets[i]; c.value = String(!s ? 0 : s >= "a" ? s.charCodeAt(0)-96 : 27+Number(s)); });
+        visible.checked = item.visible; rotate.checked = item.rotate; home.checked = item.home;
+        preview();
+      };
+      action("Use template", () => {
+        const [name,layout,widgets] = templates[Number(template.value)];
+        load({...fields(),name,layout,widgets,visible:true}); change();
+      });
+      // Template first; preview aids are for people who want them.
+      const useTemplate = inputs.lastElementChild;
+      inputs.prepend(template.parentElement, useTemplate);
+      for (const aid of [before, zoom, dim, dataMode, bounds]) aid.parentElement.dataset.advanced = "";
+      action("Copy other page into draft", () => {
+        const other = customEditors.get("layout/" + (page === 18 ? 19 : 18));
+        try { load({...other.draft(),home:false}); change(); }
+        catch (e) { status.textContent = e.message; }
+      });
+      action("Clear page draft", () => {
+        if (confirm("Clear this page draft? Apply it to remove the page from the device.")) {
+          load({name:"",layout:0,widgets:"",before:8,visible:false,rotate:false,home:false}); change();
+        }
+      });
+      inputs.oninput = event => {
+        if (event.target === visible && !visible.checked) rotate.checked = home.checked = false;
+        preview();
+        if (![zoom,dim,template,dataMode,bounds].includes(event.target)) change();
+      };
+      preview();
+    } else {
+      const field = clock ? input("select", "Summary footer") :
+        add("input", "", add("label", "Dwell in seconds (0 inherits, 15–300 overrides)"));
+      if (clock) {
+        clockFooters.forEach((name, index) => field.add(new Option(name, String(index))));
+      } else {
+        field.type = "number";
+        field.min = "0";
+        field.max = "300";
+        field.value = "0";
+      }
+      const flag = input("input", clock ? "Show time" : "Pin while viewing this page");
+      flag.type = "checkbox";
+      flag.checked = clock;
+      load = item => {
+        field.value = String(item[type.fields[0]]);
+        flag.checked = item[type.fields[1]];
+      };
+      fields = () => ({[type.fields[0]]: clock ? Number(field.value) : field.valueAsNumber, [type.fields[1]]: flag.checked});
+      inputs.oninput = () => change();
+    }
+    const button = label => {
+      const el = add("button", label);
+      el.type = "button";
+      return el;
+    };
+    const read = button("Read device");
+    const apply = button("Apply to device");
+    const activate = kind === "profile" ? button("Activate reviewed profile") : null;
+    if (activate) apply.textContent = "Store definition on device";
+    const transfer = add("textarea", "", add("label", kind === "profile" ? "Profile JSON" : kind === "rule" ? "Automation rule JSON" : kind === "palette" ? "Palette colour JSON" : layout ? "Widget page JSON" : clock ? "Clock summary JSON" : "Page rotation JSON"));
+    transfer.maxLength = 512;
+    const copy = button("Export draft");
+    const stage = button("Preview import");
+    const readSaved = button("Read Router preset");
+    const save = button("Save draft on Router");
+    const useSaved = button("Load saved values into draft");
+    let library = null, saved = null;
+    const status = add("output");
+    status.setAttribute("aria-live", "polite");
+    let baseline = null, busy = false, online = false, edited = false;
+    const draft = () => customObject(kind, page, fields());
+    const refresh = () => {
+      read.disabled = busy || !online;
+      apply.disabled = read.disabled || !baseline || !edited;
+      if (activate) activate.disabled = read.disabled || edited || !baseline?.name;
+      inputs.disabled = stage.disabled = busy;
+      readSaved.disabled = busy;
+      save.disabled = busy || library === null;
+      useSaved.disabled = busy || saved === null;
+    };
+    const change = () => { edited = true; refresh(); if (clock) ctx.updatePagesOledPreview(page); };
+    copy.onclick = () => {
+      try { transfer.value = JSON.stringify(draft()); }
+      catch (e) { status.textContent = e.message; }
+    };
+    stage.onclick = () => {
+      try {
+        const item = importCustom(transfer.value, kind, page);
+        load(item);
+        change();
+        status.textContent = "Imported into the draft. Review before applying.";
+      } catch (e) { status.textContent = e.message; }
+    };
+    const sync = async write => {
+      busy = true;
+      refresh();
+      try {
+        const object = write ? draft() : {schema: 1, kind, key: page};
+        const op = write ? "custom_set" : "custom_read";
+        const lease = write ? {revision: baseline.revision, boot: baseline.boot} : {};
+        const ack = await ctx.customCommand({op, ...object, ...lease});
+        if (ack.status === "blocked" && ack.reason === "conflict") {
+          baseline = null;
+          throw new Error("Device settings changed. Read the device to review its values alongside your draft.");
+        }
+        if (ack.status !== "applied" || ack.op !== op || ack.schema !== 1 || ack.key !== page ||
+            ack.kind !== kind || ack.storage !== "ram" ||
+            ![ack.boot, ack.revision].every(v => Number.isInteger(v) && v >= 0 && v <= 4294967295))
+          throw new Error("Device did not confirm these settings");
+        customObject(kind, page, ack);
+        baseline = ack;
+        if (write || !edited) {
+          load(ack);
+          edited = false;
+          if (clock) ctx.updatePagesOledPreview(page);
+        }
+        if (activate) {
+          const current = ack.current.split(",");
+          const review = ack.values.split(",").flatMap((v,i) => v === "-" ? [] : [profileFields[i][4]+" "+current[i]+" → "+v]);
+          status.textContent = "Last activated slot: "+(ack.active || "none")+". "+review.join("; ");
+        } else status.textContent = `Device: ${type.describe(ack)}. Resets on reboot.`;
+      } catch (e) { status.textContent = e.message; }
+      finally { busy = false; refresh(); }
+    };
+    const libraryRequest = async write => {
+      busy = true;
+      refresh();
+      try {
+        let options = {cache: "no-store", signal: AbortSignal.timeout(5000)};
+        if (write) {
+          const object = draft();
+          const session = await fetch("/api/v1/control/session", options);
+          if (!session.ok) throw new Error("Router controls unavailable");
+          const {csrf} = await session.json();
+          options = {...options, method: "POST", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({csrf, revision: library, object})};
+        }
+        const response = await fetch("/api/v1/customization", options);
+        if (response.status === 409) throw new Error("Preset library changed. Read it again before saving.");
+        if (!response.ok) throw new Error("Router preset library unavailable");
+        const data = await response.json();
+        if (data.schema !== 1 || !Number.isInteger(data.revision) || !Array.isArray(data.objects))
+          throw new Error("Unsupported preset library");
+        const item = data.objects.find(o => o.kind === kind && o.key === page);
+        saved = item ? customObject(kind, page, item) : null;
+        library = data.revision;
+        status.textContent = saved ? `Router preset: ${type.describe(saved)}.` : "No Router preset saved for this page.";
+      } catch (e) { library = saved = null; status.textContent = e.message; }
+      finally { busy = false; refresh(); }
+    };
+    if (activate) activate.onclick = async () => {
+      busy = true; refresh();
+      try {
+        const ack = await ctx.customCommand({op:"profile_apply",key:page,boot:baseline.boot,revision:baseline.revision,expected:baseline.current});
+        baseline = null;
+        if (ack.op !== "profile_apply" || ack.key !== page || !["applied","partial"].includes(ack.status))
+          throw new Error("Activation unconfirmed: "+(ack.reason || ack.status)+". Read device to review again.");
+        const failed = profileFields.filter((_,i) => ack.failed & (1 << i)).map(f => f[4]);
+        status.textContent = "Active slot "+ack.active+". Receipt "+ack.id+(failed.length ? ". Unapplied: "+failed.join(", ") : ". All owned fields applied.");
+      } catch(e) { baseline = null; status.textContent = e.message; }
+      finally { busy = false; refresh(); }
+    };
+    readSaved.onclick = () => libraryRequest(false);
+    save.onclick = () => libraryRequest(true);
+    useSaved.onclick = () => {
+      load(saved);
+      change();
+      status.textContent = "Router preset loaded into the draft.";
+    };
+    read.onclick = () => sync(false);
+    apply.onclick = () => sync(true);
+    const editor = {node, draft, busy: () => busy, stage(item) {
+      load(item);
+      change();
+    }, online(value) { online = value; refresh(); }};
+    editor.online(ctx.customOnline);
+    customEditors.set(id, editor);
+    return node;
+  }
+
   function renderPageDrawer(page, ctx) {
     const drawer = document.createElement("div");
     drawer.className = "pm-drawer";
     drawer.hidden = !ctx.expandedPages.has(page);
     const smartSensor = (ctx.fixturePages || ctx.liveSmartPages) && page >= 2 && page <= 7;
     const infraPage = page >= 10 && page <= 13;
+    const intelPage = page >= 14 && page <= 16;
+
+    if (intelPage) {
+      const notes = [
+        "Environmental Outlook: summarizes sensor rates and bounded threshold predictions. Warnings appear only when a trend is steady.",
+        "Ventilation Guidance: compares indoor CO₂/PM2.5 with modeled outdoor PM2.5 and outdoor forecast trends.",
+        "Action Progress: tracks indoor delta and outcome in RAM while an action is active or recently finished.",
+      ];
+      const note = document.createElement("p");
+      note.className = "context";
+      note.textContent = notes[page - 14];
+      drawer.append(note);
+    }
 
     if (page === ctx.draft.pages.home) {
       const homeNote = document.createElement("p");
@@ -333,26 +956,38 @@
       grid.append(layoutWrap);
 
       const explain = document.createElement("p");
+      const recommended = regionalTarget(ctx, i);
       const updateExplain = () => {
         const res = formatSensorExplanation(sensor, i);
-        explain.className = res.ok ? "context" : "banner banner-danger";
-        explain.textContent = res.text;
+        const needsSetup = i === 0 && sensor.target[1] === "" && sensor.target[2] === "";
+        explain.className = res.ok || needsSetup ? "context" : "banner banner-danger";
+        explain.textContent = needsSetup
+          ? "Choose personal Show above and Hide below levels. These values only control when this page appears."
+          : recommended != null ? `Regional display target · Show above ${recommended} ${meta.unit}. Your custom target is saved separately.` : res.text;
       };
 
       if (sensor.conditional) {
+        if (i !== 0) grid.dataset.advanced = "";
+        const linkedFollow = Boolean(ctx.supportsV5Firmware && ((i === 1 && ctx.draft.pages.followPm25) || (i === 3 && ctx.draft.pages.followCo2)));
+        const advVal = i === 1 ? (assistantPmTarget(ctx) || 25) : (ctx.draft.settings.co2_thresh || 1000);
         if (i < 4) {
           const showWrap = document.createElement("label");
           showWrap.textContent = `Show above (${meta.unit})`;
           const showIn = document.createElement("input");
           showIn.type = "number"; showIn.step = String(meta.step); showIn.min = "1"; showIn.max = String(meta.max);
-          showIn.value = sensor.target[1];
+          showIn.value = recommended != null ? String(recommended) : linkedFollow ? String(advVal) : sensor.target[1];
+          showIn.disabled = linkedFollow || recommended != null;
           showIn.id = `page-show-above-${page}`;
 
           const hideWrap = document.createElement("label");
           hideWrap.textContent = `Hide below (${meta.unit})`;
           const hideIn = document.createElement("input");
           hideIn.type = "number"; hideIn.step = String(meta.step); hideIn.min = "1"; hideIn.max = String(meta.max);
-          hideIn.value = sensor.target[1] !== "" && sensor.target[2] !== "" ? String(Number(sensor.target[1]) - Number(sensor.target[2])) : "";
+          const linkedHyst = i === 1 ? Math.min(5, Math.max(1, Math.ceil(advVal / 2) - 1)) : 100;
+          hideIn.value = recommended != null ? String(recommended - ctx.regionalPm.buffers[i - 1]) : linkedFollow
+            ? String(advVal - linkedHyst)
+            : (sensor.target[1] !== "" && sensor.target[2] !== "" ? String(Number(sensor.target[1]) - Number(sensor.target[2])) : "");
+          hideIn.disabled = linkedFollow || recommended != null;
           hideIn.id = `page-hide-below-${page}`;
 
           const sync = () => {
@@ -397,26 +1032,74 @@
         drawer.append(explain);
         const tActions = document.createElement("div");
         tActions.className = "btn-row";
-        if (meta.recommended) {
+        if (i !== 0) tActions.dataset.advanced = "";
+        if (i === 0) {
+          const pm25 = ctx.draft.pages.sensors[1];
+          const upper = regionalTarget(ctx, 1) ?? (ctx.draft.pages.followPm25 ? Number(assistantPmTarget(ctx)) : Number(pm25.target[1]));
+          if (Number.isInteger(upper) && upper >= 3) {
+            const copy = document.createElement("button");
+            copy.type = "button";
+            copy.className = "btn-secondary btn-sm";
+            copy.textContent = `Use PM2.5's ${upper} ${meta.unit} number`;
+            copy.onclick = () => {
+              sensor.target = ["0", String(upper), String(Math.min(5, Math.ceil(upper / 2) - 1))];
+              renderPageDraft(ctx);
+            };
+            tActions.append(copy);
+          }
+          const personal = document.createElement("p");
+          personal.className = "context";
+          personal.textContent = "PM1.0 has no regional target here. Set a personal display preference, or choose Always show or Hidden.";
+          drawer.append(personal);
+        }
+        if (meta.recommended && recommended == null) {
           const recBtn = document.createElement("button");
           recBtn.type = "button";
           recBtn.className = "btn-secondary btn-sm";
           recBtn.textContent = "Restore recommended";
-          recBtn.onclick = () => { sensor.target = [...meta.recommended]; renderPageDraft(ctx); };
-          tActions.append(recBtn);
-        }
-        if (i === 1 || i === 3) {
-          const followBtn = document.createElement("button");
-          followBtn.type = "button";
-          followBtn.className = "btn-secondary btn-sm";
-          const advVal = i === 1 ? (ctx.draft.settings.pm25_thresh || 25) : (ctx.draft.settings.co2_thresh || 1000);
-          followBtn.textContent = `Follow Air Assistant (${advVal} ${meta.unit})`;
-          followBtn.onclick = () => {
-            const hyst = i === 1 ? Math.min(5, Math.max(1, Math.ceil(advVal / 2) - 1)) : 100;
-            sensor.target = ["0", String(advVal), String(hyst)];
+          recBtn.onclick = () => {
+            if (ctx.regionalPm && [1, 2].includes(i)) {
+              const threshold = ctx.regionalPm.targets[ctx.auth.lighting.scale * 2 + i - 1];
+              sensor.target = ["0", String(threshold), String(ctx.regionalPm.buffers[i - 1])];
+            } else sensor.target = [...meta.recommended];
             renderPageDraft(ctx);
           };
-          tActions.append(followBtn);
+          tActions.append(recBtn);
+        }
+        if (recommended == null && (i === 1 || i === 3)) {
+          const advVal = i === 1 ? (assistantPmTarget(ctx) || 25) : (ctx.draft.settings.co2_thresh || 1000);
+          if (ctx.supportsV5Firmware) {
+            const followLbl = document.createElement("label");
+            followLbl.className = "inline-check";
+            const followCb = document.createElement("input");
+            followCb.type = "checkbox";
+            followCb.id = `sensor-follow-${i}`;
+            followCb.checked = i === 1 ? Boolean(ctx.draft.pages.followPm25) : Boolean(ctx.draft.pages.followCo2);
+            followCb.onchange = () => {
+              if (i === 1) ctx.draft.pages.followPm25 = followCb.checked;
+              else ctx.draft.pages.followCo2 = followCb.checked;
+              renderPageDraft(ctx, followCb.id);
+            };
+            followLbl.append(followCb, `Follow Air Assistant dynamically (${advVal} ${meta.unit})`);
+            tActions.append(followLbl);
+          } else {
+            const followBtn = document.createElement("button");
+            followBtn.type = "button";
+            followBtn.className = "btn-secondary btn-sm";
+            followBtn.textContent = `Follow Air Assistant (${advVal} ${meta.unit})`;
+            followBtn.onclick = () => {
+              const hyst = i === 1 ? Math.min(5, Math.max(1, Math.ceil(advVal / 2) - 1)) : 100;
+              sensor.target = ["0", String(advVal), String(hyst)];
+              renderPageDraft(ctx);
+            };
+            tActions.append(followBtn);
+          }
+        }
+        if (ctx.regionalPm && [1, 2].includes(i)) {
+          const sources = document.createElement("a");
+          sources.href = "#lighting";
+          sources.textContent = recommended == null ? "Use a linked regional target in Lighting" : "Change regional target source in Lighting";
+          tActions.append(sources);
         }
         if (tActions.children.length) drawer.append(tActions);
       }
@@ -481,6 +1164,37 @@
         ? "Downloads can stay visible always, only while torrents are active/queued, only on errors, or hidden."
         : "NAS, Router Backups, and Network appear when visible or when attention/faults occur.";
       drawer.append(note);
+    }
+
+    if (ctx.draft.appearance && typeof ctx.draft.appearance.overrides === "string") {
+      const ovWrap = document.createElement("div");
+      ovWrap.className = "form-grid";
+      const ovLbl = document.createElement("label");
+      ovLbl.textContent = "Typography override";
+      const ovSel = document.createElement("select");
+      ovSel.id = `page-typo-override-${page}`;
+      [
+        ["0", "Inherit global appearance"],
+        ["1", "Original (Legacy)"],
+        ["2", "Modern (Inter)"],
+        ["3", "High Readability (Atkinson)"],
+        ["4", "Technical (IBM Plex Mono)"],
+      ].forEach(([val, txt]) => ovSel.add(new Option(txt, val)));
+      ovSel.value = ctx.draft.appearance.overrides[page] || "0";
+      ovSel.onchange = () => {
+        const chars = ctx.draft.appearance.overrides.split("");
+        chars[page] = ovSel.value;
+        ctx.draft.appearance.overrides = chars.join("");
+        ctx.updatePagesOledPreview(page);
+      };
+      ovLbl.append(ovSel);
+      ovWrap.append(ovLbl);
+      drawer.append(ovWrap);
+    }
+
+    for (const kind of page === 0 && ctx.clockSummarySupported ? ["dwell", "clock"] : ["dwell"]) {
+      if (ctx.customOnline || customEditors.has(kind + "/" + page))
+        drawer.append(customEditor(kind, page, ctx));
     }
 
     const footer = document.createElement("div");
@@ -559,7 +1273,12 @@
     const applyBtn = document.querySelector("#page-apply");
     const discardBtn = document.querySelector("#page-discard");
 
-    if (errors.length) {
+    const pm1 = ctx.draft.pages.sensors[0];
+    if (errors.length === 1 && errors[0].startsWith("PM1.0") && pm1.conditional && !hasUserTarget(pm1)) {
+      pill.textContent = "Set a personal target";
+      pill.dataset.tone = "warn";
+      saveState.textContent = "Enter both PM1.0 levels, or choose Always show or Hidden.";
+    } else if (errors.length) {
       pill.textContent = "Invalid input";
       pill.dataset.tone = "danger";
       saveState.textContent = errors[0];
@@ -577,12 +1296,82 @@
       saveState.textContent = ctx.liveControls ? (STORAGE_TEXT[ctx.auth.pages?.storage] || "Matches device") : "Matches local state";
     }
 
+    window.Cgdn1Shell?.setDirty(document.querySelector("#pages-action-bar"), dirty && Boolean(ctx.auth.pages));
     if (applyBtn) applyBtn.disabled = !ctx.liveControls || !dirty || errors.length > 0;
     if (discardBtn) discardBtn.disabled = !dirty || !ctx.auth.pages;
     document.querySelector("#pages-conflict").hidden = !ctx.conflict.pages;
   }
 
+  // One slot on screen at a time; the others keep their drafts while hidden.
+  function slotPicker(container, label, groups) {
+    let picker = container.querySelector(":scope > .slot-picker");
+    if (!picker) {
+      picker = document.createElement("label");
+      picker.className = "slot-picker";
+      const select = document.createElement("select");
+      groups.forEach((_, i) => select.add(new Option(`${label} ${i + 1}`, String(i))));
+      picker.append(label, select);
+    }
+    const select = picker.querySelector("select");
+    const show = () => groups.forEach((nodes, i) => nodes.forEach(node => { node.hidden = i !== Number(select.value); }));
+    select.onchange = show;
+    if (groups[0][0].parentElement !== container) container.append(picker, ...groups.flat());
+    show();
+  }
+
   function renderPageDraft(ctx, focusId) {
+    const lighting = document.querySelector("#palette-editor");
+    lighting.hidden = !(ctx.paletteSupported && ctx.customOnline);
+    if (!lighting.hidden) {
+      if (ctx.effectSupported) {
+        const node = customEditor("led_effect",0,ctx);
+        if (node.parentElement !== lighting) lighting.append(node);
+        node.hidden=false;
+      } else if (customEditors.has("led_effect/0")) customEditors.get("led_effect/0").node.hidden=true;
+      const select = lighting.querySelector("#palette-state");
+      if (!select.length) paletteKeys.forEach((label,i) => select.add(new Option(label,String(i))));
+      const display = () => {
+        for (let i=0;i<paletteKeys.length;i++) {
+          const node = customEditor("palette",i,ctx);
+          if (node.parentElement !== lighting) lighting.append(node);
+          node.hidden = i !== Number(select.value);
+        }
+      };
+      select.onchange = display;
+      display();
+      lighting.querySelector("#palette-stage").onclick = () => {
+        const preset = lighting.querySelector("#palette-preset").value;
+        const schemes = {
+          original:colours, standard:["00e400","ffff00","ff7e00","ff0000",...colours.slice(4)],
+          muted:["498261","a49d60","ad794e","a95053","667aa0","589080","aa8060","a08850","508590","384447"],
+          night:["10291a","332710","401d0a","520c0b","16182b","12291d","39250e","36240b","172024","080909"],
+          focus:["508465","947d42","a36845","b14742","4461a0","467850","ae7440","928042","42607a","202832"],
+        };
+        const editors = paletteKeys.map((_,i) => customEditors.get("palette/" + i));
+        const feedback = lighting.querySelector("#palette-feedback");
+        if (editors.some(editor => editor.busy())) { feedback.textContent = "A colour operation is in progress."; return; }
+        editors.forEach((editor,i) => editor.stage({rgb:parseInt(schemes[preset][i],16),enabled:preset !== "original"}));
+        feedback.textContent = "Ten colours staged. Review each indication before saving or applying.";
+      };
+    }
+    const profiles = document.querySelector("#profile-editor");
+    if (profiles) {
+      profiles.hidden = !(ctx.profileSupported && ctx.customOnline);
+      if (!profiles.hidden) {
+        const taps = customEditor("touch",0,ctx);
+        if (taps.parentElement !== profiles) profiles.append(taps);
+        slotPicker(profiles, "Room profile", Array.from({length: 8}, (_, i) => [customEditor("profile",i + 1,ctx)]));
+      }
+    }
+    const rules = document.querySelector("#rule-editor");
+    if (rules) {
+      rules.hidden = !(ctx.ruleSupported && ctx.customOnline);
+      if (!rules.hidden) slotPicker(rules, "Rule", Array.from({length: 8}, (_, i) => [customEditor("rule",i + 1,ctx)]));
+    }
+    const designer = document.querySelector("#widget-designer");    designer.hidden = !(ctx.widgetSupported && ctx.customOnline);
+    if (!designer.hidden) slotPicker(designer, "Custom screen",
+      [18,19].map(id => [customEditor("layout",id,ctx), customEditor("dwell",id,ctx)]));
+    document.querySelector("#page-transfer").hidden = !ctx.customOnline;
     const smart = ctx.fixturePages || ctx.liveSmartPages;
     const pageList = document.querySelector("#page-order");
     const pageHome = document.querySelector("#page-home");
@@ -614,6 +1403,7 @@
       const visible = Boolean(ctx.draft.pages.visible & bit);
       const smartSensor = smart && page >= 2 && page <= 7;
       const infraPage = page >= 10 && page <= 13;
+      const intelPage = page >= 14 && page <= 16;
 
       const handle = document.createElement("span");
       handle.className = "page-drag-handle";
@@ -637,6 +1427,14 @@
           renderPageDraft(ctx);
         });
       }
+
+      const thumb = document.createElement("canvas");
+      thumb.className = "pm-thumb";
+      thumb.width = 160;
+      thumb.height = 128;
+      thumb.setAttribute("aria-hidden", "true");
+      thumb.onclick = () => ctx.updatePagesOledPreview(page);
+      ctx.drawThumbnail?.(thumb, page);
 
       const nameWrap = document.createElement("div");
       nameWrap.className = "pm-row-name";
@@ -682,8 +1480,40 @@
           else { ctx.draft.pages.visible |= bit; ctx.draft.pages.infraModes[idx] = m; }
           renderPageDraft(ctx, visSel.id);
         };
+      } else if (page === 17) {
+        INFRA_MODE_NAMES.forEach((name, i) => {
+          const option = new Option(name, String(i));
+          if (i === 4 && page === ctx.draft.pages.home) option.disabled = true;
+          visSel.add(option);
+        });
+        visSel.value = String(ctx.draft.pages.productivityMode ?? 3);
+        visSel.onchange = () => {
+          const mode = Number(visSel.value);
+          ctx.draft.pages.productivityMode = mode;
+          if (mode === 4) {
+            ctx.draft.pages.visible &= ~bit;
+            ctx.draft.pages.rotate &= ~bit;
+          } else ctx.draft.pages.visible |= bit;
+          renderPageDraft(ctx, visSel.id);
+        };
+      } else if (intelPage) {
+        const idx = page - 14;
+        const modes = ctx.draft.pages.intelModes || [1, 1, 2];
+        INTEL_MODE_NAMES[idx].forEach(([m, label]) => {
+          const opt = new Option(label, String(m));
+          if (m === 3 && page === ctx.draft.pages.home) opt.disabled = true;
+          visSel.add(opt);
+        });
+        visSel.value = visible ? String(modes[idx]) : "3";
+        visSel.onchange = () => {
+          const m = Number(visSel.value);
+          if (!ctx.draft.pages.intelModes) ctx.draft.pages.intelModes = [1, 1, 2];
+          if (m === 3) { ctx.draft.pages.visible &= ~bit; ctx.draft.pages.rotate &= ~bit; }
+          else { ctx.draft.pages.visible |= bit; ctx.draft.pages.intelModes[idx] = m; }
+          renderPageDraft(ctx, visSel.id);
+        };
       } else if (smartSensor) {
-        visSel.add(new Option("Always", "0"));
+        visSel.add(new Option("Always show", "0"));
         visSel.add(new Option("Outside target", "1"));
         const hideOpt = new Option("Hidden", "2");
         hideOpt.disabled = page === ctx.draft.pages.home;
@@ -742,6 +1572,7 @@
       effReason.className = "pm-reason";
       effReason.textContent = effInfo.reason;
       effCell.append(effPill, effReason);
+      if (!effInfo.tone || effInfo.tone === "ok") effCell.dataset.advanced = "";
 
       const orderBtns = document.createElement("div");
       orderBtns.className = "pm-order-btns";
@@ -768,7 +1599,8 @@
       cfgBtn.className = "btn-secondary btn-sm";
       cfgBtn.id = `page-cfg-${page}`;
       cfgBtn.setAttribute("aria-expanded", String(ctx.expandedPages.has(page)));
-      cfgBtn.textContent = ctx.expandedPages.has(page) ? "Close ▴" : "Configure ▾";
+      cfgBtn.textContent = ctx.expandedPages.has(page) ? "Close" : "Edit";
+      cfgBtn.setAttribute("aria-label", `${cfgBtn.textContent} ${PAGE_NAMES[page]}`);
       cfgBtn.onclick = () => {
         if (ctx.expandedPages.has(page)) ctx.expandedPages.delete(page);
         else ctx.expandedPages.add(page);
@@ -776,13 +1608,16 @@
       };
       orderBtns.append(cfgBtn);
 
-      main.append(handle, nameWrap, visSel, rotLabel, effCell, orderBtns);
+      li.dataset.hidden = String(!visible);
+      li.dataset.expanded = String(ctx.expandedPages.has(page));
+      main.append(handle, thumb, nameWrap, visSel, rotLabel, effCell, orderBtns);
       li.append(main, renderPageDrawer(page, ctx));
       return li;
     });
 
     pageList.replaceChildren(...rows);
     renderPageManagerChrome(ctx);
+    syncDismissedState(ctx);
     ctx.updatePagesOledPreview(ctx.previewedPage);
     if (focusId) {
       const el = document.getElementById(focusId);
@@ -790,9 +1625,71 @@
     }
   }
 
+  function syncDismissedState(ctx) {
+    const statusEl = document.querySelector("#page-dismiss-status");
+    const restoreBtn = document.querySelector("#page-restore-dismissed");
+    const dismissed = Number.isInteger(ctx.dismissedMask) ? ctx.dismissedMask : null;
+    const snoozed = Number.isInteger(ctx.snoozedMask) ? ctx.snoozedMask : null;
+    if (restoreBtn && !restoreBtn.dataset.busy) restoreBtn.disabled = !ctx.liveControls;
+    if (statusEl) {
+      if (dismissed === null && snoozed === null) {
+        statusEl.textContent = "Dismissed/snoozed: not reported by this firmware";
+      } else {
+        const count = mask => (mask === null ? 0 : ctx.draft.pages.order.filter(p => mask & (1 << p)).length);
+        const d = count(dismissed), s = count(snoozed);
+        statusEl.textContent = d || s
+          ? `${d} dismissed · ${s} snoozed (hidden from swipe & rotation; inspect via Show on device)`
+          : "No dismissed or snoozed screens";
+      }
+    }
+    for (const page of ctx.draft.pages.order) {
+      const nameWrap = document.querySelector(`#page-row-${page} .pm-row-name`);
+      if (!nameWrap) continue;
+      for (const old of nameWrap.querySelectorAll("[data-state-badge]")) old.remove();
+      const bit = 1 << page;
+      if (dismissed !== null && (dismissed & bit)) {
+        const b = document.createElement("span");
+        b.className = "pill pill-warn";
+        b.dataset.stateBadge = "dismissed";
+        b.textContent = "Dismissed";
+        nameWrap.append(b);
+      }
+      if (snoozed !== null && (snoozed & bit)) {
+        const b = document.createElement("span");
+        b.className = "pill pill-info";
+        b.dataset.stateBadge = "snoozed";
+        b.textContent = "Snoozed";
+        nameWrap.append(b);
+      }
+    }
+  }
+
+  const PAGE_ALPHA = "0123456789abcdefgh";
+
+  function pageLayoutCommand(d, a, smart, supportsV5) {
+    const same = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+    const layoutChanged = !a || d.order.join() !== a.order.join() || d.visible !== a.visible ||
+      d.rotate !== a.rotate || d.home !== a.home || d.returnMinutes !== a.returnMinutes ||
+      (d.order.includes(17) && (d.productivityMode ?? 3) !== (a.productivityMode ?? 3)) ||
+      d.attention !== a.attention || d.assistant !== a.assistant || d.forecast !== a.forecast ||
+      !same(d.sensors, a.sensors) || !same(d.infraModes, a.infraModes) ||
+      !same(d.intelModes, a.intelModes) || d.followPm25 !== a.followPm25 || d.followCo2 !== a.followCo2;
+    if (!layoutChanged) return null;
+    const payload = {
+      op: smart ? "smart_pages" : "pages",
+      order: d.order.map(p => PAGE_ALPHA[p]).join(""),
+      visible: d.visible, rotate: d.rotate, home: d.home, return_minutes: d.returnMinutes,
+    };
+    if (d.order.includes(17)) payload.p_mode = d.productivityMode ?? 3;
+    if (smart) payload.sensors = encodeSensors(d, supportsV5);
+    return payload;
+  }
+
   root.Cgdn1Pages = {
-    PAGE_NAMES, SYSTEM_PAGE, LEGACY_ORDER, DEFAULT_ORDER_V4, SENSOR_META, STORAGE_TEXT, PRESET_INFO,
+    clockSummaryDraft: () => customEditors.get("clock/0")?.draft(),
+    PAGE_ALPHA, pageLayoutCommand, customObject, importCustom, parsePresetBundle, ruleDryRun, ruleTemplates, bindPresetTransfer,
+    PAGE_NAMES, SYSTEM_PAGE, LEGACY_ORDER, DEFAULT_ORDER_V4, DEFAULT_ORDER_V5, SENSOR_META, STORAGE_TEXT, PRESET_INFO,
     defaultPagesDraft, decodeSensors, decodeMeasurements, encodeSensors, validatePagesDraft,
-    computePresetResult, detectPreset, renderPageManagerChrome, renderPageDraft,
+    computePresetResult, detectPreset, renderPageManagerChrome, renderPageDraft, syncDismissedState,
   };
 })(window);

@@ -4,6 +4,10 @@
 
 const V = window.Cgdn1Views;
 const P = window.Cgdn1Pages;
+const S = window.Cgdn1Settings;
+const H = window.Cgdn1Shell;
+const safely = H.safely;
+const link = () => H.connection(state.lastOverview, state.controlCheck);
 
 const defaultDisplayDraft = () => ({
   style: 0, fields: 31, row: 0, battery: 0, format24: false,
@@ -11,12 +15,23 @@ const defaultDisplayDraft = () => ({
 });
 const defaultSettingsDraft = () => ({
   protect_mode: 0, dim_after: 2, sleep_after: 15, touch_wake: true,
-  night_start: 22, night_end: 7, pm25_thresh: 25, co2_thresh: 1000,
+  night_start: 22, night_start_m: 0, night_end: 7, night_end_m: 0, pm25_thresh: 25, co2_thresh: 1000,
   notify_on: true, notify_adv: true, notify_wake: true, notify_quiet: true,
-  notify_led: true, notify_ttl: 20, shift: 20, dim: 25, night: false,
+  notify_led: true, notify_ttl: 20, shift: 20, shift_on: true, shift_dist: 2, dim: 25, night: false,
+  pred_on: true, pred_h: 15, n_pred: true, n_vent: false, n_act: true, vent_on: true,
 });
+const PAGE_ALPHA = P.PAGE_ALPHA;
+let productivityCtrl = null;
 const defaultLightingDraft = () => ({
   mode: 0, scale: 3, brightness: 80, manual_brightness: 50, color: "#34a853",
+});
+
+const defaultAppearanceDraft = () => ({
+  ...(window.Cgdn1Appearance?.DEFAULT_APPEARANCE || {
+    profile: 0, clock_font: 0, sensor_font: 0, body_font: 0, diag_font: 0,
+    text_size: 1, num_weight: 0, num_style: 0, indicator: 4, icon_style: 0,
+    overrides: "00000000000000000",
+  }),
 });
 
 const state = {
@@ -24,12 +39,25 @@ const state = {
   livePages: false,
   liveSmartPages: false,
   supportsV4Firmware: false,
+  supportsV5Firmware: false,
+  supportsV51Firmware: false,
   supportsSmartFirmware: false,
   fixturePages: false,
   checkedGateway: false,
   gatewayFirmware: null,
   gatewayRetryAt: 0,
-  lastOverview: null,
+  lastOverview: undefined,
+  controlCheck: "pending",
+  discovering: false,
+  brightness: null,
+  intelData: null,
+  intelMetric: "co2",
+  intelHorizon: 15,
+  intelHistory: null,
+  intelHistoryMetric: null,
+  intelHistoryAt: 0,
+  controlState: null,
+  actionBusy: false,
   lastStagedPreset: null,
   previewedPage: 0,
   devicePage: 0,
@@ -41,15 +69,17 @@ const state = {
   flashDeadline: 0,
   settingsLoaded: false,
   lightingLoaded: false,
+  appearanceLoaded: false,
   noticeGeneration: 0,
   pendingImport: null,
   expandedPages: new Set(),
-  auth: { pages: null, display: null, settings: null, lighting: null },
+  auth: { pages: null, display: null, settings: null, lighting: null, appearance: defaultAppearanceDraft() },
   draft: {
     pages: P.defaultPagesDraft(false),
     display: defaultDisplayDraft(),
     settings: defaultSettingsDraft(),
     lighting: defaultLightingDraft(),
+    appearance: defaultAppearanceDraft(),
   },
   conflict: { pages: false, display: false, settings: false, lighting: false },
   lastResultMsg: { pages: "", display: "", settings: "", lighting: "" },
@@ -60,7 +90,8 @@ const eqJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 const isPagesDirty = () => (state.auth.pages ? !eqJson(state.draft.pages, state.auth.pages) : true);
 const isDisplayDirty = () => (state.auth.display ? !eqJson(state.draft.display, state.auth.display) : false);
-const isSettingsDirty = () => (state.auth.settings ? !eqJson(state.draft.settings, state.auth.settings) : false);
+const isSettingsDirty = () => state.auth.settings &&
+  Object.keys(state.draft.settings).some(key => state.draft.settings[key] !== state.auth.settings[key]);
 const isLightingDirty = () => (state.auth.lighting ? !eqJson(state.draft.lighting, state.auth.lighting) : false);
 
 function liveSensorReading(idx) {
@@ -69,40 +100,8 @@ function liveSensorReading(idx) {
   return d ? ([d.pm1, d.pm25, d.pm10, d.co2, d.temp, d.rh][idx] ?? null) : null;
 }
 
-// ============================================================================
-// Serialized Command Transport (>= 2.3s spacing, never auto-retry ambiguous)
-// ============================================================================
-let commandChain = Promise.resolve();
-let nextCommandAt = 0;
-
-function liveCommand(fields) {
-  const run = async () => {
-    const wait = nextCommandAt - Date.now();
-    if (wait > 0) await new Promise(resolve => setTimeout(resolve, wait));
-    try {
-      const session = await fetch("/api/v1/control/session", { cache: "no-store", signal: AbortSignal.timeout(4000) });
-      if (!session.ok) throw new Error("Gateway unavailable");
-      const { csrf } = await session.json();
-      const response = await fetch("/api/v1/control/set", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...fields, csrf }),
-        signal: AbortSignal.timeout(7000),
-      });
-      if (!response.ok) {
-        if (response.status === 429) throw new Error("Gateway rate limited");
-        if ([400, 403, 405, 413, 415].includes(response.status)) throw new Error("Gateway rejected request");
-        throw new Error("Unconfirmed");
-      }
-      return await response.json();
-    } finally {
-      nextCommandAt = Date.now() + 2300;
-    }
-  };
-  const task = commandChain.then(run, run);
-  commandChain = task.catch(() => {});
-  return task;
-}
+const liveCommand = H.createTransport((fields, reply) => state.brightness.confirm(fields, reply));
+state.brightness = S.createBrightness(state, liveCommand, () => { renderDisplayView(); shell.renderQuick(); });
 
 async function runBatchCommands(steps, statusNode, resultsList, sectionKey) {
   if (resultsList) { resultsList.replaceChildren(); resultsList.hidden = false; }
@@ -117,14 +116,14 @@ async function runBatchCommands(steps, statusNode, resultsList, sectionKey) {
       if (ack.status === "applied") {
         ok++;
         li.textContent = `${step.label}: Applied${ack.storage ? ` (${P.STORAGE_TEXT[ack.storage] || ack.storage})` : ""}`;
-        step.onSuccess?.(ack);
+        await step.onSuccess?.(ack);
       } else {
         fail++;
         li.textContent = `${step.label}: ${ack.status === "blocked" ? "Rejected by device" : "Busy / replayed"} (not retried automatically)`;
       }
     } catch (err) {
       fail++;
-      li.textContent = `${step.label}: ${err.message === "Unconfirmed" ? "Unconfirmed (check device before resending)" : err.message}`;
+      li.textContent = `${step.label}: ${err.message}`;
     }
   }
   const summary = fail === 0 ? `Applied ${ok}/${steps.length} command(s).`
@@ -138,13 +137,14 @@ async function runBatchCommands(steps, statusNode, resultsList, sectionKey) {
 // Authoritative <-> Draft Sync
 // ============================================================================
 function extractPagesFromAck(ack, smart) {
-  const order = [...ack.order].map(c => Number.parseInt(c, 16));
-  const base = P.defaultPagesDraft(ack.order.length === 14);
+  const order = [...ack.order].map(c => PAGE_ALPHA.indexOf(c));
+  const base = P.defaultPagesDraft(ack.order.length >= 14, ack.order.length >= 17);
   return {
     ...base,
     ...(smart || {}),
     order: [...order.filter(p => p !== P.SYSTEM_PAGE), P.SYSTEM_PAGE],
-    visible: ack.visible | (1 << P.SYSTEM_PAGE),
+    visible: ack.visible | (1 << P.SYSTEM_PAGE) | (order.includes(17) && ack.p_mode !== 4 ? 1 << 17 : 0),
+    productivityMode: ack.p_mode ?? 3,
     rotate: ack.rotate,
     home: ack.home,
     returnMinutes: ack.return_minutes,
@@ -169,16 +169,20 @@ function extractDisplayFromAck(ack, smart) {
   };
 }
 
-function adoptPageState(ack) {
-  if (!ack || ack.status !== "applied" || !/^(?:[0-9]{10}|[0-9a-d]{14})$/.test(ack.order ?? "")) return;
+function adoptPageState(ack, confirmed = false) {
+  if (!ack || ack.status !== "applied" || !/^(?:[0-9]{10}|[0-9a-d]{14}|[0-9a-g]{17}|[0-9a-h]{18})$/.test(ack.order ?? "")) return;
   state.livePages = true;
+  state.controlState = ack;
   const smart = state.supportsSmartFirmware ? P.decodeSensors(ack.sensors) : null;
   state.liveSmartPages = smart !== null;
-  state.supportsV4Firmware = ack.order.length === 14;
+  state.supportsV4Firmware = ack.order.length >= 14;
+  if (ack.order.length >= 17) state.supportsV5Firmware = true;
   if (smart) observeFlash(ack);
   state.devicePage = ack.page ?? 0;
   state.deviceVisiblePages = ack.visible;
   state.effectivePages = ack.effective ?? ack.visible;
+  if (Number.isInteger(ack.dismissed)) state.dismissedPages = ack.dismissed;
+  if (Number.isInteger(ack.snoozed_pages)) state.snoozedPages = ack.snoozed_pages;
   state.deviceReasons = typeof ack.reason === "string" ? ack.reason : "";
   if (ack.measurements) state.measurements = P.decodeMeasurements(ack.measurements);
 
@@ -204,51 +208,44 @@ function adoptPageState(ack) {
   }
 
   if (state.auth.settings) {
-    const setsDirty = isSettingsDirty();
-    state.auth.settings.shift = nextAuthDisplay.shift;
-    state.auth.settings.dim = nextAuthDisplay.dim;
-    state.auth.settings.night = nextAuthDisplay.night;
-    if (!setsDirty) {
-      state.draft.settings.shift = nextAuthDisplay.shift;
-      state.draft.settings.dim = nextAuthDisplay.dim;
-      state.draft.settings.night = nextAuthDisplay.night;
-    }
+    S.mergeReadback(state, { shift: nextAuthDisplay.shift, dim: nextAuthDisplay.dim, night: nextAuthDisplay.night }, confirmed);
   }
 
   if (state.previewedPage < 0 || state.previewedPage >= nextAuthPages.order.length) state.previewedPage = state.devicePage;
   document.querySelector("#page-apply").hidden = false;
   document.querySelector("#page-read").hidden = !smart;
-  document.querySelector("#rotation-mode option[value='smart']").hidden = !smart;
   document.querySelector("#pm-rotation-mode option[value='smart']").hidden = !smart;
   const fwNote = document.querySelector("#page-firmware-note");
   fwNote.hidden = state.supportsV4Firmware;
-  if (!state.supportsV4Firmware) fwNote.textContent = "Running firmware supports core pages (0–9). Infrastructure OLED pages (10–13) activate on V0.4.0.";
+  if (!state.supportsV4Firmware) fwNote.textContent = "Network storage, backup and network screens need a newer device firmware.";
 
   P.renderPageDraft(pageCtx());
   renderDisplayView();
   if (state.settingsLoaded) renderSettingsForm();
 }
 
-function adoptSettings(ack) {
+function adoptSettings(ack, confirmed = false) {
   if (!ack || ack.status !== "applied") return;
   state.settingsLoaded = true;
   const d = state.auth.display || state.draft.display;
   const nextAuth = {
     protect_mode: ack.protect_mode ?? 0, dim_after: ack.dim_after ?? 2, sleep_after: ack.sleep_after ?? 15,
-    touch_wake: Boolean(ack.touch_wake), night_start: ack.night_start ?? 22, night_end: ack.night_end ?? 7,
+    touch_wake: Boolean(ack.touch_wake), night_start: ack.night_start ?? 22, night_start_m: ack.night_start_m ?? 0,
+    night_end: ack.night_end ?? 7, night_end_m: ack.night_end_m ?? 0,
     pm25_thresh: ack.pm25_thresh ?? 25, co2_thresh: ack.co2_thresh ?? 1000,
     notify_on: Boolean(ack.notify_on), notify_adv: Boolean(ack.notify_adv), notify_wake: Boolean(ack.notify_wake),
     notify_quiet: Boolean(ack.notify_quiet), notify_led: Boolean(ack.notify_led), notify_ttl: ack.notify_ttl ?? 20,
-    shift: d.shift ?? 20, dim: d.dim ?? 25, night: Boolean(d.night),
+    pred_on: ack.pred_on !== undefined ? Boolean(ack.pred_on) : true, pred_h: ack.pred_h ?? 15,
+    n_pred: ack.n_pred !== undefined ? Boolean(ack.n_pred) : true, n_vent: Boolean(ack.n_vent),
+    n_act: ack.n_act !== undefined ? Boolean(ack.n_act) : true, vent_on: ack.vent_on !== undefined ? Boolean(ack.vent_on) : true,
   };
-  if (state.auth.settings === null || !isSettingsDirty()) {
-    state.auth.settings = clone(nextAuth);
-    state.draft.settings = clone(nextAuth);
-    state.conflict.settings = false;
-  } else if (!eqJson(state.auth.settings, nextAuth)) {
-    state.auth.settings = clone(nextAuth);
-    state.conflict.settings = true;
+  if (!state.auth.settings) {
+    const a = state.protectionReadback;
+    Object.assign(nextAuth, { shift: d.shift, dim: d.dim, night: d.night,
+      shift_on: a?.shift_on ?? true, shift_dist: a?.shift_dist ?? 2,
+      level: state.brightness.view().reported });
   }
+  S.mergeReadback(state, nextAuth, confirmed);
   document.querySelector("#settings-form").hidden = false;
   document.querySelector("#settings-fallback").hidden = true;
   renderSettingsForm();
@@ -262,6 +259,12 @@ function adoptLighting(ack) {
     mode: ack.mode, scale: ack.scale, brightness: ack.brightness,
     manual_brightness: ack.manual_brightness, color: `#${ack.color}`,
   };
+  if (Number.isInteger(ack.regional) && ack.regional >= 0 && ack.regional <= 7 &&
+      Array.isArray(ack.pm_targets) && ack.pm_targets.length === 8 &&
+      ack.pm_targets.every(Number.isInteger)) {
+    nextAuth.regional = ack.regional;
+    state.regionalPm = { targets: ack.pm_targets, buffers: [ack.pm25_buffer, ack.pm10_buffer] };
+  }
   if (state.auth.lighting === null || !isLightingDirty()) {
     state.auth.lighting = clone(nextAuth);
     state.draft.lighting = clone(nextAuth);
@@ -273,6 +276,7 @@ function adoptLighting(ack) {
   document.querySelector("#lighting-form").hidden = false;
   document.querySelector("#lighting-fallback").hidden = true;
   renderLightingForm();
+  if (state.livePages) P.renderPageDraft(pageCtx());
 }
 
 function observeFlash(ack) {
@@ -309,35 +313,38 @@ function observeFlash(ack) {
 }
 
 async function discoverGateway(supportsSmart, isV4, firmware) {
+  const current = () => firmware === state.gatewayFirmware;
+  const show = () => { if (current()) render(state.lastOverview); };
+  const read = async (op, adopt) => {
+    // Nothing is asked of a device that is not there; the next poll retries.
+    if (!link().ready) return;
+    try {
+      const reply = await liveCommand({ op });
+      if (current()) { adopt(reply); show(); }
+    } catch { /* retry on section open */ }
+  };
+  state.discovering = true;
   try {
     const r = await fetch("/api/v1/control/state", { cache: "no-store", signal: AbortSignal.timeout(4000) });
-    if (!r.ok) return;
+    if (!r.ok) throw new Error();
     const ack = await r.json();
-    if (firmware !== state.gatewayFirmware) return;
+    if (!current()) return;
     state.liveControls = true;
+    state.controlCheck = "ok";
     state.livePages = false;
-    if (supportsSmart) {
-      const read = await liveCommand({ op: "read_pages" });
-      if (firmware !== state.gatewayFirmware) return;
-      adoptPageState(read);
-    } else {
-      adoptPageState(ack);
-    }
-    if (isV4) {
-      try {
-        const cfg = await liveCommand({ op: "read_settings" });
-        if (firmware === state.gatewayFirmware) adoptSettings(cfg);
-      } catch { /* retry on section open */ }
-    }
-    if (supportsSmart) {
-      try {
-        const led = await liveCommand({ op: "read_lighting" });
-        if (firmware === state.gatewayFirmware && led?.status === "applied") adoptLighting(led);
-      } catch { /* retry on section open */ }
-    }
-    document.querySelector("#notification-fixture button[type='submit']").textContent = "Send notification";
+    if (!supportsSmart) adoptPageState(ack);
+    notifyCtrl?.updateCapabilities();
     document.querySelector("#notification-feedback").value = "";
-  } catch { /* Retry on next overview poll */ }
+    show();
+    if (supportsSmart) await read("read_pages", adoptPageState);
+    if (isV4 && current()) await read("read_settings", adoptSettings);
+    if (supportsSmart && current()) await read("read_lighting", reply => { if (reply?.status === "applied") adoptLighting(reply); });
+    if (current()) ensureSectionLoaded(location.hash);
+  } catch {
+    if (current() && !state.liveControls) { state.controlCheck = "failed"; show(); }
+  } finally {
+    if (current()) state.discovering = false;
+  }
 }
 
 // ============================================================================
@@ -350,22 +357,36 @@ function buildPreviewContext(pageForDot) {
     fw: state.gatewayFirmware || state.lastOverview?.status?.data?.fw || "0.4.0",
     online: state.lastOverview?.status?.data?.state === "online",
     clock: state.draft.display,
+    clockSummary: [3,7,15,31,63,127].includes(state.lastOverview?.status?.data?.custom_types) ? P.clockSummaryDraft() : null,
+    nextReminder: productivityCtrl?.getNextReminder(),
     indoor: state.lastOverview?.indoor?.data,
     weather: state.lastOverview?.weather?.data,
     aqi: state.lastOverview?.aqi?.data,
     forecast: state.lastOverview?.forecast?.data,
+    clockIndoorFresh: state.lastOverview?.indoor?.state === "fresh",
+    clockWeatherFresh: state.lastOverview?.weather?.state === "fresh",
+    clockAqiFresh: state.lastOverview?.aqi?.state === "fresh",
+    clockForecastFresh: state.lastOverview?.forecast?.state === "fresh",
+    productivity: productivityCtrl?.getPreview(),
     recommendation: state.lastOverview?.recommendation,
     transmission: state.lastOverview?.transmission?.data,
     nas: state.lastOverview?.nas?.data,
     backup: state.lastOverview?.backup?.data,
     network: state.lastOverview?.network?.data,
     routers: state.lastOverview?.routers?.data,
+    intel: state.intelData,
     sensorLayouts: state.draft.pages.sensors.map(s => s.layout),
     sensorTargets: state.draft.pages.sensors.map(s => s.target),
     sensorValues: P.SENSOR_META.map((_, idx) => liveSensorReading(idx)),
+    appearance: state.draft.appearance,
     dotIndex: Math.max(0, dotOrder.indexOf(pageForDot)),
     dotTotal: dotOrder.length || 1,
   };
+}
+
+function drawThumbnail(canvas, page) {
+  safely("Screen preview", canvas.parentElement, () =>
+    window.Cgdn1OledPreview?.renderPage(canvas, page, buildPreviewContext(page)));
 }
 
 function updatePagesOledPreview(page) {
@@ -381,8 +402,9 @@ function updatePagesOledPreview(page) {
   }
   if (showBtn) {
     const onDeviceVisible = Boolean(state.deviceVisiblePages & (1 << page));
-    showBtn.disabled = !state.liveControls || !onDeviceVisible;
-    showBtn.title = !state.liveControls ? "Device offline or fixture mode" : !onDeviceVisible ? "Apply visibility first before showing on device" : "Show temporarily (30 s) on physical OLED";
+    const usable = link().ready;
+    showBtn.disabled = !usable || !onDeviceVisible;
+    showBtn.title = !usable ? link().help : !onDeviceVisible ? "Apply visibility first before showing on device" : "Show temporarily (30 s) on physical OLED";
   }
 }
 
@@ -401,12 +423,27 @@ async function showPageOnDevice(page, outNode) {
   try {
     const ack = await liveCommand({ op: "show_page", value: page });
     adoptPageState(ack);
-    outNode.textContent = ack.status === "applied" ? `Device is now showing ${P.PAGE_NAMES[ack.page]}.` : "Device could not show this page.";
+    const bit = 1 << page;
+    const heldOut = (Number.isInteger(state.dismissedPages) && (state.dismissedPages & bit)) ||
+      (Number.isInteger(state.snoozedPages) && (state.snoozedPages & bit));
+    outNode.textContent = ack.status === "applied"
+      ? (heldOut
+        ? `Showing ${P.PAGE_NAMES[ack.page]} for 30 s (remains dismissed/snoozed in OLED navigation).`
+        : `Device is now showing ${P.PAGE_NAMES[ack.page]}.`)
+      : "Device could not show this page.";
   } catch (e) { outNode.textContent = e.message; }
 }
 
 function pageCtx() {
   return {
+    widgetPreviewContext: buildPreviewContext,
+    effectSupported: [31,63,127].includes(state.lastOverview?.status?.data?.custom_types),profileSupported: state.lastOverview?.status?.data?.custom_types === 127, ruleSupported: [63,127].includes(state.lastOverview?.status?.data?.custom_types),
+    paletteSupported: [15,31,63,127].includes(state.lastOverview?.status?.data?.custom_types),
+    widgetSupported: [7,15,31,63,127].includes(state.lastOverview?.status?.data?.custom_types),
+    clockSummarySupported: [3,7,15,31,63,127].includes(state.lastOverview?.status?.data?.custom_types),
+    customOnline: Boolean(state.liveControls && state.lastOverview?.broker_connected &&
+      state.lastOverview?.status?.data?.state === "online" && state.lastOverview.status.data.custom_schema === 1),
+    customCommand: liveCommand,
     draft: state.draft,
     auth: state.auth,
     conflict: state.conflict,
@@ -414,39 +451,41 @@ function pageCtx() {
     fixturePages: state.fixturePages,
     liveSmartPages: state.liveSmartPages,
     livePages: state.livePages,
-    liveControls: state.liveControls,
+    liveControls: link().ready,
     supportsV4Firmware: state.supportsV4Firmware,
+    supportsV5Firmware: state.supportsV5Firmware,
+    regionalPm: state.regionalPm,
     devicePage: state.devicePage,
     deviceVisiblePages: state.deviceVisiblePages,
     effectivePages: state.effectivePages,
     deviceReasons: state.deviceReasons,
+    dismissedMask: Number.isInteger(state.dismissedPages) ? state.dismissedPages : null,
+    snoozedMask: Number.isInteger(state.snoozedPages) ? state.snoozedPages : null,
     lastStagedPreset: state.lastStagedPreset,
     previewedPage: state.previewedPage,
     lastResultMsg: state.lastResultMsg,
     isPagesDirty,
     liveSensorReading,
-    updatePagesOledPreview,
+    drawThumbnail, updatePagesOledPreview,
     renderDisplayView,
     showPageOnDevice,
   };
 }
 
 function renderDisplayView() {
-  const ready = state.liveControls && state.lastOverview?.status?.data?.state === "online";
+  const { key, ready, help } = link();
   const statusEl = document.querySelector("#display-status-summary");
   const powerBadge = document.querySelector("#display-power-badge");
-  if (!state.lastOverview || !state.liveControls) {
-    powerBadge.textContent = "Offline / Unknown"; powerBadge.dataset.tone = "";
-    statusEl.textContent = "Connect to the local network and device to view live OLED state.";
-  } else if (!ready) {
-    powerBadge.textContent = "Device offline"; powerBadge.dataset.tone = "danger";
-    statusEl.textContent = "CGDN1 is offline. Display commands are disabled until it reconnects.";
+  if (!ready) {
+    powerBadge.textContent = { connecting: "Connecting", offline: "Device offline", sample: "Sample data" }[key] || "Unavailable";
+    powerBadge.dataset.tone = key === "offline" ? "danger" : "";
+    statusEl.textContent = key === "offline" ? "The device is offline. Display controls resume when it reconnects." : help;
   } else if (state.draft.display.night) {
     powerBadge.textContent = "Night mode active"; powerBadge.dataset.tone = "warn";
-    statusEl.textContent = "OLED may be sleeping or dimmed for quiet hours until Night mode turns off or schedule ends.";
+    statusEl.textContent = "The screen may be asleep or dimmed for quiet hours.";
   } else {
     powerBadge.textContent = "Online"; powerBadge.dataset.tone = "ok";
-    statusEl.textContent = `Showing ${P.PAGE_NAMES[state.devicePage]}. Active dim/sleep state is managed on-device (first touch wakes sleeping panel).`;
+    statusEl.textContent = `Showing ${P.PAGE_NAMES[state.devicePage]}. A touch wakes a sleeping screen.`;
   }
 
   const jumpSel = document.querySelector("#display-jump-page");
@@ -459,7 +498,7 @@ function renderDisplayView() {
   document.querySelector("#display-jump-btn").disabled = !ready || activePages.length === 0;
   document.querySelector("#display-on").disabled = !ready;
   document.querySelector("#display-off").disabled = !ready;
-  document.querySelector("#brightness-control button").disabled = !ready;
+  S.renderBrightness(state.brightness, ready);
 
   V.renderReadings("display-state-dl", [
     ["Current device page", state.livePages ? P.PAGE_NAMES[state.devicePage] : "—"],
@@ -481,22 +520,23 @@ function renderDisplayView() {
   document.querySelector("#clock-battery").value = String(d.battery);
   document.querySelector("#clock-format24").checked = d.format24;
   document.querySelectorAll(".clock-field").forEach(f => { f.checked = Boolean(d.fields & Number(f.value)); });
-  document.querySelector("#rotation-mode").value = d.rotationOn ? (d.smart ? "smart" : "standard") : "off";
-  document.querySelector("#rotation-seconds").value = String(d.seconds);
-  document.querySelector("#rotation-seconds").disabled = !d.rotationOn;
-  document.querySelector("#protection-shift").value = String(d.shift);
-  document.querySelector("#protection-dim").value = String(d.dim);
-  document.querySelector("#night-enabled").checked = d.night;
 
-  const dirty = isDisplayDirty();
-  document.querySelector("#display-action-bar").hidden = !state.livePages;
+  const appChanged = window.Cgdn1Appearance
+    ? window.Cgdn1Appearance.countChanges(state.draft.appearance, state.auth.appearance)
+    : 0;
+  const clkDirty = isDisplayDirty();
+  const dirty = clkDirty || (state.supportsV51Firmware && appChanged > 0);
+  const bar = document.querySelector("#display-action-bar");
+  bar.hidden = !state.livePages && !state.supportsV51Firmware;
+  H.setDirty(bar, dirty || appChanged > 0);
   document.querySelector("#display-conflict").hidden = !state.conflict.display;
   const pill = document.querySelector("#display-save-pill");
-  pill.textContent = dirty ? "Unsaved changes" : "Synced";
+  const totalChanges = (clkDirty ? 1 : 0) + (state.supportsV51Firmware ? appChanged : 0);
+  pill.textContent = dirty ? `Unsaved (${totalChanges})` : "Synced";
   pill.dataset.tone = dirty ? "warn" : "ok";
   document.querySelector("#display-save-state").textContent = state.lastResultMsg.display ||
     (dirty ? "Preview updated above. Apply to update the CGDN1." : (P.STORAGE_TEXT[state.auth.pages?.storage] || "Matches device"));
-  document.querySelector("#display-discard").disabled = !dirty;
+  document.querySelector("#display-discard").disabled = !dirty && appChanged === 0;
   document.querySelector("#display-apply").disabled = !ready || !dirty;
   updateDisplayOledPreview();
 }
@@ -508,7 +548,7 @@ function renderSettingsForm() {
       for (let h = 0; h < 24; h++) sel.add(new Option(`${String(h).padStart(2, "0")}:00`, String(h)));
     }
   }
-  const online = state.liveControls && state.lastOverview?.status?.data?.state === "online";
+  const online = link().ready;
   document.querySelector("#settings-offline-note").hidden = !state.settingsLoaded || online;
   document.querySelector("#settings-conflict").hidden = !state.conflict.settings;
 
@@ -518,11 +558,23 @@ function renderSettingsForm() {
   document.querySelector("#set-protect-mode").value = String(s.protect_mode);
   document.querySelector("#set-dim-after").value = String(s.dim_after);
   document.querySelector("#set-sleep-after").value = String(s.sleep_after);
-  document.querySelector("#set-shift-sec").value = String(s.shift);
+  const shiftInterval = document.querySelector("#set-shift-sec");
+  shiftInterval.querySelector("[data-current-interval]")?.remove();
+  if (![10, 20, 30, 60, 120].includes(s.shift)) {
+    const current = new Option(`${s.shift} s (current)`, String(s.shift));
+    current.dataset.currentInterval = "";
+    shiftInterval.add(current);
+  }
+  shiftInterval.value = String(s.shift);
+  document.querySelector("#set-shift-dist").value = String(s.shift_dist ?? 2);
+  document.querySelector("#set-shift-on").checked = s.shift_on !== false;
+  document.querySelector("#shift-disabled-warn").hidden = s.shift_on !== false;
   document.querySelector("#set-dim-pct").value = String(s.dim);
   document.querySelector("#set-touch-wake").checked = s.touch_wake;
   document.querySelector("#set-night-start").value = String(s.night_start);
+  document.querySelector("#set-night-start-m").value = String(s.night_start_m ?? 0);
   document.querySelector("#set-night-end").value = String(s.night_end);
+  document.querySelector("#set-night-end-m").value = String(s.night_end_m ?? 0);
   document.querySelector("#set-night-active").checked = s.night;
   document.querySelector("#set-notify-on").checked = s.notify_on;
   document.querySelector("#set-notify-adv").checked = s.notify_adv;
@@ -530,15 +582,20 @@ function renderSettingsForm() {
   document.querySelector("#set-notify-quiet").checked = s.notify_quiet;
   document.querySelector("#set-notify-led").checked = s.notify_led;
   document.querySelector("#set-notify-ttl").value = String(s.notify_ttl);
+  document.querySelector("#set-pred-on").checked = Boolean(s.pred_on);
+  document.querySelector("#set-pred-h").value = String(s.pred_h ?? 15);
+  document.querySelector("#set-vent-on").checked = Boolean(s.vent_on);
+  document.querySelector("#set-notify-pred").checked = Boolean(s.n_pred);
+  document.querySelector("#set-notify-vent").checked = Boolean(s.n_vent);
+  document.querySelector("#set-notify-act").checked = Boolean(s.n_act);
+  window.Cgdn1Insights?.applyV5Capabilities?.(state, state.supportsV5Firmware);
 
-  document.querySelector("#dim-after-label").textContent = s.dim_after === 0 ? "Never (disabled)" : `${s.dim_after} min`;
-  document.querySelector("#sleep-after-label").textContent = s.sleep_after === 0 ? "Never (disabled)" : `${s.sleep_after} min`;
+  S.render(state);
   document.querySelector("#notify-ttl-summary").textContent = `${s.notify_ttl} seconds`;
-  const hrs = (s.night_end - s.night_start + 24) % 24 || 24;
-  document.querySelector("#night-window-summary").textContent =
-    `${String(s.night_start).padStart(2, "0")}:00 → ${String(s.night_end).padStart(2, "0")}:00 (${hrs} hours)`;
+  window.Cgdn1Appearance?.syncNightTimeInputs(state);
 
-  const dirty = isSettingsDirty();
+  const dirty = Boolean(isSettingsDirty());
+  H.setDirty(document.querySelector("#settings-action-bar"), dirty);
   const valid = document.querySelector("#settings-form").checkValidity();
   const pill = document.querySelector("#settings-draft-pill");
   const fb = document.querySelector("#settings-feedback");
@@ -552,21 +609,7 @@ function renderSettingsForm() {
 }
 
 function renderLightingForm() {
-  const online = state.liveControls && state.lastOverview?.status?.data?.state === "online";
-  const l = state.draft.lighting;
-  document.querySelector("#lighting-mode").value = String(l.mode);
-  document.querySelector("#lighting-scale").value = String(l.scale);
-  document.querySelector("#lighting-brightness").value = String(l.brightness);
-  document.querySelector("#lighting-manual-brightness").value = String(l.manual_brightness);
-  document.querySelector("#lighting-color").value = l.color;
-  document.querySelector("#lighting-conflict").hidden = !state.conflict.lighting;
-
-  const dirty = isLightingDirty();
-  const pill = document.querySelector("#lighting-draft-pill");
-  pill.textContent = dirty ? "Unsaved changes" : "Synced";
-  pill.dataset.tone = dirty ? "warn" : "ok";
-  document.querySelector("#lighting-discard").disabled = !dirty;
-  document.querySelector("#lighting-apply").disabled = !online || !dirty;
+  window.Cgdn1Appearance?.renderLighting(state, isLightingDirty());
 }
 
 // ============================================================================
@@ -574,43 +617,51 @@ function renderLightingForm() {
 // ============================================================================
 function render(snapshot) {
   state.lastOverview = snapshot;
-  const nowSec = snapshot?.generated_at;
+  safely("Brightness", "#live-display-controls", () => state.brightness.observe(snapshot));
   const status = snapshot?.status?.data;
-  const indoor = snapshot?.indoor?.data;
-  const weather = snapshot?.weather?.data;
-  const aqi = snapshot?.aqi?.data;
-  const rec = snapshot?.recommendation;
-  const severity = rec?.severity;
 
   if (snapshot?.fixture && !state.fixturePages) {
+    const fVer = String(status?.fw ?? "").split(".").map(Number);
+    const isV5Fix = fVer[0] > 0 || fVer[1] >= 5;
     state.fixturePages = true;
     state.supportsV4Firmware = true;
-    state.draft.pages = P.defaultPagesDraft(true);
+    state.supportsV5Firmware = isV5Fix;
+    state.supportsV51Firmware = window.Cgdn1Appearance?.supportsV051(status?.fw) || false;
+    appearanceCtrl?.updateCapability(status?.fw);
+    state.draft.pages = P.defaultPagesDraft(true, isV5Fix);
     state.auth.pages = clone(state.draft.pages);
     state.auth.display = clone(state.draft.display);
     P.renderPageDraft(pageCtx());
   }
-  if (snapshot && !snapshot.fixture && snapshot.control_available !== false && (!state.checkedGateway || state.gatewayFirmware !== status?.fw ||
-      (!state.livePages && status?.state === "online" && Date.now() >= state.gatewayRetryAt))) {
+  if (snapshot && !snapshot.fixture && (!state.checkedGateway || state.gatewayFirmware !== status?.fw ||
+      (!state.discovering && !state.livePages && status?.state === "online" && Date.now() >= state.gatewayRetryAt))) {
     if (state.gatewayFirmware !== status?.fw) {
       state.livePages = false;
       state.liveSmartPages = false;
+      state.liveControls = false;
+      state.controlCheck = "pending";
     }
     state.checkedGateway = true;
     state.gatewayRetryAt = Date.now() + 15000;
     state.gatewayFirmware = status?.fw;
-    const version = (state.gatewayFirmware ?? "").split(".").map(Number);
+    const version = String(state.gatewayFirmware ?? "").split(".").map(Number);
     state.supportsSmartFirmware = version[0] > 0 || version[1] > 3 || (version[1] === 3 && version[2] >= 7);
     state.supportsV4Firmware = version[0] > 0 || version[1] >= 4;
-    discoverGateway(state.supportsSmartFirmware, state.supportsV4Firmware, state.gatewayFirmware).then(() => {
-      if (state.gatewayFirmware === status?.fw) render(snapshot);
-    });
+    state.supportsV5Firmware = version[0] > 0 || version[1] >= 5;
+    state.supportsV51Firmware = window.Cgdn1Appearance?.supportsV051(status?.fw) || false;
+    appearanceCtrl?.updateCapability(status?.fw);
+    notifyCtrl?.updateCapabilities();
+    discoverGateway(state.supportsSmartFirmware, state.supportsV4Firmware, state.gatewayFirmware);
   }
 
-  const ready = state.liveControls && status?.state === "online";
+  const { key, ready, label } = link();
   document.querySelector("#page-manager").hidden = !(snapshot?.fixture || (ready && state.livePages));
   document.querySelector("#page-manager-wait").hidden = !document.querySelector("#page-manager").hidden;
-  document.querySelector("#notification-fixture").hidden = !(snapshot?.fixture || ready);
+  const notifyHidden = !(snapshot?.fixture || ready);
+  document.querySelector("#notification-fixture").hidden = notifyHidden;
+  const notifyOff = document.querySelector("#notify-offline-note");
+  if (notifyOff) notifyOff.hidden = !notifyHidden;
+  notifyCtrl?.updateCapabilities();
   document.querySelector("#lighting-read").hidden = !(ready && state.liveSmartPages);
   document.querySelector("#settings-read").hidden = !(ready && state.supportsV4Firmware);
   if (!ready || !state.liveSmartPages) {
@@ -625,21 +676,45 @@ function render(snapshot) {
   }
 
   document.querySelector("#source").textContent = snapshot?.fixture ? "Sample data · local fixture" : "Local environment";
-  document.querySelector("#connection").textContent = !snapshot ? "Dashboard unavailable"
-    : !snapshot.broker_connected ? "Broker disconnected"
-    : status?.state === "online" ? `Device online (${status.fw})`
-    : status?.state === "offline" ? "Device offline" : "Waiting for device status";
+  const header = document.querySelector("#connection");
+  header.textContent = label;
+  header.dataset.state = key;
 
+  safely("Room advice", ".recommendation", () => renderAdvice(snapshot, ready));
+  safely("Room readings", "#overview", () => renderRoom(snapshot));
+  safely("Weather", "#weather", () => V.renderWeather(snapshot));
+  const nowSec = snapshot?.generated_at;
+  safely("Downloads", "#infra-transmission", () => V.renderTransmission(snapshot?.transmission, nowSec));
+  safely("Network storage", "#infra-nas", () => V.renderNas(snapshot?.nas, nowSec));
+  safely("Router backups", "#infra-backup", () => V.renderBackup(snapshot?.backup, nowSec));
+  safely("Home network", "#infra-network", () => V.renderNetwork(snapshot?.network, snapshot?.routers, nowSec));
+  safely("Service summary", "#infrastructure", () => V.renderInfraSummary(snapshot));
+  safely("Diagnostics", "#system", () => renderDiagnostics(snapshot));
+  safely("Display", "#display", renderDisplayView);
+  if (state.settingsLoaded) safely("Settings", "#settings", renderSettingsForm);
+  if (state.lightingLoaded) safely("Light", "#lighting", renderLightingForm);
+  safely("Screen preview", "#pages", () => { updatePagesOledPreview(state.previewedPage); P.syncDismissedState(pageCtx()); });
+  safely("Insights", "#insights", () => window.Cgdn1Insights?.renderAll?.(snapshot, state));
+  safely("Status summary", "#system", () => shell.update(snapshot));
+}
+
+function renderAdvice(snapshot, ready) {
+  const rec = snapshot?.recommendation;
+  const severity = rec?.severity;
+  const nowSec = snapshot?.generated_at;
   const headings = { WAIT: "Waiting for sensor data", OK: "Air quality comfortable",
     MOD: "Air quality notice", HIGH: "Air quality advisory", ALERT: "Air quality alert" };
   const recHeadline = rec?.action || headings[severity] || "Room advice unavailable";
   document.querySelector("#recommendation").textContent = recHeadline;
   document.querySelector(".recommendation").dataset.level = severity ?? "WAIT";
   const ovPill = document.querySelector("#overview-sev-pill");
-  ovPill.textContent = severity ?? "WAIT";
+  const verdicts = { WAIT: "Waiting", OK: "Good", MOD: "Could be better", HIGH: "Needs attention", ALERT: "Act now" };
+  ovPill.textContent = verdicts[severity ?? "WAIT"] || severity;
+  document.querySelector("#overview-orb").setAttribute("href",
+    `/icons.svg#${severity === "OK" ? "good" : severity && severity !== "WAIT" ? "warn" : "air"}`);
   ovPill.dataset.tone = severity === "OK" ? "ok" : ["MOD", "HIGH"].includes(severity) ? "warn" : severity === "ALERT" ? "danger" : "";
 
-  let expl = rec?.reason || (severity ? "Device advisory active. Snooze or inspect details on the device." : "Advice requires current indoor telemetry and an online device.");
+  let expl = rec?.reason || (severity ? "Device advisory active. Snooze or inspect details on the device." : "Advice appears when the device is online and sending readings.");
   if (rec?.snoozed) expl += " · Snoozed (30m)";
   if (snapshot?.indoor?.sample_at) expl += ` · Updated ${V.formatRelativeAge(snapshot.indoor.sample_at, nowSec)}`;
   document.querySelector("#explanation").textContent = expl;
@@ -648,12 +723,19 @@ function render(snapshot) {
   const nCard = document.querySelector("#notify-advisor-card");
   nCard.dataset.level = severity ?? "WAIT";
   const nPill = document.querySelector("#notify-adv-pill");
-  nPill.textContent = severity ?? "WAIT";
+  nPill.textContent = ovPill.textContent;
   nPill.dataset.tone = ovPill.dataset.tone;
   document.querySelector("#notify-adv-heading").textContent = recHeadline;
   document.querySelector("#notify-adv-detail").textContent = expl;
   document.querySelector("#live-snooze").disabled = !ready || Boolean(rec?.snoozed);
 
+}
+
+function renderRoom(snapshot) {
+  const nowSec = snapshot?.generated_at;
+  const indoor = snapshot?.indoor?.data;
+  const weather = snapshot?.weather?.data;
+  const aqi = snapshot?.aqi?.data;
   document.querySelector("#indoor-state").textContent = V.timestamp(snapshot?.indoor, "Indoor sensors", nowSec);
   document.querySelector("#outdoor-state").textContent = snapshot?.weather?.sample_at ? `Modeled · ${V.formatRelativeAge(snapshot.weather.sample_at, nowSec)}` : "Modeled estimates";
 
@@ -671,19 +753,19 @@ function render(snapshot) {
     ["US AQI", aqi ? `${aqi.us_aqi} (${V.aqiCategory(aqi.us_aqi).label})` : null],
   ]);
 
-  V.renderWeather(snapshot);
-  V.renderTransmission(snapshot?.transmission, nowSec);
-  V.renderNas(snapshot?.nas, nowSec);
-  V.renderBackup(snapshot?.backup, nowSec);
-  V.renderNetwork(snapshot?.network, snapshot?.routers, nowSec, snapshot?.router_labels);
-  V.renderInfraSummary(snapshot);
+}
 
+function renderDiagnostics(snapshot) {
+  const status = snapshot?.status?.data;
+  const indoor = snapshot?.indoor?.data;
+  const weather = snapshot?.weather?.data;
+  const aqi = snapshot?.aqi?.data;
   const feedSummary = ["indoor", "weather", "aqi", "forecast", "transmission", "nas", "backup", "network", "routers"]
     .map(k => `${k}:${snapshot?.[k]?.state ?? "missing"}`).join(" · ");
   document.querySelector("#system-summary").textContent = snapshot?.fixture ? "Fixture diagnostics" : `Feeds: ${feedSummary}`;
   V.renderReadings("diagnostics", [
     ["Firmware", status?.fw],
-    ["Broker", snapshot?.broker_connected ? "Connected" : "Disconnected"],
+    ["Message service", snapshot?.broker_connected ? "Connected" : "Disconnected"],
     ["Free heap", V.measurement(indoor?.heap, "B")],
     ["Weather source", weather?.src],
     ["Air quality source", aqi?.src],
@@ -700,10 +782,6 @@ function render(snapshot) {
     webuiWrap.hidden = true;
   }
 
-  renderDisplayView();
-  if (state.settingsLoaded) renderSettingsForm();
-  if (state.lightingLoaded) renderLightingForm();
-  updatePagesOledPreview(state.previewedPage);
 }
 
 // Export / Import & Browser-Local Profiles (delegated to dashboard-views.js)
@@ -711,7 +789,17 @@ function applyImportedDraft(cfg) {
   state.draft.pages = clone(cfg.pages);
   state.draft.display = clone(cfg.display);
   state.draft.settings = clone(cfg.settings);
-  if (cfg.lighting) state.draft.lighting = clone(cfg.lighting);
+  if (cfg.lighting) {
+    const regional = state.draft.lighting.regional;
+    state.draft.lighting = clone(cfg.lighting);
+    if (state.regionalPm && !Number.isInteger(state.draft.lighting.regional))
+      state.draft.lighting.regional = regional;
+  }
+  if (cfg.appearance && window.Cgdn1Appearance) {
+    state.draft.appearance = window.Cgdn1Appearance.sanitizeAppearance(cfg.appearance);
+    appearanceCtrl?.writeFormFromDraft(state.draft.appearance);
+    appearanceCtrl?.renderPreview();
+  }
   P.renderPageDraft(pageCtx());
   renderDisplayView();
   if (state.settingsLoaded) renderSettingsForm();
@@ -721,6 +809,8 @@ V.wireConfigAndProfiles({
   draft: state.draft,
   getFw: () => state.gatewayFirmware,
   isV4: () => state.supportsV4Firmware,
+  isV5: () => state.supportsV5Firmware,
+  isV51: () => state.supportsV51Firmware,
   isSmart: () => state.liveSmartPages || state.fixturePages,
   applyImportedDraft,
 });
@@ -728,9 +818,7 @@ V.wireConfigAndProfiles({
 // ============================================================================
 // Event Wiring
 // ============================================================================
-document.querySelector("#live-brightness").oninput = ev => {
-  document.querySelector("#live-brightness-val").textContent = ev.target.value;
-};
+document.querySelector("#live-brightness").oninput = ev => state.brightness.setDraft(Number(ev.target.value));
 document.querySelector("#display-on").onclick = async () => {
   const out = document.querySelector("#display-control-result");
   out.textContent = "Sending Turn on…";
@@ -749,12 +837,10 @@ document.querySelector("#display-off").onclick = async () => {
 };
 document.querySelector("#brightness-control").onsubmit = async ev => {
   ev.preventDefault();
-  const out = document.querySelector("#display-control-result");
-  out.textContent = "Sending brightness…";
-  try {
-    const ack = await liveCommand({ op: "brightness", value: Number(document.querySelector("#live-brightness").value) });
-    out.textContent = `Device brightness is ${ack.value} (${ack.status}).`;
-  } catch (e) { out.textContent = e.message; }
+  const { draft } = state.brightness.view();
+  if (draft === null) return;
+  try { await state.brightness.apply(draft); }
+  catch { /* the brightness status line reports it */ }
 };
 document.querySelector("#display-jump-btn").onclick = () => {
   showPageOnDevice(Number(document.querySelector("#display-jump-page").value), document.querySelector("#display-control-result"));
@@ -777,62 +863,54 @@ document.querySelectorAll(".clock-field").forEach(f => {
     renderDisplayView();
   };
 });
-document.querySelector("#rotation-mode").onchange = ev => {
-  const v = ev.target.value;
-  state.draft.display.rotationOn = v !== "off";
-  state.draft.display.smart = v === "smart";
-  state.draft.pages.rotationOn = v !== "off";
-  state.draft.pages.smart = v === "smart";
-  renderDisplayView();
-  P.renderPageManagerChrome(pageCtx());
-};
-document.querySelector("#rotation-seconds").oninput = ev => {
-  const val = Number(ev.target.value);
-  if (Number.isFinite(val)) { state.draft.display.seconds = val; state.draft.pages.seconds = val; }
-  renderDisplayView();
-};
-document.querySelector("#protection-shift").oninput = ev => { state.draft.display.shift = Number(ev.target.value); renderDisplayView(); };
-document.querySelector("#protection-dim").oninput = ev => { state.draft.display.dim = Number(ev.target.value); renderDisplayView(); };
-document.querySelector("#night-enabled").onchange = ev => { state.draft.display.night = ev.target.checked; renderDisplayView(); };
-
 document.querySelector("#display-discard").onclick = () => {
-  if (!state.auth.display) return;
-  state.draft.display = clone(state.auth.display);
+  if (state.auth.display) state.draft.display = clone(state.auth.display);
+  if (state.auth.appearance) {
+    state.draft.appearance = clone(state.auth.appearance);
+    appearanceCtrl?.writeFormFromDraft(state.draft.appearance);
+    appearanceCtrl?.renderPreview();
+  }
   state.conflict.display = false;
   document.querySelector("#display-op-results").hidden = true;
   renderDisplayView();
 };
 document.querySelector("#display-refresh").onclick = async () => {
   document.querySelector("#display-save-state").textContent = "Refreshing…";
-  try { adoptPageState(await liveCommand({ op: "read_pages" })); }
-  catch (e) { document.querySelector("#display-save-state").textContent = e.message; }
+  try {
+    adoptPageState(await liveCommand({ op: "read_pages" }));
+    if (state.supportsV51Firmware) {
+      adoptAppearance(await liveCommand({ op: "read_appearance" }));
+    }
+  } catch (e) { document.querySelector("#display-save-state").textContent = e.message; }
 };
 document.querySelector("#display-conflict-keep").onclick = () => { state.conflict.display = false; renderDisplayView(); };
 document.querySelector("#display-conflict-load").onclick = () => {
   if (state.auth.display) state.draft.display = clone(state.auth.display);
+  if (state.auth.appearance) {
+    state.draft.appearance = clone(state.auth.appearance);
+    appearanceCtrl?.writeFormFromDraft(state.draft.appearance);
+    appearanceCtrl?.renderPreview();
+  }
   state.conflict.display = false;
   renderDisplayView();
 };
 document.querySelector("#display-apply").onclick = async () => {
-  if (!state.auth.display) return;
+  if (!state.auth.display && !state.supportsV51Firmware) return;
   const steps = [], d = state.draft.display, a = state.auth.display;
-  if (d.style !== a.style || d.fields !== a.fields || d.row !== a.row || d.battery !== a.battery || d.format24 !== a.format24) {
+  if (a && (d.style !== a.style || d.fields !== a.fields || d.row !== a.row || d.battery !== a.battery || d.format24 !== a.format24)) {
     steps.push({
       label: "Clock appearance",
       payload: { op: "clock", style: d.style, fields: d.fields, row: d.row, battery: d.battery, format24: d.format24 },
       onSuccess: ack => adoptPageState(ack),
     });
   }
-  if (d.rotationOn !== a.rotationOn || d.seconds !== a.seconds || (state.liveSmartPages && d.smart !== a.smart)) {
-    const req = { op: "rotation", on: d.rotationOn, seconds: d.seconds };
-    if (state.liveSmartPages) req.smart = d.smart;
-    steps.push({ label: "Auto-rotation", payload: req, onSuccess: ack => adoptPageState(ack) });
-  }
-  if (d.shift !== a.shift || d.dim !== a.dim) {
-    steps.push({ label: "OLED protection", payload: { op: "protection", shift: d.shift, dim: d.dim }, onSuccess: ack => adoptPageState(ack) });
-  }
-  if (d.night !== a.night) {
-    steps.push({ label: "Night mode", payload: { op: "night", on: d.night }, onSuccess: ack => adoptPageState(ack) });
+  if (state.supportsV51Firmware && window.Cgdn1Appearance &&
+      window.Cgdn1Appearance.countChanges(state.draft.appearance, state.auth.appearance) > 0) {
+    steps.push({
+      label: "Appearance & typography",
+      payload: window.Cgdn1Appearance.appearancePayload(state.draft.appearance),
+      onSuccess: ack => adoptAppearance(ack),
+    });
   }
   if (!steps.length) return;
   await runBatchCommands(steps, document.querySelector("#display-save-state"), document.querySelector("#display-op-results"), "display");
@@ -904,6 +982,21 @@ document.querySelector("#page-read").onclick = async () => {
   try { adoptPageState(await liveCommand({ op: "read_pages" })); }
   catch (e) { document.querySelector("#page-save-state").textContent = e.message; }
 };
+document.querySelector("#page-restore-dismissed").onclick = async ev => {
+  const btn = ev.currentTarget, out = document.querySelector("#page-restore-dismissed-result");
+  if (!link().ready) return;
+  btn.dataset.busy = "1"; btn.disabled = true; out.textContent = "Restoring dismissed screens…";
+  try {
+    const ack = await liveCommand({ op: "restore_dismissed" });
+    out.textContent = ack.status === "applied" ? "Dismissed screens restored." : `Not applied (${ack.status}).`;
+    if (ack.status === "applied") {
+      state.dismissedPages = ack.dismissed ?? 0;
+      P.syncDismissedState(pageCtx());
+      try { adoptPageState(await liveCommand({ op: "read_pages" })); } catch {}
+    }
+  } catch (e) { out.textContent = e.message; }
+  finally { delete btn.dataset.busy; btn.disabled = !link().ready; }
+};
 document.querySelector("#pages-conflict-keep").onclick = () => { state.conflict.pages = false; P.renderPageManagerChrome(pageCtx()); };
 document.querySelector("#pages-conflict-load").onclick = () => {
   if (state.auth.pages) {
@@ -916,19 +1009,10 @@ document.querySelector("#page-apply").onclick = async ev => {
   const btn = ev.currentTarget;
   const errors = P.validatePagesDraft(state.draft.pages, state.liveSmartPages || state.fixturePages);
   if (errors.length) { document.querySelector("#page-save-state").textContent = errors[0]; return; }
-  const d = state.draft.pages, a = state.auth.pages || P.defaultPagesDraft(state.supportsV4Firmware);
+  const d = state.draft.pages, a = state.auth.pages || P.defaultPagesDraft(state.supportsV4Firmware, state.supportsV5Firmware);
   const steps = [];
-  const layoutChanged = !state.auth.pages || d.order.join() !== a.order.join() || d.visible !== a.visible ||
-    d.rotate !== a.rotate || d.home !== a.home || d.returnMinutes !== a.returnMinutes ||
-    d.attention !== a.attention || d.assistant !== a.assistant || d.forecast !== a.forecast ||
-    !eqJson(d.sensors, a.sensors) || !eqJson(d.infraModes, a.infraModes);
-  if (layoutChanged) {
-    const payload = {
-      op: state.liveSmartPages ? "smart_pages" : "pages",
-      order: d.order.map(p => p.toString(16)).join(""),
-      visible: d.visible, rotate: d.rotate, home: d.home, return_minutes: d.returnMinutes,
-    };
-    if (state.liveSmartPages) payload.sensors = P.encodeSensors(d);
+  const payload = P.pageLayoutCommand(d, state.auth.pages, state.liveSmartPages, state.supportsV5Firmware);
+  if (payload) {
     steps.push({ label: "Pages & targets", payload, onSuccess: ack => adoptPageState(ack) });
   }
   if (!state.auth.pages || d.rotationOn !== a.rotationOn || d.seconds !== a.seconds || (state.liveSmartPages && d.smart !== a.smart)) {
@@ -996,188 +1080,42 @@ document.querySelector("#lighting-conflict-load").onclick = () => {
 document.querySelector("#lighting-form").onsubmit = async ev => {
   ev.preventDefault();
   const l = state.draft.lighting;
+  const payload = { op: "lighting", mode: l.mode, scale: l.scale, brightness: l.brightness,
+    manual_brightness: l.manual_brightness, color: l.color.slice(1) };
+  if (state.regionalPm && l.regional !== state.auth.lighting.regional) payload.regional = l.regional;
   await runBatchCommands([{
     label: "RGB status light",
-    payload: { op: "lighting", mode: l.mode, scale: l.scale, brightness: l.brightness, manual_brightness: l.manual_brightness, color: l.color.slice(1) },
+    payload,
     onSuccess: ack => adoptLighting(ack),
   }], document.querySelector("#lighting-feedback"));
   renderLightingForm();
 };
-
-// Settings
-[
-  ["#set-pm25-thresh", "pm25_thresh", "number"], ["#set-co2-thresh", "co2_thresh", "number"],
-  ["#set-protect-mode", "protect_mode", "number"], ["#set-dim-after", "dim_after", "number"],
-  ["#set-sleep-after", "sleep_after", "number"], ["#set-shift-sec", "shift", "number"],
-  ["#set-dim-pct", "dim", "number"], ["#set-touch-wake", "touch_wake", "bool"],
-  ["#set-night-start", "night_start", "number"], ["#set-night-end", "night_end", "number"],
-  ["#set-night-active", "night", "bool"], ["#set-notify-on", "notify_on", "bool"],
-  ["#set-notify-adv", "notify_adv", "bool"], ["#set-notify-wake", "notify_wake", "bool"],
-  ["#set-notify-quiet", "notify_quiet", "bool"], ["#set-notify-led", "notify_led", "bool"],
-  ["#set-notify-ttl", "notify_ttl", "number"],
-].forEach(([sel, key, kind]) => {
-  const el = document.querySelector(sel);
-  el.addEventListener(kind === "bool" || el.tagName === "SELECT" ? "change" : "input", () => {
-    state.draft.settings[key] = kind === "bool" ? el.checked : Number(el.value);
-    renderSettingsForm();
-  });
-});
-document.querySelectorAll("[data-restore-group]").forEach(btn => {
-  btn.onclick = () => {
-    const defs = defaultSettingsDraft(), grp = btn.dataset.restoreGroup;
-    const keys = grp === "assistant" ? ["pm25_thresh", "co2_thresh"]
-      : grp === "oled" ? ["protect_mode", "dim_after", "sleep_after", "shift", "dim", "touch_wake"]
-      : grp === "night" ? ["night_start", "night_end", "night"]
-      : ["notify_on", "notify_adv", "notify_wake", "notify_quiet", "notify_led", "notify_ttl"];
-    keys.forEach(k => { state.draft.settings[k] = defs[k]; });
-    renderSettingsForm();
+document.querySelectorAll("[data-regional-link]").forEach(input => {
+  input.onchange = () => {
+    const l = state.draft.lighting;
+    const bit = Number(input.dataset.regionalLink);
+    l.regional = input.checked ? l.regional | bit : l.regional & ~bit;
+    renderLightingForm();
   };
 });
-document.querySelector("#settings-read").onclick = async () => {
-  const fb = document.querySelector("#settings-feedback");
-  fb.textContent = "Refreshing from device…";
-  try { adoptSettings(await liveCommand({ op: "read_settings" })); fb.textContent = "Refreshed from device."; }
-  catch (e) { fb.textContent = e.message; }
-};
-document.querySelector("#settings-discard").onclick = () => {
-  if (!state.auth.settings) return;
-  state.draft.settings = clone(state.auth.settings);
-  state.conflict.settings = false;
-  document.querySelector("#settings-op-results").hidden = true;
-  renderSettingsForm();
-};
-document.querySelector("#settings-conflict-keep").onclick = () => { state.conflict.settings = false; renderSettingsForm(); };
-document.querySelector("#settings-conflict-load").onclick = () => {
-  if (state.auth.settings) state.draft.settings = clone(state.auth.settings);
-  state.conflict.settings = false;
-  renderSettingsForm();
-};
-document.querySelector("#settings-form").onsubmit = async ev => {
-  ev.preventDefault();
-  if (!state.auth.settings) return;
-  const s = state.draft.settings, a = state.auth.settings, steps = [];
-  const mainKeys = ["protect_mode", "dim_after", "sleep_after", "touch_wake", "night_start", "night_end",
-    "pm25_thresh", "co2_thresh", "notify_on", "notify_adv", "notify_wake", "notify_quiet", "notify_led", "notify_ttl"];
-  if (mainKeys.some(k => s[k] !== a[k])) {
-    const payload = { op: "settings" };
-    mainKeys.forEach(k => { payload[k] = s[k]; });
-    steps.push({ label: "Device preferences", payload, onSuccess: ack => adoptSettings(ack) });
-  }
-  if (s.shift !== a.shift || s.dim !== a.dim) {
-    steps.push({ label: "Pixel shift & dim %", payload: { op: "protection", shift: s.shift, dim: s.dim }, onSuccess: ack => adoptPageState(ack) });
-  }
-  if (s.night !== a.night) {
-    steps.push({ label: "Night mode toggle", payload: { op: "night", on: s.night }, onSuccess: ack => adoptPageState(ack) });
-  }
-  if (!steps.length) return;
-  await runBatchCommands(steps, document.querySelector("#settings-feedback"), document.querySelector("#settings-op-results"), "settings");
-  renderSettingsForm();
-};
+
+S.wireControls({ state, defaultSettingsDraft, renderSettingsForm, adoptSettings, clone, liveCommand, runBatchCommands, adoptPageState, adoptAppearance });
 
 // Notifications composer
-const textBytes = new TextEncoder();
-const messageEl = document.querySelector("#message");
-const titleEl = document.querySelector("#message-title");
-const notificationFixture = document.querySelector("#notification-fixture");
-
-function previewNotification() {
-  const sizes = [textBytes.encode(titleEl.value).length, textBytes.encode(messageEl.value).length];
-  document.querySelector("#title-count").value = `${sizes[0]} / 48 bytes`;
-  document.querySelector("#count").value = `${sizes[1]} / 180 bytes`;
-  const controls = /[\u0000-\u001f\u007f-\u009f]/;
-  const badTitle = sizes[0] > 48 || controls.test(titleEl.value);
-  const badBody = sizes[1] > 180 || controls.test(messageEl.value);
-  titleEl.setAttribute("aria-invalid", String(badTitle));
-  messageEl.setAttribute("aria-invalid", String(badBody));
-  notificationFixture.querySelector("button[type='submit']").disabled = badTitle || badBody || !messageEl.value.trim();
-  document.querySelector("#message-validation").textContent = badTitle || badBody
-    ? "Use single-line printable text within byte limits." : "Send messages to the OLED over the authenticated LAN gateway.";
-  document.querySelector("#screen").textContent = [titleEl.value, messageEl.value].filter(Boolean).join("\n") || "Your message";
-  const canvas = document.querySelector("#notify-oled-canvas");
-  if (window.Cgdn1OledPreview && canvas) {
-    window.Cgdn1OledPreview.renderNotification(canvas, {
-      title: titleEl.value, body: messageEl.value, urgent: document.querySelector("#notification-urgent").checked,
-    });
-  }
-}
-titleEl.addEventListener("input", previewNotification);
-messageEl.addEventListener("input", previewNotification);
-document.querySelector("#notification-urgent").addEventListener("change", previewNotification);
-
-async function followNotification(id, seconds, generation) {
-  const outcome = document.querySelector("#notification-feedback"), end = Date.now() + (seconds + 36) * 1000;
-  const visible = {
-    displayed: "Device displayed the notification.", completed: "Display duration completed.",
-    dismissed: "Device confirmed dismissal.", expired_before_display: "Expired before display.",
-    cleared: "Device cleared the notification.", dropped: "Device dropped the notification.",
-  };
-  let displayed = false;
-  while (generation === state.noticeGeneration && Date.now() < end) {
-    await new Promise(resolve => setTimeout(resolve, 1500));
-    if (generation !== state.noticeGeneration) return;
-    try {
-      const r = await fetch(`/api/v1/control/notification/${id}`, { cache: "no-store", signal: AbortSignal.timeout(3000) });
-      if (!r.ok) continue;
-      const msg = await r.json();
-      if (msg.id !== id || !Object.hasOwn(visible, msg.response)) continue;
-      outcome.value = visible[msg.response];
-      if (msg.response !== "displayed") return;
-      displayed = true;
-    } catch { /* Resume bounded polling */ }
-  }
-  if (generation === state.noticeGeneration) outcome.value = displayed ? "Display confirmed. Completion unconfirmed." : "Display unconfirmed.";
-}
-
-notificationFixture.addEventListener("submit", async ev => {
-  ev.preventDefault();
-  const button = notificationFixture.querySelector("button[type='submit']");
-  if (button.disabled) return;
-  const feedback = document.querySelector("#notification-feedback"), generation = ++state.noticeGeneration;
-  feedback.value = state.liveControls ? "Waiting for the device…" : "Validating fixture…";
-  button.disabled = true;
-  try {
-    if (state.liveControls) {
-      const ack = await liveCommand({
-        op: "notify", title: titleEl.value, body: messageEl.value,
-        duration: Number(document.querySelector("#notification-duration").value),
-        wake: document.querySelector("#notification-wake").checked, urgent: document.querySelector("#notification-urgent").checked,
-      });
-      feedback.value = ack.status === "accepted" ? "Device queued the message. Display is unconfirmed." : `Device did not queue the message (${ack.status}).`;
-      if (ack.status === "accepted" && /^[0-9a-f]{32}$/.test(ack.id)) followNotification(ack.id, ack.duration, generation);
-      return;
-    }
-    const setup = await fetch("/api/v1/control/session", { cache: "no-store", signal: AbortSignal.timeout(4000) });
-    if (!setup.ok) throw new Error("Fixture unavailable");
-    const { csrf } = await setup.json();
-    const response = await fetch("/api/v1/control/notification", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-CGDN1-CSRF": csrf },
-      signal: AbortSignal.timeout(4000),
-      body: JSON.stringify({
-        title: titleEl.value, body: messageEl.value, duration: Number(document.querySelector("#notification-duration").value),
-        wake: document.querySelector("#notification-wake").checked, urgent: document.querySelector("#notification-urgent").checked,
-      }),
-    });
-    if (response.status === 429) { feedback.value = "Fixture rate limit reached."; return; }
-    const outcome = response.ok ? await response.json() : null;
-    feedback.value = outcome?.fixture && outcome.status === "validated" ? "Fixture validated. No device message was sent." : "Fixture rejected the message.";
-  } catch {
-    feedback.value = state.liveControls ? "Device response unconfirmed." : "Fixture response unavailable.";
-  } finally {
-    previewNotification();
-  }
-});
+const notifyCtrl = window.Cgdn1Notifications?.init({
+  state, liveCommand, getProductivity: () => productivityCtrl, getSnapshot: () => state.lastOverview,
+}) || null;
 
 // History, Navigation, Theme & Polling
+V.bindRoomReports();
+window.Cgdn1History?.bind();
 const metricEl = document.querySelector("#history-metric");
 metricEl.addEventListener("change", () => V.refreshHistory(metricEl, state.draft.settings));
 V.refreshHistory(metricEl, state.draft.settings);
 setInterval(() => { if (!document.querySelector("#overview").hidden) V.refreshHistory(metricEl, state.draft.settings); }, 60000);
 
-const navLinks = new Map(Array.from(document.querySelectorAll("nav a")).map(link => [link.hash, link]));
 function ensureSectionLoaded(hash) {
-  const ready = state.liveControls && state.lastOverview?.status?.data?.state === "online";
-  if (!ready) return;
+  if (!link().ready) return;
   if (hash === "#settings" && state.supportsV4Firmware && !state.settingsLoaded) {
     liveCommand({ op: "read_settings" }).then(adoptSettings).catch(() => {});
   } else if (hash === "#lighting" && state.liveSmartPages && !state.lightingLoaded) {
@@ -1185,23 +1123,53 @@ function ensureSectionLoaded(hash) {
   } else if ((hash === "#display" || hash === "#pages") && state.supportsSmartFirmware && !state.livePages) {
     liveCommand({ op: "read_pages" }).then(adoptPageState).catch(() => {});
   }
-}
-function navigate() {
-  const active = navLinks.has(location.hash) ? location.hash : "#overview";
-  for (const [hash, link] of navLinks) {
-    document.querySelector(hash).hidden = hash !== active;
-    if (hash === active) link.setAttribute("aria-current", "page");
-    else link.removeAttribute("aria-current");
+  if ((hash === "#display" || hash === "#settings") && state.supportsV51Firmware && !state.appearanceLoaded) {
+    liveCommand({ op: "read_appearance" }).then(adoptAppearance).catch(() => {});
   }
-  document.querySelector("#page-title").textContent = navLinks.get(active).textContent.trim();
+}
+
+let appearanceCtrl = window.Cgdn1Appearance?.wireDashboard(state, { renderSettingsForm, renderDisplayView }) || null;
+function adoptAppearance(ack, confirmed = false) {
+  if (ack?.status !== "applied" || !window.Cgdn1Appearance) return;
+  const clean = window.Cgdn1Appearance.sanitizeAppearance(ack);
+  const wasDirty = window.Cgdn1Appearance.countChanges(state.draft.appearance, state.auth.appearance) > 0;
+  state.auth.appearance = clone(clean);
+  state.appearanceLoaded = true;
+  if (!wasDirty) {
+    state.draft.appearance = clone(clean);
+    appearanceCtrl?.writeFormFromDraft(state.draft.appearance);
+  }
+  if (typeof ack.shift_on === "boolean" && [1, 2].includes(ack.shift_dist)) {
+    state.protectionReadback = { shift_on: ack.shift_on, shift_dist: ack.shift_dist };
+    if (state.auth.settings) S.mergeReadback(state, state.protectionReadback, confirmed);
+  }
+  const offEl = document.querySelector("#shift-live-offset");
+  if (offEl && typeof ack.shift_x === "number" && typeof ack.shift_y === "number") {
+    offEl.textContent = `Live offset: (${ack.shift_x >= 0 ? "+" : ""}${ack.shift_x}, ${ack.shift_y >= 0 ? "+" : ""}${ack.shift_y})`;
+  }
+  appearanceCtrl?.renderPreview();
+  if (state.settingsLoaded) renderSettingsForm();
+  renderDisplayView();
+}
+S.wire(state, renderSettingsForm, liveCommand, adoptAppearance);
+productivityCtrl = window.Cgdn1Productivity?.init({ liveCommand, onScheduleChange: () => notifyCtrl?.updateCapabilities() });
+const showDisclosure = S.wireDisclosure();
+const shell = H.init({ state, liveCommand, adoptLighting, brightness: state.brightness, productivity: () => productivityCtrl });
+function navigate() {
+  const { active } = shell.navigate(location.hash);
+  showDisclosure(active);
   ensureSectionLoaded(active);
+  if (active === "#insights") window.Cgdn1Insights?.refreshIntel?.(state, true);
+  if (active === "#productivity") productivityCtrl?.refresh();
+  if (active === "#history") window.Cgdn1History?.refresh();
 }
 addEventListener("hashchange", navigate);
 navigate();
 
 const theme = document.querySelector("#theme");
-const storedTheme = localStorage.getItem("dashboard-theme");
-if (["light", "dark", "system"].includes(storedTheme)) theme.value = storedTheme;
+let storedTheme = null;
+try { storedTheme = localStorage.getItem("dashboard-theme"); } catch { /* storage unavailable */ }
+theme.value = ["light", "dark", "system"].includes(storedTheme) ? storedTheme : "dark";
 document.body.dataset.theme = theme.value;
 theme.addEventListener("change", () => {
   document.body.dataset.theme = theme.value;
@@ -1209,14 +1177,19 @@ theme.addEventListener("change", () => {
 });
 
 async function refresh() {
+  let snapshot = null;
   try {
     const response = await fetch("/api/v1/overview", { cache: "no-store", signal: AbortSignal.timeout(5000) });
-    if (!response.ok) throw new Error("Overview unavailable");
-    render(await response.json());
-  } catch {
-    render(null);
+    if (response.ok) snapshot = await response.json();
+  } catch { /* unreachable */ }
+  try {
+    render(snapshot && typeof snapshot === "object" ? snapshot : null);
+    await window.Cgdn1Insights?.refreshIntel?.(state, false);
+  } catch (error) {
+    console.error("Dashboard refresh failed", error);
+  } finally {
+    setTimeout(refresh, 15000);
   }
-  setTimeout(refresh, 15000);
 }
 
 for (const [sel, key] of [["#display-edit-cards", "display"], ["#page-manager", "pages"], ["#settings-form", "settings"]]) {
@@ -1227,7 +1200,40 @@ document.querySelector("#display-discard").addEventListener("click", () => { sta
 document.querySelector("#page-discard").addEventListener("click", () => { state.lastResultMsg.pages = ""; P.renderPageDraft(pageCtx()); });
 document.querySelector("#settings-discard").addEventListener("click", () => { state.lastResultMsg.settings = ""; renderSettingsForm(); });
 
+let redirectingToLogin = false;
+function returnToLogin() {
+  if (redirectingToLogin) return;
+  redirectingToLogin = true;
+  state.csrf = null;
+  if (typeof globalThis.location?.replace === "function") globalThis.location.replace("/");
+}
+if (typeof globalThis.fetch === "function") {
+  const rawFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input, init) => {
+    const res = await rawFetch(input, init);
+    const u = typeof input === "string" ? input : input?.url || "";
+    if (res?.status === 401 && u.includes("/api/") && !u.endsWith("/api/v1/auth/login")) returnToLogin();
+    return res;
+  };
+}
+(async () => {
+  const btn = document.querySelector("#auth-logout");
+  if (!btn || typeof globalThis.fetch !== "function") return;
+  try {
+    const res = await fetch("/api/v1/auth/session", { cache: "no-store" });
+    if (res.ok && (await res.json())?.authenticated === true) {
+      btn.hidden = false;
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try { await fetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+        returnToLogin();
+      });
+    }
+  } catch {}
+})();
+
+P.bindPresetTransfer();
 P.renderPageDraft(pageCtx());
 renderDisplayView();
-previewNotification();
+notifyCtrl?.render();
 refresh();

@@ -310,7 +310,13 @@ function eval_link(state, events, notifications, cfg, now, maint, key, ok, cat, 
     return [next_state, fails];
 }
 
+let broker = null;
+let broker_port = 1883;
+let outbound_topics = {};
+
 function mqtt_publish(topic, payload, retain, expiry) {
+    if (!broker)
+        return false;
     topic = outbound_topics[topic] ?? topic;
     if (type(topic) != 'string' || !match(topic, /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+){1,6}$/) || length(topic) > 128)
         return false;
@@ -329,18 +335,131 @@ function mqtt_publish(topic, payload, retain, expiry) {
     return p.close() == 0;
 }
 
+function evaluate_sample(state, cfg, s) {
+    const now = s.now;
+    const maint = in_maint(now, cfg.tz_offset_s, cfg.maint_start_min, cfg.maint_end_min);
+    const events = [];
+    const notifications = [];
+
+    const up_s = s.up_s;
+    if (up_s != null) {
+        const boot_ts = now - up_s;
+        const boot_maint = in_maint(boot_ts, cfg.tz_offset_s, cfg.maint_start_min, cfg.maint_end_min);
+        const mid_drop = state.initialized && state.prev_up_s != null && up_s < state.prev_up_s;
+        const fresh_unplanned = !state.initialized && up_s < 300 && !boot_maint;
+        if ((mid_drop && !maint && !boot_maint) || fresh_unplanned) {
+            state.restarted_until = now + cfg.restart_hold_s;
+            emit(state, events, notifications, cfg, now, 'restart', 'host', 'restarted', 'uptime_reset',
+                 'Collector host restarted', 'Unexpected collector host restart outside maintenance.', 25);
+        }
+        state.prev_up_s = up_s;
+    }
+    const restarted = now < (state.restarted_until ?? 0);
+
+    const load = s.load;
+    const ram_pct = s.ram_pct, ram_mb = s.ram_mb, temp_c = s.temp_c;
+    const rx_b = s.rx_b, tx_b = s.tx_b;
+    let rx_kbs = null, tx_kbs = null;
+    if (rx_b != null && tx_b != null && state.prev_net_ts != null && now > state.prev_net_ts &&
+        state.prev_rx != null && state.prev_tx != null && rx_b >= state.prev_rx && tx_b >= state.prev_tx) {
+        const dt = (now - state.prev_net_ts) * 1.0;
+        rx_kbs = round_num((rx_b - state.prev_rx) / 1024.0 / dt, 10);
+        tx_kbs = round_num((tx_b - state.prev_tx) / 1024.0 / dt, 10);
+    }
+    if (rx_b != null && tx_b != null) {
+        state.prev_net_ts = now;
+        state.prev_rx = rx_b;
+        state.prev_tx = tx_b;
+    }
+
+    const svc_down = s.svc_down;
+    const ts_state = s.ts_state, ts_online = s.ts_online, mqtt_ok = s.mqtt_ok;
+
+    const [gw_st] = eval_link(state, events, notifications, cfg, now, maint, 'gw', s.gw_ok, 'internet', 'Gateway');
+    const [inet_st] = eval_link(state, events, notifications, cfg, now, maint, 'inet', s.inet_ok, 'internet', 'Internet');
+    const [dns_st] = eval_link(state, events, notifications, cfg, now, maint, 'dns', s.dns_ok, 'dns', 'DNS');
+
+    const prev_ts_on = state.link_states['ts_on'];
+    const cur_ts_on = ts_online ? 'ok' : ((ts_state == 'stopped' || ts_state == 'needs_login') ? 'down' : 'unknown');
+    if (state.initialized && prev_ts_on == 'ok' && cur_ts_on == 'down')
+        emit(state, events, notifications, cfg, now, 'tailscale', 'tailscale', 'down', ts_state,
+             'Tailscale offline', 'Collector Tailscale is ' + ts_state + '.', 25);
+    else if (state.initialized && prev_ts_on == 'down' && cur_ts_on == 'ok')
+        emit(state, events, notifications, cfg, now, 'tailscale', 'tailscale', 'recovered', 'running',
+             'Tailscale online', 'Collector Tailscale connection restored.', 25);
+    state.link_states['ts_on'] = cur_ts_on;
+
+    const prev_svc_down = int(state.link_states['svc_down'] ?? 0);
+    if (state.initialized && svc_down > 0 && prev_svc_down == 0)
+        emit(state, events, notifications, cfg, now, 'services', 'host', 'degraded', 'service_missing',
+             'Router service down', sprintf('%d collector service(s) inactive.', svc_down), 25);
+    else if (state.initialized && svc_down == 0 && prev_svc_down > 0)
+        emit(state, events, notifications, cfg, now, 'services', 'host', 'recovered', 'all_running',
+             'Router services ok', 'All monitored collector services are active.', 25);
+    state.link_states['svc_down'] = svc_down;
+
+    const total = length(s.routers);
+    const r_st = ['unknown', 'unknown', 'unknown', 'unknown'];
+    const r_ms = [null, null, null, null];
+    const r_f = [0, 0, 0, 0];
+    let online = 0, any_down = false, any_unknown = false;
+    for (let i = 0; i < total; i++) {
+        const [ok, ms] = s.routers[i];
+        const tag = sprintf('r%d', i + 1);
+        const item = cfg.routers?.[i];
+        const label = type(item) == 'object' && type(item.label) == 'string' &&
+                      match(item.label, /^[A-Za-z0-9 _.-]{1,24}$/) ? item.label : sprintf('Router %d', i + 1);
+        const [st, fl] = eval_link(state, events, notifications, cfg, now, maint, tag, ok, 'routers', label);
+        r_st[i] = st;
+        r_ms[i] = st == 'ok' ? ms : null;
+        r_f[i] = fl;
+        if (st == 'ok') online++;
+        else if (st == 'down') any_down = true;
+        else if (st == 'unknown') any_unknown = true;
+    }
+
+    state.initialized = true;
+
+    let net_err = null;
+    if (gw_st == 'down' || inet_st == 'down' || dns_st == 'down' || svc_down > 0)
+        net_err = 'partial';
+    else if (gw_st == 'unknown' && inet_st == 'unknown' && dns_st == 'unknown')
+        net_err = 'unavailable';
+
+    const routers_err = any_down ? 'partial' : ((any_unknown && online == 0) ? 'unavailable' : null);
+
+    const net_msg = {
+        v: 1, ts: now, ttl: STATUS_TTL, src: 'net',
+        gw: gw_st, inet: inet_st, dns: dns_st,
+        ts_state, ts_online, mqtt: mqtt_ok ? 'ok' : 'degraded',
+        up_s, load, ram_pct, ram_mb, temp_c,
+        rx_kbs, tx_kbs, iface: cfg.iface,
+        maint, restarted, svc_down, err: net_err
+    };
+    const routers_msg = {
+        v: 1, ts: now, ttl: STATUS_TTL, src: 'routers',
+        online, total,
+        r1: r_st[0], r2: r_st[1], r3: r_st[2], r4: r_st[3],
+        r1_ms: r_ms[0], r2_ms: r_ms[1], r3_ms: r_ms[2], r4_ms: r_ms[3],
+        r1_f: r_f[0], r2_f: r_f[1], r3_f: r_f[2], r4_f: r_f[3],
+        maint, err: routers_err
+    };
+    return { net_msg, routers_msg, events, notifications };
+}
+
+if (type(ARGV) == 'array' && ARGV[0] != '--lib') {
 const mode = ARGV[0] ?? '--once';
 const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-net';
 const raw_cfg = load_json(cfg_home + '/targets.json', 8192);
 if (type(raw_cfg) != 'object' || raw_cfg.enabled != true)
     exit(0);
-const broker = raw_cfg.broker;
-const broker_port = raw_cfg.broker_port;
-const outbound_topics = type(raw_cfg.topics) == 'object' ? raw_cfg.topics : {};
+broker = raw_cfg.broker;
+broker_port = raw_cfg.broker_port;
+outbound_topics = type(raw_cfg.topics) == 'object' ? raw_cfg.topics : {};
 if (type(broker) != 'string' || !match(broker, /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/) ||
     type(broker_port) != 'int' || broker_port < 1 || broker_port > 65535)
     exit(2);
-if (type(raw_cfg) != 'object' || raw_cfg.routers != null && (type(raw_cfg.routers) != 'array' || length(raw_cfg.routers) > 4))
+if (raw_cfg.routers != null && (type(raw_cfg.routers) != 'array' || length(raw_cfg.routers) > 4))
     exit(2);
 
 const cfg = {
@@ -370,141 +489,43 @@ const state = load_json(STATE_FILE, 65536) ?? default_state();
 
 function cycle() {
     const now = time();
-    const maint = in_maint(now, cfg.tz_offset_s, cfg.maint_start_min, cfg.maint_end_min);
-    const events = [];
-    const notifications = [];
-
     const up_s = read_uptime_s();
-    if (up_s != null) {
-        const boot_ts = now - up_s;
-        const boot_maint = in_maint(boot_ts, cfg.tz_offset_s, cfg.maint_start_min, cfg.maint_end_min);
-        const mid_drop = state.initialized && state.prev_up_s != null && up_s < state.prev_up_s;
-        const fresh_unplanned = !state.initialized && up_s < 300 && !boot_maint;
-        if ((mid_drop && !maint && !boot_maint) || fresh_unplanned) {
-            state.restarted_until = now + cfg.restart_hold_s;
-            emit(state, events, notifications, cfg, now, 'restart', 'host', 'restarted', 'uptime_reset',
-                 'Collector host restarted', 'Unexpected collector host restart outside maintenance.', 25);
-        }
-        state.prev_up_s = up_s;
-    }
-    const restarted = now < (state.restarted_until ?? 0);
-
     const load = read_load_1m();
     const [ram_pct, ram_mb] = read_ram();
     const temp_c = read_temp_c();
     const [rx_b, tx_b] = read_net_bytes(cfg.iface);
-    let rx_kbs = null, tx_kbs = null;
-    if (rx_b != null && tx_b != null && state.prev_net_ts != null && now > state.prev_net_ts &&
-        state.prev_rx != null && state.prev_tx != null && rx_b >= state.prev_rx && tx_b >= state.prev_tx) {
-        const dt = (now - state.prev_net_ts) * 1.0;
-        rx_kbs = round_num((rx_b - state.prev_rx) / 1024.0 / dt, 10);
-        tx_kbs = round_num((tx_b - state.prev_tx) / 1024.0 / dt, 10);
-    }
-    if (rx_b != null && tx_b != null) {
-        state.prev_net_ts = now;
-        state.prev_rx = rx_b;
-        state.prev_tx = tx_b;
-    }
-
     const gw_ip = cfg.gw == 'auto' ? default_gw() : cfg.gw;
     const [gw_ok] = gw_ip ? probe_reach(gw_ip, cfg.gw_ports) : [null, null];
-    const [inet_ok] = probe_reach(cfg.inet_target, cfg.inet_ports);
+    const [inet_ok] = cfg.inet_target ? probe_reach(cfg.inet_target, cfg.inet_ports) : [null, null];
     const dns_ok = cfg.dns_host && cfg.dns_server ? probe_dns(cfg.dns_host, cfg.dns_server) : null;
-
     const [svc_down_raw, ps_out] = read_services(cfg.services);
     const svc_down = svc_down_raw ?? 0;
     const [ts_state, ts_online] = read_tailscale(ps_out);
     const mqtt_ok = type(ps_out) == 'string' && index(ps_out, 'mosquitto') >= 0;
-
-    const [gw_st] = eval_link(state, events, notifications, cfg, now, maint, 'gw', gw_ok, 'internet', 'Gateway');
-    const [inet_st] = eval_link(state, events, notifications, cfg, now, maint, 'inet', inet_ok, 'internet', 'Internet');
-    const [dns_st] = eval_link(state, events, notifications, cfg, now, maint, 'dns', dns_ok, 'dns', 'DNS');
-
-    const prev_ts_on = state.link_states['ts_on'];
-    const cur_ts_on = ts_online ? 'ok' : ((ts_state == 'stopped' || ts_state == 'needs_login') ? 'down' : 'unknown');
-    if (state.initialized && prev_ts_on == 'ok' && cur_ts_on == 'down')
-        emit(state, events, notifications, cfg, now, 'tailscale', 'tailscale', 'down', ts_state,
-             'Tailscale offline', 'Collector Tailscale is ' + ts_state + '.', 25);
-    else if (state.initialized && prev_ts_on == 'down' && cur_ts_on == 'ok')
-        emit(state, events, notifications, cfg, now, 'tailscale', 'tailscale', 'recovered', 'running',
-             'Tailscale online', 'Collector Tailscale connection restored.', 25);
-    state.link_states['ts_on'] = cur_ts_on;
-
-    const prev_svc_down = int(state.link_states['svc_down'] ?? 0);
-    if (state.initialized && svc_down > 0 && prev_svc_down == 0)
-        emit(state, events, notifications, cfg, now, 'services', 'host', 'degraded', 'service_missing',
-             'Router service down', sprintf('%d collector service(s) inactive.', svc_down), 25);
-    else if (state.initialized && svc_down == 0 && prev_svc_down > 0)
-        emit(state, events, notifications, cfg, now, 'services', 'host', 'recovered', 'all_running',
-             'Router services ok', 'All monitored collector services are active.', 25);
-    state.link_states['svc_down'] = svc_down;
-
-    const total = length(cfg.routers);
-    const r_st = ['unknown', 'unknown', 'unknown', 'unknown'];
-    const r_ms = [null, null, null, null];
-    const r_f = [0, 0, 0, 0];
-    let online = 0, any_down = false, any_unknown = false;
-    for (let i = 0; i < total; i++) {
+    const routers = [];
+    for (let i = 0; i < length(cfg.routers); i++) {
         const item = cfg.routers[i];
-        let ok = null, ms = null;
-        if (type(item) == 'object' && item.local == true) {
-            ok = true;
-            ms = 0;
-        } else if (type(item) == 'object') {
-            const res = probe_reach(item.ip, type(item.ports) == 'array' ? item.ports : cfg.router_ports);
-            ok = res[0];
-            ms = res[1];
-        } else if (type(item) == 'string') {
-            const res = probe_reach(item, cfg.router_ports);
-            ok = res[0];
-            ms = res[1];
-        }
-        const tag = sprintf('r%d', i + 1);
-        const label = type(item) == 'object' && type(item.label) == 'string' &&
-                      match(item.label, /^[A-Za-z0-9 _.-]{1,24}$/) ? item.label : sprintf('Router %d', i + 1);
-        const [st, fl] = eval_link(state, events, notifications, cfg, now, maint, tag, ok, 'routers', label);
-        r_st[i] = st;
-        r_ms[i] = st == 'ok' ? ms : null;
-        r_f[i] = fl;
-        if (st == 'ok') online++;
-        else if (st == 'down') any_down = true;
-        else if (st == 'unknown') any_unknown = true;
+        if (type(item) == 'object' && item.local == true)
+            push(routers, [true, 0]);
+        else if (type(item) == 'object')
+            push(routers, probe_reach(item.ip, type(item.ports) == 'array' ? item.ports : cfg.router_ports));
+        else if (type(item) == 'string')
+            push(routers, probe_reach(item, cfg.router_ports));
+        else
+            push(routers, [null, null]);
     }
-
-    state.initialized = true;
+    const res = evaluate_sample(state, cfg, {
+        now, up_s, load, ram_pct, ram_mb, temp_c, rx_b, tx_b,
+        gw_ok, inet_ok, dns_ok, svc_down, ts_state, ts_online, mqtt_ok, routers
+    });
     save_json(STATE_FILE, state);
 
-    let net_err = null;
-    if (gw_st == 'down' || inet_st == 'down' || dns_st == 'down' || svc_down > 0)
-        net_err = 'partial';
-    else if (gw_st == 'unknown' && inet_st == 'unknown' && dns_st == 'unknown')
-        net_err = 'unavailable';
-
-    const routers_err = any_down ? 'partial' : ((any_unknown && online == 0) ? 'unavailable' : null);
-
-    const net_msg = {
-        v: 1, ts: now, ttl: STATUS_TTL, src: 'net',
-        gw: gw_st, inet: inet_st, dns: dns_st,
-        ts_state, ts_online, mqtt: mqtt_ok ? 'ok' : 'degraded',
-        up_s, load, ram_pct, ram_mb, temp_c,
-        rx_kbs, tx_kbs, iface: cfg.iface,
-        maint, restarted, svc_down, err: net_err
-    };
-    const routers_msg = {
-        v: 1, ts: now, ttl: STATUS_TTL, src: 'routers',
-        online, total,
-        r1: r_st[0], r2: r_st[1], r3: r_st[2], r4: r_st[3],
-        r1_ms: r_ms[0], r2_ms: r_ms[1], r3_ms: r_ms[2], r4_ms: r_ms[3],
-        r1_f: r_f[0], r2_f: r_f[1], r3_f: r_f[2], r4_f: r_f[3],
-        maint, err: routers_err
-    };
-
-    let ok = mqtt_publish(NET_TOPIC, net_msg, true, STATUS_TTL);
-    if (total > 0)
-        ok = mqtt_publish(ROUTERS_TOPIC, routers_msg, true, STATUS_TTL) && ok;
-    for (let ev in events)
+    let ok = mqtt_publish(NET_TOPIC, res.net_msg, true, STATUS_TTL);
+    if (length(cfg.routers) > 0)
+        ok = mqtt_publish(ROUTERS_TOPIC, res.routers_msg, true, STATUS_TTL) && ok;
+    for (let ev in res.events)
         ok = mqtt_publish(EVENT_TOPIC, ev, false, EVENT_TTL) && ok;
-    for (let note in notifications)
+    for (let note in res.notifications)
         ok = mqtt_publish(NOTIFY_TOPIC, note, false, note.ttl) && ok;
     return ok;
 }
@@ -518,4 +539,5 @@ if (mode == '--once') {
     }
 } else {
     exit(2);
+}
 }

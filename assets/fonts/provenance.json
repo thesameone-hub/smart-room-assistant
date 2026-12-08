@@ -12,5 +12,33 @@
     "license": "Apache-2.0",
     "version": "3.008",
     "copyright": "Copyright 2011 Google Inc. All Rights Reserved."
+  },
+  {
+    "path": "inter/Inter-Variable.ttf",
+    "sha256": "29160a80ff49ddcab2c97711247e08b1fab27a484a329ce8b813d820dc559031",
+    "license": "OFL-1.1",
+    "license_file": "inter/OFL.txt",
+    "copyright": "Copyright 2020 The Inter Project Authors (https://github.com/rsms/inter)"
+  },
+  {
+    "path": "atkinson/AtkinsonHyperlegibleNext-Variable.ttf",
+    "sha256": "5a455d1cfa099b601ab70751bb9673e8fe1854dc4500c80e1a220d0d75e31745",
+    "license": "OFL-1.1",
+    "license_file": "atkinson/OFL.txt",
+    "copyright": "Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors (https://github.com/googlefonts/atkinson-hyperlegible-next)"
+  },
+  {
+    "path": "ibm_plex_mono/IBMPlexMono-Medium.ttf",
+    "sha256": "a9b4c49bb299e05b5f6c481e7fb5e78943d2793249a0c8874ab574a2d1ea6755",
+    "license": "OFL-1.1",
+    "license_file": "ibm_plex_mono/OFL.txt",
+    "copyright": "Copyright (c) 2017 IBM Corp. with Reserved Font Name \"Plex\""
+  },
+  {
+    "path": "ibm_plex_mono/IBMPlexMono-Bold.ttf",
+    "sha256": "ac27abd6450a64dd94467580a02fe6235156d5b92f2926ebbc8e7489df64e0be",
+    "license": "OFL-1.1",
+    "license_file": "ibm_plex_mono/OFL.txt",
+    "copyright": "Copyright (c) 2017 IBM Corp. with Reserved Font Name \"Plex\""
   }
 ]

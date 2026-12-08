@@ -12,7 +12,7 @@ using namespace esphome::cgdn1_display;
 
 int main() {
   const PageSettings defaults;
-  assert(defaults.page_mask == ALL_PAGES_V4 && !(defaults.rotation_mask & INFO_MASK));
+  assert(defaults.page_mask == ALL_PAGES_V5 && defaults.rotation_mask == (ALL_PAGES_V5 & ~INFO_MASK));
   assert(defaults.order[2] == FORECAST_PAGE && defaults.order.back() == INFO_PAGE);
 
   // Exact bytes emitted by the previous V0.3.5 writer at 15cc745.
@@ -81,7 +81,7 @@ int main() {
   auto corrupt = wire;
   reinterpret_cast<unsigned char *>(&corrupt)[10] ^= 1;
   assert(decode_page_settings(corrupt).order == defaults.order);
-  assert(decode_page_settings(corrupt).page_mask == ALL_PAGES_V4);
+  assert(decode_page_settings(corrupt).page_mask == defaults.page_mask);
   // Simulate a checksum-valid V0.3.5 record with Info hidden and third in its saved order.
   page_wire::Bytes old;
   std::memcpy(old.data(), &wire, old.size());

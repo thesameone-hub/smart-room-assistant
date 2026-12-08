@@ -1,6 +1,6 @@
 # Installing from factory firmware
 
-A first installation from Qingping firmware into Smart Room Assistant is still being qualified. The current update guide is for monitors that already run compatible ESPHome firmware. If you have a stock monitor, check the [hardware matrix](HARDWARE_COMPATIBILITY.md) and try the [browser demo](../README.md#try-the-dashboard-without-a-device) while the stock route is tested.
+A first installation from Qingping firmware into Smart Room Assistant is still being qualified. The current update guide is for monitors that already run compatible ESPHome firmware. If you have a stock monitor, check the [hardware matrix](HARDWARE_COMPATIBILITY.md) and try the [browser demo](../README.md#try-the-dashboard-demo-no-device-needed) while the stock route is tested.
 
 ## Candidate routes and evidence
 

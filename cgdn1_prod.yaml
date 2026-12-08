@@ -1,4 +1,4 @@
-# CGDN1 Smart Room Assistant V0.4.0 (Developer Preview)
+# CGDN1 Smart Room Assistant V1.0.0-rc3 (Production Firmware)
 #
 # Built on nemethhh/esphome-qingping-cgdn1 + verified safety foundation:
 #   - Verified hardware: CGDN1 Direct-I2C, OLED Panel Variant B (4-bpp, 8 MHz)
@@ -13,7 +13,7 @@
 substitutions:
   name: cgdn1-prod
   friendly_name: "Smart Room Assistant"
-  fw_version: "0.4.0"
+  fw_version: "1.0.0-rc3"
   dashboard_url: ""
   mqtt_device_namespace: "cgdn1"
   # Local timezone for SNTP clock & night mode (IANA or POSIX TZ; works without Home Assistant)
@@ -163,6 +163,79 @@ api:
   encryption:
     key: !secret api_key
   actions:
+    - action: productivity_control
+      variables:
+        command: string
+      then:
+        - script.execute:
+            id: productivity_control_local
+            command: !lambda return command;
+    - action: configure_led_behaviour
+      variables:
+        indication: int
+        animation: int
+        period_seconds: int
+        quiet_percent: int
+      then:
+        - lambda: |-
+            if (id(led_ctrl).configure_behaviour(indication, animation, period_seconds, quiet_percent)) {
+              id(smart_navigation).note_custom_change();
+              id(led_refresh).execute();
+            }
+    - action: configure_palette_colour
+      variables:
+        key: int
+        colour_value: int
+        enabled: bool
+      then:
+        - lambda: |-
+            if (colour_value >= 0 && id(led_ctrl).configure_colour(key, colour_value, enabled)) {
+              id(smart_navigation).note_custom_change();
+              id(led_refresh).execute();
+            }
+    - action: configure_widget_page
+      variables:
+        page_id: int
+        title: string
+        layout: int
+        widgets: string
+        before: int
+        visible: bool
+        rotate: bool
+        home: bool
+      then:
+        - lambda: |-
+            cgdn1_display::WidgetPage page;
+            const auto view = [](const StringRef &s) {
+              return s.empty() ? std::string_view{} : std::string_view{s.c_str(), s.size()};
+            };
+            if (cgdn1_display::widget_page(view(title), layout, view(widgets), before, visible, rotate, home, page) &&
+                id(smart_navigation).configure_widget_page(page_id, page)) {
+              id(sync_page_ring).execute(-1);
+              id(oled_protect_sync).execute();
+            }
+    - action: configure_touch_mappings
+      variables:
+        left: int
+        centre: int
+        right: int
+      then:
+        - lambda: id(smart_navigation).configure_taps(left, centre, right);
+    - action: configure_clock_summary
+      variables:
+        footer: int
+        show_time: bool
+      then:
+        - lambda: id(smart_navigation).configure_clock(footer, show_time);
+    - action: configure_page_dwell
+      variables:
+        page: int
+        seconds: int
+        pinned: bool
+      then:
+        - lambda: |-
+            if (id(smart_navigation).configure_dwell(page, seconds, pinned))
+              id(oled_protect_sync).execute();
     - action: configure_pages
       variables:
         order: string
@@ -173,19 +246,30 @@ api:
       then:
         - lambda: |-
             using namespace cgdn1_display;
-            if (visible < 1 || visible > ALL_PAGES_V4 ||
-                rotate < 0 || rotate > ALL_PAGES_V4 || home < 0 || home >= PAGE_COUNT ||
+            if (visible < 1 || visible > (int) ALL_PAGES ||
+                rotate < 0 || rotate > (int) ALL_PAGES || home < 0 || home >= PAGE_COUNT ||
                 return_minutes < 0 || return_minutes > 15) return;
             auto p = id(ui_prefs).settings();
-            if (order.size() == PAGE_COUNT) {
-              constexpr std::string_view hex14 = "0123456789abcd";
-              for (size_t i = 0; i < PAGE_COUNT; ++i) {
-                const auto pos = hex14.find(order[i]);
-                if (pos == std::string_view::npos) return;
+            if (order.size() == PAGE_COUNT || order.size() == V5_PAGE_COUNT) {
+              for (size_t i = 0; i < order.size(); ++i) {
+                const auto pos = PAGE_ALPHABET.find(order[i]);
+                if (pos >= order.size()) return;
                 p.order[i] = static_cast<uint8_t>(pos);
               }
-            } else if (order.size() == LEGACY_PAGE_COUNT && visible <= ALL_PAGES_V2 &&
-                       rotate <= ALL_PAGES_V2 && home < LEGACY_PAGE_COUNT) {
+              if (order.size() == V5_PAGE_COUNT && !migrate_v5_order(p.order)) return;
+            } else if (order.size() == V4_PAGE_COUNT && visible <= (int) ALL_PAGES_V4 &&
+                       rotate <= (int) ALL_PAGES_V4 && home < (int) V4_PAGE_COUNT) {
+              constexpr std::string_view hex14 = "0123456789abcd";
+              std::array<uint8_t, V4_PAGE_COUNT> v4_order{};
+              for (size_t i = 0; i < V4_PAGE_COUNT; ++i) {
+                const auto pos = hex14.find(order[i]);
+                if (pos == std::string_view::npos) return;
+                v4_order[i] = static_cast<uint8_t>(pos);
+              }
+              if (v4_order.back() != INFO_PAGE) return;
+              p.order = migrate_v4_order(v4_order);
+            } else if (order.size() == LEGACY_PAGE_COUNT && visible <= (int) ALL_PAGES_V2 &&
+                       rotate <= (int) ALL_PAGES_V2 && home < (int) LEGACY_PAGE_COUNT) {
               std::array<uint8_t, LEGACY_PAGE_COUNT> legacy{};
               for (size_t i = 0; i < LEGACY_PAGE_COUNT; ++i) {
                 const char ch = order[i];
@@ -226,6 +310,7 @@ api:
             if (!smart_wire::from_hex({blob.c_str(), blob.size()}, bytes) ||
                 !smart_wire::decode(bytes.data(), blob.size() / 2, settings) ||
                 !id(ui_prefs).update(settings, millis(), true)) return;
+            id(oled_preset_applied) = false;
             id(clock_format).publish_state(settings.clock_24h ? "24-hour" : "12-hour (AM/PM)");
             id(clock_style).publish_state(CLOCK_STYLE_NAMES[settings.style]);
             id(oled_shift_sec).publish_state(settings.shift_interval_s);
@@ -240,6 +325,7 @@ api:
             if (!id(ui_prefs_ready) || !id(pages).begun() ||
                 !id(smart_navigation).show(id(ui_prefs).settings(), page, millis()))
               return;
+            if (page != PRODUCTIVITY_PAGE) id(productivity).release_hold();
             id(apply_page_layout).execute(page);
     - action: restore_oled_pages
       then:
@@ -255,6 +341,15 @@ api:
             p.assistant_conditional = defaults.assistant_conditional;
             p.forecast_conditional = defaults.forecast_conditional;
             p.infra_modes = defaults.infra_modes;
+            p.intel_modes = defaults.intel_modes;
+            p.follow_pm25 = defaults.follow_pm25;
+            p.follow_co2 = defaults.follow_co2;
+            p.pred_enabled = defaults.pred_enabled;
+            p.pred_horizon_idx = defaults.pred_horizon_idx;
+            p.notify_pred = defaults.notify_pred;
+            p.notify_vent = defaults.notify_vent;
+            p.notify_action = defaults.notify_action;
+            p.vent_guidance = defaults.vent_guidance;
             p.order = defaults.order;
             p.page_mask = defaults.page_mask;
             p.rotation_mask = defaults.rotation_mask;
@@ -296,6 +391,15 @@ api:
         - lambda: |-
             if (!id(notify_enabled).state) return;
             if (id(notify_quiet_night).state && id(night_engine).active() && !urgent) return;
+            const auto policy = id(productivity).alert_policy(cgdn1_productivity::Category::General);
+            if (!policy.enabled || body.empty()) return;
+            if (!policy.oled) {
+              if (policy.led) {
+                id(productivity_led_colour) = 8;
+                id(productivity_led_until) = millis() + 5000;
+              }
+              return;
+            }
             cgdn1_notify::Message m;
             m.id = "custom";
             m.title = title.str().substr(0, 48);
@@ -305,7 +409,8 @@ api:
             const int raw_ttl = ttl_s > 0 ? ttl_s : (def_ttl > 0 ? def_ttl : 20);
             m.timeout_s = std::max(5, std::min(120, raw_ttl));
             m.urgent = urgent;
-            m.wake = wake && id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
+            m.led = policy.led;
+            m.wake = policy.wake && wake && id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
             if (!left_label.empty()) m.labels[cgdn1_notify::TAP_LEFT] = left_label.str().substr(0, 20);
             if (!right_label.empty()) m.labels[cgdn1_notify::TAP_RIGHT] = right_label.str().substr(0, 20);
             if (id(notify_q).push(std::move(m))) {
@@ -675,6 +780,20 @@ binary_sensor:
 # --- Custom OLED Message Inputs (RAM-only, Web UI + HA) ------------------------------------
 text:
   - platform: template
+    id: productivity_input
+    name: "Productivity command"
+    mode: text
+    max_length: 96
+    optimistic: true
+    restore_value: false
+    set_action:
+      - script.execute:
+          id: productivity_control_local
+          command: !lambda return x;
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 51
+  - platform: template
     id: custom_msg_title
     name: "Message title (max 48)"
     icon: mdi:message-text-outline
@@ -702,6 +821,33 @@ text:
 # --- Buttons -------------------------------------------------------------------------------
 button:
   - platform: template
+    name: "Start 5-minute timer"
+    on_press:
+      - script.execute:
+          id: productivity_control_local
+          command: "timer start 0 300"
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 50
+  - platform: template
+    name: "Start stopwatch"
+    on_press:
+      - script.execute:
+          id: productivity_control_local
+          command: "stopwatch start"
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 52
+  - platform: template
+    name: "Start classic focus"
+    on_press:
+      - script.execute:
+          id: productivity_control_local
+          command: "focus start 25 5 15 4 0 1 0"
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 53
+  - platform: template
     id: send_custom_msg_btn
     name: "Send custom message"
     icon: mdi:send
@@ -722,6 +868,15 @@ button:
             return;
           }
           if (body.size() > 180) body.resize(180);
+          const auto policy = id(productivity).alert_policy(cgdn1_productivity::Category::General);
+          if (!policy.enabled || !policy.oled) {
+            if (policy.enabled && policy.led) {
+              id(productivity_led_colour) = 8;
+              id(productivity_led_until) = millis() + 5000;
+            }
+            id(last_notify_outcome).publish_state("General message OLED alert disabled");
+            return;
+          }
           std::string title = id(custom_msg_title).state;
           if (title.size() > 48) title.resize(48);
           cgdn1_notify::Message m;
@@ -730,7 +885,8 @@ button:
           m.text = body;
           const int ttl = std::max(5, std::min(120, (int) lroundf(id(notify_default_ttl).state)));
           m.timeout_s = ttl;
-          m.wake = id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
+          m.led = policy.led;
+          m.wake = policy.wake && id(notify_wake).state && !(id(notify_quiet_night).state && id(night_engine).active());
           m.labels[cgdn1_notify::TAP_RIGHT] = "OK";
           if (id(notify_q).push(std::move(m))) {
             char st[64];
@@ -752,6 +908,17 @@ button:
           id(notify_q).clear("");
           id(last_notify_outcome).publish_state("Cleared active and queued messages");
           id(notify_sync).execute();
+  - platform: template
+    id: restore_dismissed_btn
+    name: "Restore dismissed screens"
+    icon: mdi:eye-refresh-outline
+    web_server:
+      sorting_group_id: grp_diag
+      sorting_weight: 95
+    on_press:
+      - lambda: |-
+          id(smart_navigation).restore_dismissed();
+          id(sync_page_ring).execute(-1);
   - platform: template
     id: ack_advisory_btn
     name: "Snooze advice (30 min)"
@@ -906,6 +1073,7 @@ event:
       - swipe_left
       - swipe_right
       - dismissed
+      - snoozed
       - timeout
       - cleared
 
@@ -940,11 +1108,13 @@ cgdn1_touch:
     - lambda: |-
         if (id(touch_wake)) return;
         if (gesture == "long_touch") {
+          id(detail_view).close();
           id(net_status_popup).execute();
           return;
         }
         if (id(notify_q).active()) {
-          id(notify_q).gesture(gesture);
+          id(detail_view).close();
+          id(notify_q).gesture(gesture, millis());
           id(notify_sync).execute();
           return;
         }
@@ -952,20 +1122,72 @@ cgdn1_touch:
         using namespace cgdn1_display;
         if (!id(pages).begun()) return;
         const auto &layout = id(active_page_layout);
-        if (gesture == "tap_centre" && layout.ids[id(pages).page()] == ASSISTANT_PAGE) {
-          id(advisor_engine).acknowledge(now);
-          id(advisor_refresh).execute();
-          if (id(oled).is_on()) id(oled).update();
+        const int page = layout.ids[id(pages).page()];
+        auto &nav = id(smart_navigation);
+        using Tap = SmartNavigation::Tap;
+        if (gesture == "swipe_left" || gesture == "swipe_right") {
+          id(detail_view).close();
+          const bool had_lease = nav.showing_lease();
+          const bool had_hold = id(productivity).holding();
+          nav.cancel_lease();
+          if (had_hold) id(productivity).release_hold();
+          if (gesture == "swipe_left") id(pages).next(now);
+          else id(pages).prev(now);
+          if (had_lease || had_hold) id(sync_page_ring).execute(-1);
+          if (had_hold) id(oled_protect_sync).execute();
           return;
         }
-        if (gesture == "swipe_left" || gesture == "tap_left") {
-          id(pages).next(now);
-        } else if (gesture == "swipe_right" || gesture == "tap_right") {
-          id(pages).prev(now);
+        const int pos = gesture == "tap_left" ? 0 : gesture == "tap_centre" ? 1 : gesture == "tap_right" ? 2 : -1;
+        if (pos < 0) return;
+        // Swipes are the only way to move between pages; taps never navigate (Next/Previous fall back to default).
+        const Tap action = nav.effective_tap(pos);
+        if (action == Tap::Dismiss || action == Tap::Snooze) {
+          id(detail_view).close();
+          // Snooze on the advice page snoozes the advice itself (30 min); exempt pages never dismiss/snooze/navigate.
+          if (action == Tap::Snooze && page == ASSISTANT_PAGE) {
+            id(advisor_engine).acknowledge(now);
+            id(advisor_refresh).execute();
+            return;
+          }
+          const int ret_page = nav.attention_return_page();
+          if (nav.leave_page(page, action == Tap::Snooze, now)) {
+            if (page == PRODUCTIVITY_PAGE) id(productivity).release_hold();
+            id(sync_page_ring).execute(ret_page);
+            if (page == PRODUCTIVITY_PAGE) id(oled_protect_sync).execute();
+            if (id(oled).is_on()) id(oled).update();
+          }
+          return;
         }
+        if (page == PRODUCTIVITY_PAGE) {
+          using namespace cgdn1_productivity;
+          id(productivity_tick).execute();
+          auto &engine = id(productivity);
+          if (auto *session = engine.selected_session()) {
+            const bool ok = (session->state == State::Complete && engine.selected_view() == View::Timer)
+                ? engine.command(*session, cgdn1_productivity::Action::Reset, now)
+                : engine.command(*session, session->state == State::Running ? cgdn1_productivity::Action::Pause : cgdn1_productivity::Action::Resume, now);
+            if (ok) {
+              id(productivity_apply_focus).execute();
+              id(productivity_tick).execute();
+              id(oled_protect_sync).execute();
+              if (id(oled).is_on()) id(oled).update();
+            }
+          }
+          return;
+        }
+        if (id(detail_view).toggle(page, now) && id(oled).is_on()) id(oled).update();
+
 
 # --- Globals (2 NVS blobs for tcomp state; all others RAM-only) ----------------------------
 globals:
+  - id: productivity
+    type: esphome::cgdn1_productivity::Engine
+  - id: productivity_led_until
+    type: uint32_t
+    initial_value: '0'
+  - id: productivity_led_colour
+    type: int
+    initial_value: '8'
   - id: tc_engine
     type: tcomp::Engine
   - id: tc_saved
@@ -983,6 +1205,8 @@ globals:
     type: cgdn1_display::PagePreferences
   - id: smart_navigation
     type: cgdn1_display::SmartNavigation
+  - id: detail_view
+    type: cgdn1_display::DetailViewState
   - id: active_page_layout
     type: cgdn1_display::VisiblePages
     initial_value: 'cgdn1_display::visible_pages(cgdn1_display::PageSettings{})'
@@ -1022,6 +1246,24 @@ globals:
     type: cgdn1_advisor::TrendTracker
   - id: advisor_engine
     type: cgdn1_advisor::AdvisorEngine
+  - id: action_tracker
+    type: cgdn1_advisor::ActionTracker
+  - id: co2_spark
+    type: cgdn1_display::HistorySpark
+  - id: pm25_spark
+    type: cgdn1_display::HistorySpark
+  - id: profile_library
+    type: room_profiles::Library
+  - id: automation_engine
+    type: cgdn1_advisor::automation::Engine
+  - id: history_log
+    type: cgdn1_advisor::HistoryLog
+  - id: automation_seen
+    type: uint32_t
+    initial_value: '0'
+  - id: synced_action_id
+    type: std::string
+    initial_value: '""'
   - id: outdoor_pm25_val
     type: float
     initial_value: "NAN"
@@ -1069,9 +1311,109 @@ globals:
   - id: oled_preset_applied
     type: bool
     initial_value: "false"
+  - id: oled_mode_from_mqtt
+    type: bool
+    restore_value: false
+    initial_value: "false"
 
 # --- Scripts -------------------------------------------------------------------------------
 script:
+  - id: productivity_apply_focus
+    then:
+      - lambda: |-
+          using namespace cgdn1_display;
+          auto &eng = id(productivity);
+          if (!eng.take_focus_request()) return;
+          if (!id(ui_prefs_ready) || id(ui_prefs).settings().productivity_mode == 4) {
+            eng.release_hold();
+            return;
+          }
+          const uint32_t now = millis();
+          auto &nav = id(smart_navigation);
+          nav.cancel_lease();
+          nav.resurface_page(PRODUCTIVITY_PAGE);
+          if (id(oled_protect).state() != OledPowerState::ON_ACTIVE) {
+            const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+            id(oled_protect).request_user_action_wake(now, OledProtectionEngine::USER_ACTION_WAKE_MAX_MS, quiet);
+          }
+          id(sync_page_ring).execute(PRODUCTIVITY_PAGE);
+          id(oled_protect_sync).execute();
+          if (id(oled).is_on()) id(oled).update();
+
+  - id: productivity_control_local
+    parameters:
+      command: string
+    then:
+      - script.execute: productivity_tick
+      - lambda: |-
+          const auto local = id(wall_clock).now();
+          if (cgdn1_productivity::apply_command(id(productivity), command, millis(),
+                                                local.is_valid() ? local.timestamp : 0)) {
+            id(productivity_result).publish_state("Applied in RAM");
+            id(productivity_apply_focus).execute();
+            id(productivity_tick).execute();
+            id(oled_protect_sync).execute();
+            if (id(oled).is_on()) id(oled).update();
+          } else {
+            id(productivity_result).publish_state("Command rejected");
+          }
+
+  - id: productivity_tick
+    then:
+      - lambda: |-
+          using namespace cgdn1_productivity;
+          const auto local = id(wall_clock).now();
+          const uint32_t now = millis();
+          auto &p = id(productivity);
+          p.tick(now, local.is_valid() ? local.timestamp : 0, [&](Category category, size_t slot,
+                                                                const char *label, const char *body, const char *event) {
+            if (*event && slot < p.agenda.size() && p.agenda[slot].profile_slot) {
+              id(profile_activate).execute(p.agenda[slot].profile_slot, std::string(event));
+              p.agenda[slot].disposition = Disposition::Dismissed;
+              return;
+            }
+            const auto policy = p.policy[static_cast<uint8_t>(category)];
+            const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+            if (!policy.enabled || !id(notify_enabled).state || quiet) return;
+            if (policy.led) {
+              id(productivity_led_until) = now + 5000;
+              id(productivity_led_colour) = category == Category::Timer ? 6 :
+                  category == Category::Focus ? 4 : 7;
+            }
+            if (!policy.oled) return;
+            cgdn1_notify::Message m;
+            m.productivity = true;
+            m.id = *event ? std::string("prod:") + event : "prod:local-" + std::to_string(static_cast<int>(category)) + "-" + std::to_string(slot);
+            m.title = *label ? label : category == Category::Timer ? "Timer" : "Focus";
+            m.text = *body ? body : category == Category::Alarm ? "Visual alarm" : "Reminder due";
+            m.timeout_s = 15;
+            m.has_expiry = true;
+            m.expires_at_ms = now + 30000;
+            m.wake = policy.wake && id(notify_wake).state;
+            if (*event) {
+              m.labels[cgdn1_notify::TAP_LEFT] = "Dismiss";
+              m.labels[cgdn1_notify::TAP_RIGHT] = "Snooze 5m";
+            }
+            if (id(notify_q).push(std::move(m))) id(notify_sync).execute();
+          });
+          static uint32_t last = 0, sampled = 0;
+          if (last == p.revision && now - sampled < 15000) return;
+          if (last != p.revision) {
+            for (const auto &item : p.agenda)
+              if (item.id[0] && item.disposition >= Disposition::Snoozed)
+                id(notify_q).clear(std::string("prod:") + item.id.data());
+            id(notify_sync).execute();
+            if (id(ui_prefs_ready)) id(sync_page_ring).execute(-1);
+          }
+          last = p.revision;
+          sampled = now;
+          char status[144];
+          std::snprintf(status, sizeof(status), "Timers: %lu / %lu / %lu s | Stopwatch: %lu s %s | %s: %lu s %s",
+                        (unsigned long)((p.timers[0].remaining()+999)/1000), (unsigned long)((p.timers[1].remaining()+999)/1000),
+                        (unsigned long)((p.timers[2].remaining()+999)/1000), (unsigned long)(p.stopwatch.elapsed/1000),
+                        state_name(p.stopwatch.state), phase_name(p.phase), (unsigned long)((p.focus.remaining()+999)/1000),
+                        state_name(p.focus.state));
+          id(productivity_status).publish_state(status);
   - id: maint_arm_timer
     mode: restart
     then:
@@ -1094,10 +1436,102 @@ script:
           const uint32_t now = millis();
           auto &nav = id(smart_navigation);
           const auto &settings = id(ui_prefs).settings();
+          if (settings.productivity_mode == 4) id(productivity).release_hold();
           const auto &recommendation = id(advisor_engine).current();
           NavigationContext context;
+          context.productivity_active = id(productivity).active();
+          context.productivity_attention = id(productivity).attention(now);
+          context.productivity_hold = id(productivity).holding();
           context.snoozed = recommendation.snoozed;
           context.advisory = recommendation.severity >= cgdn1_advisor::Severity::ADVISORY;
+          const auto &profile = cgdn1_led::regional_pm(id(led_pm_standard).active_index().value_or(0));
+          context.regional_pm25 = {0, profile.pm25_target, cgdn1_led::PM25_RECOVERY_BUFFER};
+          context.regional_pm10 = {0, profile.pm10_target, cgdn1_led::PM10_RECOVERY_BUFFER};
+          {
+            auto pick_tiers = [](const std::array<float, 5> &bands, int16_t tgt, int16_t m1, int16_t m2,
+                                 int16_t def1, int16_t def2) -> std::array<int16_t, 2> {
+              int16_t t2 = def1, t3 = def2;
+              for (float b : bands) {
+                if (b >= float(tgt + m1)) { t2 = static_cast<int16_t>(std::lround(b)); break; }
+              }
+              for (float b : bands) {
+                if (b >= float(t2 + m2)) { t3 = static_cast<int16_t>(std::lround(b)); break; }
+              }
+              return {t2, t3};
+            };
+            if (settings.regional_links & REGIONAL_PAGE_PM25)
+              context.pm25_tiers = pick_tiers(profile.pm25_bands, profile.pm25_target, 15, 20, 55, 115);
+            context.pm10_tiers = pick_tiers(profile.pm10_bands, profile.pm10_target, 20, 50, 120, 250);
+          }
+          context.advisor_pm25_thresh = (settings.regional_links & REGIONAL_ASSISTANT)
+              ? profile.pm25_target : id(advisor_pm25_elevated).state;
+          context.advisor_co2_thresh = id(advisor_co2_high).state;
+          context.advisor_sev_tier = recommendation.severity == cgdn1_advisor::Severity::ALERT ? 3u
+              : recommendation.severity == cgdn1_advisor::Severity::ADVISORY ? 2u
+              : recommendation.severity == cgdn1_advisor::Severity::NOTICE ? 1u : 0u;
+          context.intel_known = {recommendation.prediction.state != cgdn1_advisor::PredictionState::INSUFFICIENT_DATA,
+                                 recommendation.ventilation.state != cgdn1_advisor::VentState::UNAVAILABLE, true};
+          context.intel_attention = {recommendation.prediction.has_warning(),
+                                     recommendation.ventilation.conflict,
+                                     recommendation.action.outcome == cgdn1_advisor::ActionOutcome::WORSENING};
+          context.intel_active = {recommendation.prediction.has_warning(),
+                                  recommendation.ventilation.favorable || recommendation.ventilation.conflict ||
+                                      recommendation.ventilation.state == cgdn1_advisor::VentState::CAUTION_OUTDOOR_PM,
+                                  recommendation.action.active};
+          context.intel_opportunity = recommendation.ventilation.favorable;
+          context.action_recent = recommendation.action.recent_visible;
+          // Structured dismissal/resurface event state (identities and conditions only; never progress/speed/ts).
+          const auto text_hash = [](std::string_view s) {
+            uint32_t h = 2166136261u;
+            for (const char c : s) h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+            return h ? h : 1u;
+          };
+          context.outlook_bits = recommendation.prediction.has_warning()
+              ? static_cast<uint8_t>(1u << static_cast<uint8_t>(recommendation.prediction.metric)) : 0u;
+          {
+            using cgdn1_advisor::VentState;
+            const auto vs = recommendation.ventilation.state;
+            context.vent_bits =
+                ((vs == VentState::FAVORABLE || vs == VentState::OPPORTUNITY) ? 1u : 0u) |
+                (vs == VentState::CAUTION_OUTDOOR_PM ? 2u : 0u) |
+                (vs == VentState::CONFLICT_THERMAL ? 4u : 0u) |
+                (vs == VentState::CONFLICT_CO2_OUTDOOR_PM ? 8u : 0u) |
+                (vs == VentState::BOTH_ELEVATED_PM ? 16u : 0u);
+          }
+          if ((recommendation.action.active || recommendation.action.recent_visible) && !recommendation.action.id.empty()) {
+            context.action_id_hash = text_hash(recommendation.action.id);
+            context.action_bits =
+                (recommendation.action.active ? 1u : 0u) |
+                (recommendation.action.outcome == cgdn1_advisor::ActionOutcome::WORSENING ? 2u : 0u) |
+                (recommendation.action.outcome == cgdn1_advisor::ActionOutcome::TARGET_REACHED ? 4u : 0u);
+          }
+          {
+            using namespace cgdn1_productivity;
+            const auto &px = id(productivity);
+            const Session *sess[5]{&px.timers[0], &px.timers[1], &px.timers[2], &px.stopwatch, &px.focus};
+            uint8_t done = 0;
+            for (size_t si = 0; si < 5; ++si) {
+              const auto st = sess[si]->state;
+              context.prod_start_seq[si] = (st == State::Idle || st == State::Cancelled) ? 0u : sess[si]->start_seq;
+              if (st == State::Complete || (si == 4 && st == State::Waiting)) done |= static_cast<uint8_t>(1u << si);
+            }
+            context.prod_complete_mask = done;
+            size_t ri = 0;
+            for (const auto &item : px.agenda) {
+              if (item.id[0] && item.disposition == Disposition::Active && ri < context.prod_active_rem.size())
+                context.prod_active_rem[ri++] = text_hash(std::string_view(item.id.data()));
+            }
+          }
+          {
+            const float bat = id(battery_level).state;
+            const bool usb = id(usb_power).state;
+            const unsigned nvs_avail = static_cast<unsigned>(id(boot).nvs_available_entries());
+            context.info_nvs_low = nvs_avail < 20;
+            context.info_nvs_ok = nvs_avail >= 24;
+            context.info_bat_low = !usb && std::isfinite(bat) && bat <= 15.0f;
+            context.info_bat_ok = usb || (std::isfinite(bat) && bat >= 18.0f);
+            context.info_known = true;
+          }
           #ifdef USE_MQTT
           const auto wall = id(wall_clock).now();
           const uint32_t epoch = wall.is_valid() ? wall.timestamp : 0;
@@ -1120,17 +1554,35 @@ script:
           context.infra_known[0] = mqtt_up && tx.ts != 0;
           context.infra_active[0] = context.infra_known[0] && tx.avail && (tx.active > 0 || tx.queued > 0);
           context.infra_attention[0] = context.infra_known[0] && (!tx.avail || tx.failed > 0);
+          context.dl_avail = tx.avail;
+          context.dl_failed = tx.failed;
+          context.dl_fid = tx.fid;
+          context.dl_jobs = static_cast<uint16_t>(std::min<int>(tx.active + tx.queued, 999));
 
           const auto nas = cgdn1_mqtt::context().nas(epoch);
           context.infra_known[1] = mqtt_up && nas.ts != 0;
           context.infra_attention[1] = context.infra_known[1] &&
               (!nas.mounted || !nas.disk_ok || nas.smart == cgdn1_mqtt::NasSmart::FAILED || nas.used_pct >= 85);
+          context.nas_mount_faults = static_cast<uint8_t>((nas.mounted ? 0u : 1u) | (nas.disk_ok ? 0u : 2u));
+          context.nas_smart_known = nas.smart == cgdn1_mqtt::NasSmart::PASSED || nas.smart == cgdn1_mqtt::NasSmart::FAILED;
+          context.nas_smart_failed = nas.smart == cgdn1_mqtt::NasSmart::FAILED;
+          context.nas_used_pct = nas.used_pct;
 
           const auto bkp = cgdn1_mqtt::context().backup(epoch);
           context.infra_known[2] = mqtt_up && bkp.ts != 0;
           context.infra_active[2] = context.infra_known[2] && bkp.state == cgdn1_mqtt::BackupState::RUNNING;
           context.infra_attention[2] = context.infra_known[2] &&
               (bkp.state == cgdn1_mqtt::BackupState::FAILED || bkp.state == cgdn1_mqtt::BackupState::OVERDUE);
+          context.bkp_known = context.infra_known[2] && bkp.state != cgdn1_mqtt::BackupState::UNKNOWN;
+          {
+            uint8_t pb = (bkp.state == cgdn1_mqtt::BackupState::FAILED ? 1u : 0u) |
+                         (bkp.state == cgdn1_mqtt::BackupState::OVERDUE ? 2u : 0u);
+            for (int ri = 1; ri <= 4; ++ri) {
+              if (std::strcmp(infra_detail::router_tag_token(bkp.routers.data(), ri), "FAIL") == 0)
+                pb |= static_cast<uint8_t>(1u << (1 + ri));
+            }
+            context.bkp_problem_bits = pb;
+          }
 
           const auto net_st = cgdn1_mqtt::context().network(epoch);
           const auto rtr = cgdn1_mqtt::context().routers(epoch);
@@ -1144,6 +1596,24 @@ script:
                net_st.ts_state == cgdn1_mqtt::TailscaleState::STOPPED ||
                net_st.ts_state == cgdn1_mqtt::TailscaleState::NEEDS_LOGIN || !net_st.mqtt_ok);
           context.infra_attention[3] = mqtt_outage || rtr_down || link_down;
+          // Network dismissal tracks independent fresh domains and ignores `restarted` (180 s persistence inside nav).
+          context.rtr_known = mqtt_up && rtr.ts != 0;
+          context.net_known = mqtt_up && net_st.ts != 0;
+          context.mqtt_outage = mqtt_seen_connected && !mqtt_up;
+          {
+            uint8_t rb = 0;
+            for (int ri = 0; ri < 4; ++ri)
+              if (rtr.state[ri] == cgdn1_mqtt::LinkState::DOWN) rb |= static_cast<uint8_t>(1u << ri);
+            context.rtr_down_bits = rb;
+            context.net_fault_bits = static_cast<uint8_t>(
+                (net_st.gw == cgdn1_mqtt::LinkState::DOWN ? 1u : 0u) |
+                (net_st.inet == cgdn1_mqtt::LinkState::DOWN ? 2u : 0u) |
+                (net_st.dns == cgdn1_mqtt::LinkState::DOWN ? 4u : 0u) |
+                (!net_st.mqtt_ok ? 8u : 0u) |
+                (net_st.ts_state == cgdn1_mqtt::TailscaleState::STOPPED ? 16u : 0u) |
+                (net_st.ts_state == cgdn1_mqtt::TailscaleState::NEEDS_LOGIN ? 32u : 0u));
+            context.net_svc_down = net_st.svc_down;
+          }
           #endif
           nav.refresh(settings, {{
               {id(pm1).state, id(pm1_last_ms)}, {id(pm25).state, id(pm25_last_ms)},
@@ -1151,11 +1621,12 @@ script:
               {id(temp_comp).state, id(temp_last_ms)}, {id(rh_comp).state, id(humi_last_ms)},
           }}, now, context);
           const auto &effective = nav.effective();
-          const auto next = visible_pages(effective);
+          const auto next = nav.runtime_pages();
           auto &layout = id(active_page_layout);
           auto &slider = id(pages);
           const bool settled = slider.begun() && !slider.animating();
           const bool may_visit = requested_page < 0 && settled && !nav.showing_lease() && !context.snoozed &&
+              !context.productivity_hold &&
               !id(night_engine).active() && !id(led_ota) && !id(notify_q).active() && id(notify_q).size() == 0 &&
               !id(touch).is_touched() && id(oled).is_on() &&
               id(oled_protect).state() == OledPowerState::ON_ACTIVE &&
@@ -1168,18 +1639,20 @@ script:
             requested_page = nav.take_attention_return();
           }
           if (slider.begun() && (requested_page >= 0 || next.size != layout.size || next.ids != layout.ids)) {
-            const int prior = layout.ids[slider.target_page()];
-            int destination = next.index_of(requested_page >= 0 ? requested_page : prior);
-            if (destination < 0) destination = next.index_of(layout.ids[slider.page()]);
-            slider.begin(next.size, now, destination >= 0 ? destination : next.index_of(effective.home_page));
+            const int old_idx = slider.target_page();
+            const int old_id = (old_idx >= 0 && old_idx < layout.size) ? layout.ids[old_idx] : -1;
+            const int destination = resolve_stable_destination(layout, old_idx, next, requested_page, nav.runtime_home());
+            const bool same_page = destination >= 0 && destination < next.size && next.ids[destination] == old_id;
+            slider.rebind(next.size, destination, now, same_page);
+            if (!same_page) id(detail_view).close();
           }
           layout = next;
           const int info = layout.index_of(INFO_PAGE);
-          const bool dwell = !nav.showing_lease() && !nav.attention() && effective.auto_rotate &&
-              (effective.rotation_mask & INFO_MASK)
-              && nav.next_rotation(info) == (info + 1) % layout.size;
+          const bool dwell = info >= 0 && layout.size > 1 && !nav.showing_lease() && !nav.attention() &&
+              effective.auto_rotate && (effective.rotation_mask & INFO_MASK) &&
+              nav.next_rotation(info) == (info + 1) % layout.size;
           slider.set_dwell(dwell ? info : -1, dwell ? 10000u : 0u);
-          char state[192];
+          char state[224];
           snprintf(state, sizeof(state), "{\"sensors\":\"%s\",\"effective\":%u,\"effective_home\":%u,"
                    "\"attention\":%u,\"storage\":\"%s\"}", smart_wire::extension_hex(id(ui_prefs).settings()).data(),
                    unsigned(effective.page_mask), unsigned(effective.home_page), unsigned(nav.attention()),
@@ -1210,7 +1683,7 @@ script:
           id(oled_auto_rotate).publish_state(prefs.auto_rotate != 0);
           id(oled_rotate_sec).publish_state((float) prefs.rotate_interval_s);
           char order[PAGE_COUNT + 1];
-          for (int i = 0; i < PAGE_COUNT; ++i) order[i] = "0123456789abcd"[prefs.order[i]];
+          for (int i = 0; i < PAGE_COUNT; ++i) order[i] = PAGE_ALPHABET[prefs.order[i]];
           order[PAGE_COUNT] = '\0';
           char state[160];
           snprintf(state, sizeof(state), "{\"order\":\"%s\",\"visible\":%u,\"rotate\":%u,"
@@ -1273,6 +1746,164 @@ script:
           id(notify_q).push(std::move(m));
       - script.execute: notify_sync
 
+  # V0.7 constrained automation: allowlisted transient actions only. Evaluation reuses the
+  # advisor's freshness-tracked sensor timestamps; actions never alter sensor inputs.
+  - id: profile_snapshot
+    then:
+      - lambda: |-
+          using namespace room_profiles;
+          auto &live = id(profile_library).live;
+          const auto &p = id(ui_prefs).settings();
+          const auto &led = id(led_ctrl).behaviour();
+          live[CO2] = int(id(advisor_co2_high).state);
+          live[PM25] = int(id(advisor_pm25_elevated).state);
+          live[BRIGHTNESS] = int(id(display_level).state);
+          live[HOME] = p.home_page;
+          live[ROTATE] = p.auto_rotate;
+          live[EFFECT] = led.effect;
+          live[FOCUS_RGB] = int(id(led_ctrl).colour_value(4));
+          live[FOCUS_COLOUR] = id(led_ctrl).colour_enabled(4);
+          live[START] = id(night_start).hour * 60 + id(night_start).minute;
+          live[END] = id(night_end).hour * 60 + id(night_end).minute;
+          live[QUIET] = id(notify_quiet_night).state;
+          live[NOTIFY] = id(notify_wake).state;
+          live[PRODUCTIVITY] = p.productivity_mode;
+          live[AUTOMATION] = id(profile_library).rules_enabled;
+
+  - id: profile_activate
+    parameters:
+      slot: int
+      cause: string
+    then:
+      - lambda: |-
+          using namespace room_profiles;
+          auto &lib = id(profile_library);
+          if (slot < 1 || slot > 8 || !id(ui_prefs_ready)) return;
+          const auto &profile = lib.slots[slot-1];
+          if (profile.name.empty()) return;
+          id(profile_snapshot).execute();
+          auto p = id(ui_prefs).settings();
+          const auto &led = id(led_ctrl).behaviour();
+          auto num = [](auto *entity, int v) { auto call = entity->make_call(); call.set_value(v); call.perform(); };
+          auto set_time = [](auto *entity, int v) { auto call = entity->make_call(); call.set_time(v/60, v%60, 0); call.perform(); };
+          auto apply = [&](int field, int v) {
+            switch (field) {
+              case CO2: num(id(advisor_co2_high), v); break;
+              case PM25: if (!(p.regional_links & cgdn1_display::REGIONAL_ASSISTANT)) num(id(advisor_pm25_elevated), v); else return false; break;
+              case BRIGHTNESS: num(id(display_level), v); break;
+              case HOME: if (!(p.page_mask & (1u << v))) return false; p.home_page = v; break;
+              case ROTATE: p.auto_rotate = v; break;
+              case EFFECT: id(led_ctrl).configure_behaviour(led.source, v, led.period, led.quiet_pct); break;
+              case FOCUS_RGB: id(led_ctrl).configure_colour(4, v, id(led_ctrl).colour_enabled(4)); break;
+              case FOCUS_COLOUR: id(led_ctrl).configure_colour(4, id(led_ctrl).colour_value(4), v); break;
+              case START: set_time(id(night_start), v); break;
+              case END: set_time(id(night_end), v); break;
+              case QUIET: if (v) id(notify_quiet_night).turn_on(); else id(notify_quiet_night).turn_off(); break;
+              case NOTIFY: if (v) id(notify_wake).turn_on(); else id(notify_wake).turn_off(); break;
+              case PRODUCTIVITY: p.productivity_mode = v; break;
+              case AUTOMATION: id(profile_library).rules_enabled = v; break;
+            }
+            return true;
+          };
+          const bool manual = cause.compare(0, 7, "manual-") == 0;
+          lib.overrides = manual ? 0 : lib.overrides | lib.last_applied.mismatch(lib.live);
+          lib.cause = cause;
+          lib.failed = 0;
+          auto changes = profile.values.mismatch(lib.live);
+          changes &= ~lib.overrides;
+          for (unsigned i = 0; i < COUNT; ++i)
+            if ((changes & (1u << i)) && !apply(i, profile.values[i])) lib.failed |= 1u << i;
+          if (changes & ((1u << HOME) | (1u << ROTATE) | (1u << PRODUCTIVITY))) {
+            id(ui_prefs).update(p, millis());
+            id(apply_page_layout).execute(-1);
+          }
+          id(led_refresh).execute();
+          id(profile_snapshot).execute();
+          lib.failed |= profile.values.mismatch(lib.live);
+          for (unsigned i = 0; i < COUNT; ++i)
+            if (profile.values[i] >= 0 && !(lib.failed & (1u << i))) lib.last_applied[i] = lib.live[i];
+          lib.active = slot;
+          ++lib.sequence;
+          id(history_log).push(cgdn1_advisor::HistoryLog::PROFILE, slot, lib.cause.rfind("rule", 0) == 0 ? 2 : 1,
+                               __builtin_popcount(lib.failed), millis());
+          id(smart_navigation).note_custom_change();
+
+  - id: automation_tick
+    then:
+      - lambda: |-
+          namespace am = cgdn1_advisor::automation;
+          const uint32_t now = millis();
+          const auto clk = id(wall_clock).now();
+          am::Inputs in;
+          in.now_s = now / 1000u;
+          in.time_valid = clk.is_valid();
+          in.minute_of_day = clk.is_valid() ? clk.hour * 60 + clk.minute : 0;
+          auto feed = [&](am::Metric m, float v, uint32_t last_ms) {
+            const auto i = size_t(m);
+            in.value[i] = v;
+            in.known[i] = last_ms != 0 && std::isfinite(v);
+            in.age_ms[i] = last_ms ? now - last_ms : UINT32_MAX;
+          };
+          feed(am::Metric::CO2, id(co2).state, id(co2_last_ms));
+          feed(am::Metric::PM25, id(pm25).state, id(pm25_last_ms));
+          feed(am::Metric::TEMP, id(temp_comp).state, id(temp_last_ms));
+          feed(am::Metric::RH, id(rh_comp).state, id(humi_last_ms));
+          // PM1 and PM10 share the particulate sensor's PM2.5 timestamp.
+          feed(am::Metric::PM1, id(pm1).state, id(pm25_last_ms));
+          feed(am::Metric::PM10, id(pm10).state, id(pm25_last_ms));
+          // Six-hour sparkline rings use only fresh readings; stale sensors leave gaps.
+          const auto fresh = [now](float v, uint32_t at) { return at && now - at < 180000u ? v : NAN; };
+          id(co2_spark).add(now, fresh(id(co2).state, id(co2_last_ms)));
+          id(pm25_spark).add(now, fresh(id(pm25).state, id(pm25_last_ms)));
+          const auto &prod = id(productivity);
+          const bool focus = prod.focus.state == cgdn1_productivity::State::Running &&
+                             prod.phase == cgdn1_productivity::Phase::Focus;
+          in.known[size_t(am::Metric::FOCUS_ACTIVE)] = in.known[size_t(am::Metric::TIMER_DONE)] = true;
+          in.age_ms[size_t(am::Metric::FOCUS_ACTIVE)] = in.age_ms[size_t(am::Metric::TIMER_DONE)] = 0;
+          in.value[size_t(am::Metric::FOCUS_ACTIVE)] = focus ? 1.0f : 0.0f;
+          in.value[size_t(am::Metric::TIMER_DONE)] = prod.attention(now) ? 1.0f : 0.0f;
+          auto &eng = id(automation_engine);
+          if (!id(profile_library).rules_enabled) return;
+          eng.evaluate(in);
+          for (uint32_t s = id(automation_seen); s < eng.record_seq(); s++) {
+            const auto &r = eng.record(s);
+            if (r.seq == s + 1)
+              ESP_LOGI("automation", "rule=%u outcome=%u action=%u param=%u t=%us", r.rule,
+                       unsigned(r.outcome), unsigned(r.action), r.param, (unsigned) r.at_s);
+            // Routine evaluation states stay in the device log; only consequential outcomes are archived.
+            if (r.seq == s + 1 && (r.outcome == am::Outcome::FIRED || r.outcome == am::Outcome::RATE_LIMITED ||
+                                   r.outcome == am::Outcome::QUEUE_FULL))
+              id(history_log).push(cgdn1_advisor::HistoryLog::RULE, r.rule, static_cast<uint8_t>(r.outcome),
+                                   static_cast<uint8_t>(r.action), now);
+          }
+          id(automation_seen) = eng.record_seq();
+          am::Pending p;
+          for (uint8_t guard = 0; guard < am::QUEUE_SIZE && eng.pop(p); guard++) {
+            if (!id(profile_library).rules_enabled) continue;
+            if (p.action == am::Action::PROFILE) {
+              id(profile_activate).execute(p.param, std::string("rule-")+std::to_string(p.rule));
+              continue;
+            }
+            if (p.action == am::Action::SHOW_PAGE) {
+              const int idx = id(active_page_layout).index_of(p.param);
+              if (id(oled).is_on() && idx >= 0) id(pages).goto_page(idx, now, false);
+              continue;
+            }
+            const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
+            if (!id(notify_enabled).state || quiet) continue;
+            cgdn1_notify::Message m;
+            m.id = std::string("auto:") + std::to_string(p.rule);
+            m.title = "Automation";
+            m.text = p.action == am::Action::LED_FLASH ? "Air alert" : p.action == am::Action::WAKE_OLED ? "Attention"
+                     : "Rule " + std::to_string(p.rule);
+            m.timeout_s = 10;
+            m.has_expiry = true;
+            m.expires_at_ms = now + 20000;
+            m.led = p.action == am::Action::LED_FLASH || p.action == am::Action::NOTIFY;
+            m.wake = p.action != am::Action::LED_FLASH && id(notify_wake).state;
+            if (id(notify_q).push(std::move(m))) id(notify_sync).execute();
+          }
+
   - id: notify_sync
     then:
       - lambda: |-
@@ -1280,11 +1911,14 @@ script:
           static size_t last_size = 0;
           const uint32_t now = millis();
           const bool fresh = nq.take_new_current();
+          const bool want_wake = nq.take_wake_request();
           bool changed = fresh || nq.size() != last_size;
           last_size = nq.size();
-          if (fresh && nq.current().wake) {
+          if (want_wake && nq.active() && nq.current().wake) {
             const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
-            const uint32_t dur_ms = (uint32_t) std::max<int32_t>(5, std::min<int32_t>(120, nq.current().timeout_s)) * 1000u;
+            const uint32_t dur_ms = nq.current().persistent
+                ? 30000u
+                : (uint32_t) std::max<int32_t>(5, std::min<int32_t>(120, nq.current().timeout_s)) * 1000u;
             id(oled_protect).request_notify_wake(now, dur_ms, nq.current().urgent, quiet);
           }
           if (!nq.active()) {
@@ -1292,6 +1926,13 @@ script:
           }
           for (const auto &o : nq.take_outcomes()) {
             changed = true;
+            if (o.id.compare(0, 5, "prod:") == 0) {
+              const auto clock = id(wall_clock).now();
+              if (o.response == "tap_left" || o.response == "tap_centre" || o.response == "tap_right")
+                id(productivity).acknowledge(std::string_view(o.id).substr(5), now, o.response == "tap_right",
+                                              clock.is_valid() ? clock.timestamp : 0);
+              continue;
+            }
             const bool control_note = o.id.compare(0, 4, "ctl:") == 0;
             const bool mqtt_note = control_note || o.id.compare(0, 5, "mqtt:") == 0;
             if (!mqtt_note) ESP_LOGI("notify", "outcome %s", o.json().c_str());
@@ -1309,7 +1950,7 @@ script:
               broker->publish("${mqtt_device_namespace}/notify/response", payload, control_note ? 1 : 0, false);
             }
             #endif
-            if (o.id == "advisory" && o.response == "tap_left") {
+            if (o.id == "advisory" && o.response == "tap_right") {
               id(advisor_engine).acknowledge(now);
               id(advisor_refresh).execute();
             }
@@ -1321,6 +1962,7 @@ script:
             else if (o.response == "expired_before_display") summary += "expired before display";
             else if (o.response == "completed") summary += "display duration completed";
             else if (o.response == "dismissed") summary += "dismissed by touch";
+            else if (o.response == "snoozed") summary += "snoozed (5 min)";
             else if (o.response == "cleared") summary += "cleared";
             else if (o.response == "dropped") summary += "dropped (queue full)";
             else if (!o.label.empty()) summary += o.label + " (" + o.response + ")";
@@ -1328,7 +1970,7 @@ script:
             id(last_notify_outcome).publish_state(summary);
             if (o.response == "tap_left" || o.response == "tap_centre" || o.response == "tap_right" ||
                 o.response == "swipe_left" || o.response == "swipe_right" || o.response == "dismissed" ||
-                o.response == "timeout" || o.response == "cleared") {
+                o.response == "snoozed" || o.response == "timeout" || o.response == "cleared") {
               id(notify_response_event).trigger(o.response);
             }
           }
@@ -1349,6 +1991,8 @@ script:
           const auto prefs = id(ui_prefs).settings();
           if (!id(oled_preset_applied)) {
             id(oled_preset_applied) = true;
+            if (prefs.dim_minutes != 255) cfg.dim_after_ms = uint32_t(prefs.dim_minutes) * 60000u;
+            if (prefs.sleep_minutes != 255) cfg.sleep_after_ms = uint32_t(prefs.sleep_minutes) * 60000u;
             id(oled_dim_min).publish_state((float) (cfg.dim_after_ms / 60000u));
             id(oled_sleep_min).publish_state((float) (cfg.sleep_after_ms / 60000u));
           } else {
@@ -1358,12 +2002,24 @@ script:
             if (!std::isnan(sm)) cfg.sleep_after_ms = (uint32_t) std::max(0L, lroundf(sm)) * 60000u;
           }
           cfg.shift_interval_ms = (uint32_t) prefs.shift_interval_s * 1000u;
+          cfg.shift_range_px = prefs.appearance.shift_enabled ? (int) prefs.appearance.shift_distance_px : 0;
+          // Adaptive movement: only for the standard 2 px setting; 1 px and Off stay exactly as chosen.
+          cfg.shift_adaptive_max_px = (prefs.appearance.shift_enabled && prefs.appearance.shift_distance_px >= 2)
+                                          ? MAX_ADAPTIVE_SHIFT_PX : 0;
           cfg.dim_ratio_pct = (float) prefs.dim_ratio_pct;
           const auto &nav = id(smart_navigation);
-          cfg.auto_rotate = prefs.auto_rotate != 0 && nav.has_rotation() && !nav.showing_lease();
-          cfg.rotate_interval_ms = (uint32_t) prefs.rotate_interval_s * 1000u;
-          cfg.home_page = id(active_page_layout).index_of(nav.effective().home_page);
-          cfg.home_return_ms = nav.showing_lease() ? 0 : (uint32_t) prefs.home_return_min * 60000u;
+          const auto &layout = id(active_page_layout);
+          const int index = id(pages).page();
+          const int shown = id(pages).begun() && index >= 0 && index < layout.size ? layout.ids[index] : -1;
+          // An explicitly focused running activity holds the Productivity page until paused,
+          // completed, swiped away, dismissed, or snoozed. Dimming, sleep, and pixel shift continue.
+          const bool busy_page = (shown == PRODUCTIVITY_PAGE && id(productivity).holding()) ||
+              id(detail_view).active_for(shown, now);
+          const bool hold = nav.hold_page(shown, busy_page ? shown : -1);
+          cfg.auto_rotate = prefs.auto_rotate != 0 && nav.has_rotation() && !hold;
+          cfg.rotate_interval_ms = uint32_t(nav.dwell_seconds(shown, prefs.rotate_interval_s)) * 1000u;
+          cfg.home_page = layout.index_of(nav.runtime_home());
+          cfg.home_return_ms = hold ? 0 : (uint32_t) prefs.home_return_min * 60000u;
           cfg.touch_to_wake = id(oled_touch_wake).state;
           id(oled_protect).set_config(cfg);
 
@@ -1379,6 +2035,56 @@ script:
           pin.pages_begun = id(pages).begun();
           pin.page_animating = id(pages).animating();
           pin.current_page = id(pages).page();
+          if (pin.notify_active) {
+            const auto &m = id(notify_q).current();
+            const bool notif_bm = prefs.appearance.body_font != FONT_LEGACY;
+            pin.shift_slack_px = BASELINE_SHIFT_SLACK_PX;
+            pin.enhanced_shift_slack_px = BASELINE_SHIFT_SLACK_PX;
+            pin.simplified_shift_slack_px = page_shift_slack(CLOCK_PAGE, prefs.style, notif_bm, true, true, false);
+            pin.long_static_eligible = true;
+            const uint32_t sub = (m.persistent ? 1u : 0u) | (m.urgent ? 2u : 0u) | (m.question() ? 4u : 0u);
+            std::string sig = m.id;
+            sig.push_back('\x1f');
+            sig += m.title;
+            sig.push_back('\x1f');
+            sig += m.text;
+            pin.static_content_key = static_content_hash(1u, sub, sig);
+          } else {
+            const auto &slack_layout = id(active_page_layout);
+            const int slack_pos = id(pages).page();
+            if (slack_pos >= 0 && slack_pos < (int) slack_layout.size) {
+              const int slack_id = slack_layout.ids[slack_pos];
+              if (slack_id == PRODUCTIVITY_PAGE) {
+                const auto slack_eff = resolve_page_appearance(prefs.appearance, PRODUCTIVITY_PAGE);
+                const bool prod_bm = slack_eff.sensor_font != FONT_LEGACY && slack_eff.body_font != FONT_LEGACY;
+                const bool non_agenda = id(productivity).selected_view() != cgdn1_productivity::View::Agenda;
+                pin.shift_slack_px = BASELINE_SHIFT_SLACK_PX;
+                pin.enhanced_shift_slack_px = non_agenda
+                    ? page_shift_slack(slack_id, prefs.style, prod_bm, false, false, true)
+                    : BASELINE_SHIFT_SLACK_PX;
+                pin.simplified_shift_slack_px = non_agenda
+                    ? page_shift_slack(slack_id, prefs.style, prod_bm, false, true, false)
+                    : BASELINE_SHIFT_SLACK_PX;
+              } else {
+                const auto slack_eff = resolve_page_appearance(prefs.appearance, CLOCK_PAGE);
+                pin.shift_slack_px = page_shift_slack(slack_id, prefs.style,
+                                                      slack_eff.clock_font != FONT_LEGACY && slack_eff.body_font != FONT_LEGACY);
+              }
+            }
+            if (shown == PRODUCTIVITY_PAGE &&
+                (id(productivity).holding() || id(productivity).active() || id(productivity).attention(now))) {
+              const auto &prod = id(productivity);
+              const auto view = prod.selected_view();
+              const uint8_t slot = prod.selected_timer();
+              const char *lbl = (view == cgdn1_productivity::View::Focus) ? prod.focus.label.data()
+                              : (view == cgdn1_productivity::View::Timer ? prod.timers[slot].label.data() : "");
+              pin.long_static_eligible = true;
+              pin.static_content_key = static_content_hash(2u, (static_cast<uint32_t>(view) << 8) | slot, lbl);
+            } else if (shown >= 0 && nav.pinned(shown)) {
+              pin.long_static_eligible = true;
+              pin.static_content_key = static_content_hash(3u, static_cast<uint32_t>(shown), "");
+            }
+          }
 
           const auto dec = id(oled_protect).tick(pin);
           if (dec.request_clear_test_pattern) {
@@ -1411,9 +2117,12 @@ script:
     then:
       - lambda: |-
           const uint32_t now = millis();
-          id(advisor_engine).configure_user_thresholds(
-              id(advisor_pm25_elevated).state,
-              id(advisor_co2_high).state);
+          const auto &prefs = id(ui_prefs).settings();
+          const auto &profile = cgdn1_led::regional_pm(id(led_pm_standard).active_index().value_or(0));
+          const float pm25_threshold = (prefs.regional_links & cgdn1_display::REGIONAL_ASSISTANT)
+              ? profile.pm25_target : id(advisor_pm25_elevated).state;
+          id(advisor_engine).configure_user_thresholds(pm25_threshold, id(advisor_co2_high).state);
+          const auto &th = id(advisor_engine).thresholds();
           cgdn1_advisor::AdvisorInputs ai;
           ai.co2 = id(co2).state;
           ai.pm25 = id(pm25).state;
@@ -1424,22 +2133,79 @@ script:
           ai.temp_age_ms = id(temp_last_ms) ? (now - id(temp_last_ms)) : 0u;
           ai.humi_age_ms = id(humi_last_ms) ? (now - id(humi_last_ms)) : 0u;
           ai.uptime_ms = now;
+          int outdoor_aqi = -1;
           // Expire external outdoor context after 2 hours without refresh.
           const bool out_fresh = id(outdoor_updated_ms) != 0 && (now - id(outdoor_updated_ms) < 7200000u);
           if (out_fresh) {
             ai.outdoor_pm25 = id(outdoor_pm25_val);
             ai.outdoor_temp = id(outdoor_temp_val);
           }
+          bool has_mqtt_aqi_fc = false;
+          std::array<int16_t, 24> aqi_fc_pm25{};
+          aqi_fc_pm25.fill(-1);
           #ifdef USE_MQTT
           const auto clock = id(wall_clock).now();
-          if (clock.is_valid()) {
-            const auto air = cgdn1_mqtt::context().air(clock.timestamp);
-            const auto weather = cgdn1_mqtt::context().weather(clock.timestamp);
-            if (air.ts) ai.outdoor_pm25 = air.pm25;
+          const uint32_t epoch = clock.is_valid() ? clock.timestamp : 0;
+          if (epoch) {
+            const auto air = cgdn1_mqtt::context().air(epoch);
+            const auto weather = cgdn1_mqtt::context().weather(epoch);
+            if (air.ts) { ai.outdoor_pm25 = air.pm25; outdoor_aqi = air.us_aqi; }
             if (weather.ts) ai.outdoor_temp = weather.temp;
+            const auto *fc_air = cgdn1_mqtt::context().aqi_forecast(epoch);
+            if (fc_air != nullptr) {
+              has_mqtt_aqi_fc = true;
+              aqi_fc_pm25 = fc_air->pm25;
+            }
+            const auto *act_msg = cgdn1_mqtt::context().intel_action(epoch);
+            if (act_msg != nullptr) {
+              if (act_msg->cmd == "start" && id(synced_action_id) != act_msg->id) {
+                id(synced_action_id) = act_msg->id;
+                id(action_tracker).start(
+                    act_msg->id, cgdn1_advisor::parse_action_type(act_msg->type),
+                    act_msg->start_ts,
+                    {act_msg->base_co2, act_msg->base_pm25, act_msg->base_pm10,
+                     act_msg->base_temp, act_msg->base_rh});
+              } else if (act_msg->cmd == "finish" && id(synced_action_id) == act_msg->id &&
+                         id(action_tracker).snapshot().active) {
+                id(action_tracker).finish(act_msg->end_ts ? act_msg->end_ts : epoch);
+              } else if (act_msg->cmd == "cancel" && id(synced_action_id) == act_msg->id &&
+                         id(action_tracker).snapshot().active) {
+                id(action_tracker).cancel(act_msg->end_ts ? act_msg->end_ts : epoch);
+              }
+            }
           }
           #endif
-          ai.trends = id(trend_tracker).snapshot();
+          ai.trends = id(trend_tracker).snapshot(now);
+          const uint8_t pred_h = prefs.pred_horizon_idx == 0 ? 5 : (prefs.pred_horizon_idx == 2 ? 30 : 15);
+          ai.prediction = cgdn1_advisor::Predictor::evaluate(
+              ai.trends, th.co2_high_enter, th.pm25_elevated_enter,
+              th.temp_high_enter, th.humi_high_enter, {prefs.pred_enabled, pred_h});
+
+          cgdn1_advisor::VentilationInputs vi;
+          vi.co2 = ai.co2; vi.pm25 = ai.pm25; vi.pm10 = id(pm10).state;
+          vi.temp = ai.temp; vi.humi = ai.humi;
+          vi.co2_fresh = std::isfinite(ai.co2) && ai.co2_age_ms <= th.stale_ms;
+          vi.pm25_fresh = std::isfinite(ai.pm25) && ai.pm25_age_ms <= th.stale_ms;
+          vi.temp_fresh = std::isfinite(ai.temp) && ai.temp_age_ms <= th.stale_ms;
+          vi.humi_fresh = std::isfinite(ai.humi) && ai.humi_age_ms <= th.stale_ms;
+          vi.co2_rising_soon = ai.prediction.has_warning() && ai.prediction.metric == cgdn1_advisor::PredMetric::CO2;
+          vi.co2_target = th.co2_high_enter;
+          vi.pm25_target = th.pm25_elevated_enter;
+          vi.outdoor_pm25 = ai.outdoor_pm25;
+          vi.outdoor_aqi = outdoor_aqi;
+          vi.outdoor_temp = ai.outdoor_temp;
+          vi.outdoor_fresh = std::isfinite(ai.outdoor_pm25);
+          vi.aqi_forecast_valid = has_mqtt_aqi_fc;
+          vi.forecast_pm25 = aqi_fc_pm25;
+          ai.ventilation = cgdn1_advisor::VentilationEngine::evaluate(vi);
+
+          const auto clk_act = id(wall_clock).now();
+          const uint32_t act_now_s = clk_act.is_valid() ? clk_act.timestamp : (now / 1000u);
+          id(action_tracker).update(
+              act_now_s, {ai.co2, ai.pm25, id(pm10).state, ai.temp, ai.humi},
+              vi.co2_fresh, vi.pm25_fresh, th.co2_high_clear, th.pm25_elevated_clear);
+          ai.action = id(action_tracker).snapshot();
+
           const auto rec = id(advisor_engine).evaluate(ai, now);
 
           static std::string last_rec_str;
@@ -1457,22 +2223,89 @@ script:
             id(advisor_severity).publish_state(sev_str);
           }
 
-          // Interactive advisory popup when air quality degrades to ADVISORY/ALERT.
+          // Interactive advisory popup & conservative V0.5 intel notifications.
           const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
-          if (id(notify_enabled).state && id(notify_advisories).state && !quiet &&
+          const bool urgent = rec.severity == cgdn1_advisor::Severity::ALERT;
+          const auto policy = id(productivity).alert_policy(cgdn1_productivity::Category::Environmental, urgent);
+          const bool allow_focus_advice = id(productivity).allow_advisory(urgent) && policy.enabled && policy.oled;
+          if (id(notify_enabled).state && id(notify_advisories).state && !quiet && policy.enabled && !policy.oled &&
+              policy.led && id(productivity).allow_advisory(urgent) && id(advisor_engine).should_popup()) {
+            id(productivity_led_until) = now + 5000;
+            id(productivity_led_colour) = urgent ? 3 : 2;
+            id(advisor_engine).mark_popped();
+          }
+          if (id(notify_enabled).state && id(notify_advisories).state && !quiet && allow_focus_advice &&
               id(advisor_engine).should_popup()) {
             cgdn1_notify::Message m;
             m.id = "advisory";
             m.urgent = rec.severity == cgdn1_advisor::Severity::ALERT;
+            m.led = policy.led;
             m.title = rec.headline;
             m.text = rec.detail;
+            #ifdef USE_MQTT
+            if (esphome::cgdn1_display::advice_uses_outdoor(rec.code, rec.outdoor_air)) {
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts)
+                m.source = esphome::cgdn1_display::TAG_CAMS_OPEN_METEO;
+            }
+            #endif
             const int ttl = (int) lroundf(id(notify_default_ttl).state);
             m.timeout_s = ttl > 0 ? ttl : 20;
-            m.wake = id(notify_wake).state;
-            m.labels[cgdn1_notify::TAP_LEFT] = "Snooze 30m";
-            m.labels[cgdn1_notify::TAP_RIGHT] = "Dismiss";
+            m.wake = policy.wake && id(notify_wake).state;
+            m.labels[cgdn1_notify::TAP_LEFT] = "Dismiss";
+            m.labels[cgdn1_notify::TAP_RIGHT] = "Snooze 30m";
             if (id(notify_q).push(std::move(m))) {
               id(advisor_engine).mark_popped();
+              id(notify_sync).execute();
+            }
+          } else if (id(notify_enabled).state && !quiet && allow_focus_advice && prefs.notify_action &&
+                     id(advisor_engine).should_notify_action()) {
+            cgdn1_notify::Message m;
+            m.id = "intel-act-" + rec.action.id.substr(0, 12);
+            m.led = policy.led;
+            m.urgent = false;
+            m.title = rec.action.outcome == cgdn1_advisor::ActionOutcome::TARGET_REACHED
+                          ? "Target reached" : "Action worsening";
+            m.text = rec.action.summary;
+            m.timeout_s = std::max(10, std::min(60, (int) lroundf(id(notify_default_ttl).state)));
+            m.wake = policy.wake && id(notify_wake).state;
+            if (id(notify_q).push(std::move(m))) {
+              id(advisor_engine).mark_action_notified();
+              id(notify_sync).execute();
+            }
+          } else if (id(notify_enabled).state && !quiet && allow_focus_advice && prefs.notify_pred &&
+                     id(advisor_engine).should_notify_prediction(now)) {
+            cgdn1_notify::Message m;
+            m.id = "intel-pred";
+            m.led = policy.led;
+            m.urgent = false;
+            m.title = rec.headline;
+            m.text = rec.detail;
+            m.timeout_s = std::max(10, std::min(60, (int) lroundf(id(notify_default_ttl).state)));
+            m.wake = false;  // Predictive hints never wake an idle panel unnecessarily
+            if (id(notify_q).push(std::move(m))) {
+              id(advisor_engine).mark_prediction_notified(now);
+              id(notify_sync).execute();
+            }
+          } else if (id(notify_enabled).state && !quiet && allow_focus_advice && prefs.notify_vent && prefs.vent_guidance &&
+                     id(advisor_engine).should_notify_vent(now)) {
+            cgdn1_notify::Message m;
+            m.id = "intel-vent";
+            m.led = policy.led;
+            m.urgent = false;
+            m.title = rec.ventilation.headline;
+            m.text = rec.ventilation.guidance;
+            #ifdef USE_MQTT
+            if (rec.ventilation.state != cgdn1_advisor::VentState::UNAVAILABLE) {
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts)
+                m.source = esphome::cgdn1_display::TAG_CAMS_OPEN_METEO;
+            }
+            #endif
+            m.timeout_s = std::max(10, std::min(60, (int) lroundf(id(notify_default_ttl).state)));
+            m.wake = false;
+            if (id(notify_q).push(std::move(m))) {
+              id(advisor_engine).mark_vent_notified(now);
               id(notify_sync).execute();
             }
           }
@@ -1490,6 +2323,11 @@ script:
           in.test_pattern = id(oled).get_test_pattern() != cgdn1_display::TEST_PATTERN_OFF;
           in.ota = id(led_ota);
           in.sensor = id(led_shown);
+          const auto source = id(led_ctrl).behaviour().source;
+          if (source >= 2 && source <= 7) {
+            const decltype(in.sensor) selected[]{SENSOR_PM1,SENSOR_PM25,SENSOR_PM10,SENSOR_CO2,SENSOR_TEMP,SENSOR_HUMI};
+            in.sensor = selected[source-2];
+          }
           switch (in.sensor) {
             case SENSOR_PM1: in.value = id(pm1).state; break;
             case SENSOR_PM25: in.value = id(pm25).state; break;
@@ -1500,7 +2338,17 @@ script:
             default: break;
           }
           in.warming_up = millis() < cgdn1_display::LOADING_MAX_MS;
+          if (source >= 2 && source <= 7) {
+            const uint32_t stamps[]{id(pm1_last_ms),id(pm25_last_ms),id(pm10_last_ms),id(co2_last_ms),id(temp_last_ms),id(humi_last_ms)};
+            const auto stamp = stamps[source - 2];
+            if (!stamp || millis() - stamp > cgdn1_display::sensor_sample_max_age(source - 2)) in.value = NAN;
+            if (source == 2 && std::isfinite(in.value)) {
+              const auto target = id(ui_prefs).settings().targets[0];
+              if (cgdn1_display::valid_target(0,target)) ci.particle_target_colour = in.value > target.high ? 2 : 0;
+            }
+          }
           in.standard = static_cast<PmStandard>(id(led_pm_standard).active_index().value_or(0));
+          in.current_regional_pm = true;
 
           const size_t mode_idx = id(led_mode).active_index().value_or(0);
           ci.mode = mode_idx == 1 ? LedMode::MANUAL : (mode_idx == 2 ? LedMode::OFF : LedMode::AUTO_AQI);
@@ -1512,10 +2360,30 @@ script:
           ci.manual.g = id(led_manual_g);
           ci.manual.b = id(led_manual_b);
 
+          const uint32_t led_now = millis();
           const bool quiet = id(notify_quiet_night).state && id(night_engine).active();
-          ci.notify_pulse = id(notify_q).active() && id(notify_led_pulse).state && !quiet;
-          ci.notify_urgent = ci.notify_pulse && id(notify_q).current().urgent;
-          ci.tick_ms = millis();
+          const uint32_t end = id(productivity_led_until);
+          const bool productivity_pulse = end && static_cast<int32_t>(end - led_now) > 0;
+          if (end && !productivity_pulse) id(productivity_led_until) = 0;
+          const bool regular_pulse = id(notify_q).led_pulse_active(led_now);
+          ci.notify_pulse = (regular_pulse || productivity_pulse) && id(notify_led_pulse).state && !quiet;
+          ci.notify_urgent = ci.notify_pulse && id(notify_q).active() && id(notify_q).current().urgent;
+          ci.tick_ms = led_now;
+          ci.notification_colour = productivity_pulse && !regular_pulse ? id(productivity_led_colour) : 8;
+          ci.critical_environment = id(advisor_engine).current().severity == cgdn1_advisor::Severity::ALERT;
+          ci.notify_urgent |= ci.notify_pulse && ci.critical_environment;
+          const auto &sessions = id(productivity);
+          ci.quiet_hours = id(night_engine).active();
+          ci.environment_colour = static_cast<int>(id(advisor_engine).current().severity)-1;
+          for (const auto &timer : sessions.timers) {
+            if (timer.total && (timer.state == cgdn1_productivity::State::Running ||
+                                timer.state == cgdn1_productivity::State::Paused)) {
+              ci.progress = float(timer.elapsed) / timer.total;
+              break;
+            }
+          }
+          if (!quiet && sessions.focus.state == cgdn1_productivity::State::Running)
+            ci.session_colour = sessions.phase == cgdn1_productivity::Phase::Focus ? 4 : 5;
 
           const FloatRgb out = id(led_ctrl).tick(ci);
           id(led_r).set_level(out.r);
@@ -1606,9 +2474,12 @@ number:
     web_server:
       sorting_group_id: grp_led
       sorting_weight: 30
+  # DISABLED (known rc3 defect): the idle auto-off could not power the unit off, so its trigger is
+  # removed and the setting is hidden. The entity stays so its stored preference key is unchanged.
   - platform: template
     id: battery_auto_off_min
     name: "Battery auto-off timeout"
+    internal: true
     icon: mdi:battery-clock
     entity_category: config
     unit_of_measurement: "min"
@@ -1619,9 +2490,6 @@ number:
     optimistic: true
     restore_value: true
     mode: box
-    web_server:
-      sorting_group_id: grp_cal
-      sorting_weight: 60
   - platform: template
     id: notify_default_ttl
     name: "Notification duration"
@@ -1677,7 +2545,7 @@ number:
     entity_category: config
     unit_of_measurement: "s"
     min_value: 10
-    max_value: 60
+    max_value: 120
     step: 5
     initial_value: 20
     optimistic: true
@@ -1689,7 +2557,8 @@ number:
     on_value:
       - lambda: |-
           auto p = id(ui_prefs).settings();
-          const auto value = std::clamp(lroundf(x), 10L, 60L);
+          long raw = lroundf(x);
+          const auto value = (raw > 60L) ? 120L : std::clamp(raw, 10L, 60L);
           if (!id(ui_prefs_ready) || p.shift_interval_s == value) return;
           p.shift_interval_s = value;
           id(ui_prefs).update(p, millis());
@@ -1735,6 +2604,14 @@ number:
     web_server:
       sorting_group_id: grp_display
       sorting_weight: 25
+    set_action:
+      - lambda: |-
+          if (!id(ui_prefs_ready)) return;
+          auto prefs = id(ui_prefs).settings();
+          const auto minutes = static_cast<uint8_t>(lroundf(x));
+          if (prefs.dim_minutes == minutes) return;
+          prefs.dim_minutes = minutes;
+          id(ui_prefs).update(prefs, millis());
     on_value:
       - script.execute: oled_protect_sync
   - platform: template
@@ -1753,6 +2630,14 @@ number:
     web_server:
       sorting_group_id: grp_display
       sorting_weight: 26
+    set_action:
+      - lambda: |-
+          if (!id(ui_prefs_ready)) return;
+          auto prefs = id(ui_prefs).settings();
+          const auto minutes = static_cast<uint8_t>(lroundf(x));
+          if (prefs.sleep_minutes == minutes) return;
+          prefs.sleep_minutes = minutes;
+          id(ui_prefs).update(prefs, millis());
     on_value:
       - script.execute: oled_protect_sync
   - platform: template
@@ -1945,7 +2830,7 @@ select:
     name: "Default home page"
     icon: mdi:home-outline
     entity_category: config
-    options: ["Clock", "Air Assistant", "PM1.0", "PM2.5", "PM10", "CO2", "Temperature", "Humidity", "Info", "Forecast", "Downloads", "NAS Storage", "Backups", "Network"]
+    options: ["Clock", "Air Assistant", "PM1.0", "PM2.5", "PM10", "CO2", "Temperature", "Humidity", "Info", "Forecast", "Downloads", "NAS Storage", "Backups", "Network", "Outlook", "Ventilation", "Action", "Productivity"]
     initial_option: "Clock"
     optimistic: false
     restore_value: false
@@ -1982,7 +2867,7 @@ select:
       - lambda: |-
           using namespace cgdn1_display;
           auto p = id(ui_prefs).settings();
-          for (const auto mask : {PAGE_MASK_ALL, PAGE_MASK_ESSENTIAL, PAGE_MASK_COMPACT, PAGE_MASK_MINIMAL, ALL_PAGES_V2, ALL_PAGES_V4}) {
+          for (const uint32_t mask : {uint32_t(PAGE_MASK_ALL), uint32_t(PAGE_MASK_ESSENTIAL), uint32_t(PAGE_MASK_COMPACT), uint32_t(PAGE_MASK_MINIMAL), uint32_t(ALL_PAGES_V2), uint32_t(ALL_PAGES_V4), ALL_PAGES_V5}) {
             if (x == page_preset_label(mask)) {
               p.page_mask = mask | (1u << p.home_page);
               p.rotation_mask &= p.page_mask;
@@ -2007,13 +2892,15 @@ select:
     on_value:
       - lambda: |-
           using namespace cgdn1_display;
-          if (!id(ui_prefs_ready)) return;
+          if (!id(ui_prefs_ready) || id(oled_mode_from_mqtt)) return;
           const ProtectionMode pm = i == 1 ? ProtectionMode::MAX_PROTECTION
                                   : (i == 2 ? ProtectionMode::ALWAYS_ON : ProtectionMode::BALANCED);
           const auto cfg = preset_config(pm);
           auto p = id(ui_prefs).settings();
           p.shift_interval_s = (uint8_t) (cfg.shift_interval_ms / 1000u);
           p.dim_ratio_pct = (uint8_t) lroundf(cfg.dim_ratio_pct);
+          p.dim_minutes = cfg.dim_after_ms / 60000u;
+          p.sleep_minutes = cfg.sleep_after_ms / 60000u;
           id(ui_prefs).update(p, millis());
           id(oled_preset_applied) = true;
           id(oled_shift_sec).publish_state((float) p.shift_interval_s);
@@ -2028,7 +2915,7 @@ select:
     name: "OLED test (2 min)"
     icon: mdi:test-tube
     entity_category: diagnostic
-    options: ["off", "orientation", "checkerboard", "white"]
+    options: ["off", "orientation", "checkerboard", "white", "grayscale"]
     initial_option: "off"
     optimistic: true
     web_server:
@@ -2215,6 +3102,20 @@ switch:
 # --- Text Sensors (Assistant, Trends, Notifications & Diagnostics) -------------------------
 text_sensor:
   - platform: template
+    id: productivity_status
+    name: "Productivity sessions"
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 54
+  - platform: template
+    id: productivity_result
+    name: "Productivity command result"
+    update_interval: never
+    web_server:
+      sorting_group_id: grp_notify
+      sorting_weight: 55
+  - platform: template
     id: display_snapshot_state
     name: "OLED preference snapshot"
     entity_category: diagnostic
@@ -2374,6 +3275,9 @@ text_sensor:
 
 # --- Periodic Intervals --------------------------------------------------------------------
 interval:
+  - interval: 250ms
+    then:
+      - script.execute: productivity_tick
   - interval: 100ms
     then:
       - script.execute: led_refresh
@@ -2387,8 +3291,14 @@ interval:
   - interval: 60s
     then:
       - lambda: |-
-          id(trend_tracker).sample(id(co2).state, id(pm25).state, id(temp_comp).state, id(rh_comp).state);
-          const auto ts = id(trend_tracker).snapshot();
+          const uint32_t now = millis();
+          id(trend_tracker).sample(now, id(co2).state, id(pm25).state, id(pm10).state,
+                                   id(temp_comp).state, id(rh_comp).state, id(pm1).state, now);
+          const auto clk = id(wall_clock).now();
+          const uint32_t now_s = clk.is_valid() ? clk.timestamp : (now / 1000u);
+          id(action_tracker).note_baseline_sample(now_s, {id(co2).state, id(pm25).state, id(pm10).state,
+                                                          id(temp_comp).state, id(rh_comp).state});
+          const auto ts = id(trend_tracker).snapshot(now);
           auto fmt = [](cgdn1_advisor::TrendDir d, bool rdy, float delta, const char *unit) -> std::string {
             if (!rdy || std::isnan(delta)) return "Warming";
             char b[32];
@@ -2402,6 +3312,9 @@ interval:
   - interval: 10s
     then:
       - script.execute: advisor_refresh
+  - interval: 5s
+    then:
+      - script.execute: automation_tick
   - interval: 1s
     then:
       - lambda: |-
@@ -2432,19 +3345,8 @@ interval:
           // Centralized OLED longevity arbiter (manages sleep, dim, pixel shift, night, manual-off, OTA)
           id(oled_protect_sync).execute();
 
-          // 2. Battery-only idle auto-off (disabled by default: battery_auto_off_min == 0)
-          const float auto_off_f = id(battery_auto_off_min).state;
-          cgdn1_battery::AutoOffInputs aoi;
-          aoi.timeout_min = (std::isnan(auto_off_f) || auto_off_f <= 0.0f) ? 0u : (uint32_t) lroundf(auto_off_f);
-          aoi.usb_present = id(usb_power).state;
-          aoi.power_off_armed = id(boot).power_off_armed();
-          aoi.touch_active = id(touch).is_touched();
-          aoi.ota_active = id(led_ota);
-          aoi.idle_ms = millis() - id(battery_idle_ms);
-          if (cgdn1_battery::should_auto_power_off(aoi)) {
-            ESP_LOGI("power", "battery idle auto-off reached (%u min); powering off", (unsigned) aoi.timeout_min);
-            id(boot).power_off_long_press();
-          }
+          // 2. Battery-only idle auto-off: disabled in rc3 (power_off_long_press() requires the rear
+          //    button to be held, so a timeout could never power the unit off).
 
           // 3. Temperature/humidity self-heating compensation (exact 1s step)
           auto &tc = id(tc_engine);
@@ -2549,8 +3451,13 @@ display:
 
       // Centralized bounded pixel shift (sx, sy in [-2, +2]) applied to EVERY page, header,
       // indicator, icon, and notification card within safe 2 px layout margins (zero clipping).
-      const int sx = id(oled_protect).last().shift_x;
-      const int sy = id(oled_protect).last().shift_y;
+      // The engine may draw a wider shift (up to 6 px) for the measured Minimal clock only; every
+      // other drawing receives the proportional baseline (+-2 px) version, so nothing else can clip.
+      const int wide_x = id(oled_protect).last().shift_x;
+      const int wide_y = id(oled_protect).last().shift_y;
+      const int shift_r = id(oled_protect).last().shift_range;
+      const int sx = cgdn1_display::baseline_shift(wide_x, shift_r);
+      const int sy = cgdn1_display::baseline_shift(wide_y, shift_r);
       static constexpr int SAFE_MARGIN = 2;
 
       // ---- Boot splash (until Wi-Fi connected for 3s, max 15s)
@@ -2575,57 +3482,65 @@ display:
       nq.tick(now);
       if (nq.active()) {
         using namespace cgdn1_notify;
+        using namespace cgdn1_display;
         nq.shown(now);
         id(led_shown) = cgdn1_led::SENSOR_NONE;
         const Message &m = nq.current();
-        auto width_in = [&it](font::Font *f) -> Measure {
-          return [&it, f](const std::string &s) {
+        const auto &app = id(ui_prefs).settings().appearance;
+        const UiBitmapFont *bm_title = select_bitmap_font(app.body_font, ROLE_HEADING, app.text_size);
+        const UiBitmapFont *bm_body = select_bitmap_font(app.body_font, ROLE_BODY, app.text_size);
+        const UiBitmapFont *bm_small = select_bitmap_font(app.body_font, ROLE_BODY, TEXT_COMPACT);
+        auto width_in = [&it](font::Font *f, const UiBitmapFont *bm) -> Measure {
+          return [&it, f, bm](const std::string &s) {
+            if (bm) return measure_bitmap_text(*bm, s);
             int x1, y1, w, h;
             it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
             return w;
           };
         };
-        const Measure m_title = width_in(id(f_title)), m_small = width_in(id(f_small));
-        auto fit = [](const std::string &s, int w, const Measure &mw) { return mw(s) <= w ? s : ellipsize(s, w, mw); };
-        constexpr int inset = SAFE_MARGIN + 2;
-        const int inner_w = W - 2 * inset;
-        int top = inset + 1, bottom = H - inset - 4;
-        if (!m.title.empty()) {
-          it.print(W / 2 + sx, top + sy, id(f_title), TextAlign::TOP_CENTER, fit(m.title, inner_w - 4, m_title).c_str());
-          it.horizontal_line(inset + sx, top + 20 + sy, inner_w);
-          top += 23;
-        }
-        const Hints hn = hints(m);
-        if (!hn.empty()) {
-          bottom = H - inset - 22;
-          it.horizontal_line(inset + sx, bottom + sy, inner_w);
-          const int slot = hn.centre.empty() ? inner_w / 2 - 4 : inner_w / 3 - 4, y = bottom + 2;
-          if (!hn.left.empty()) it.print(inset + 2 + sx, y + sy, id(f_small), TextAlign::TOP_LEFT, fit(hn.left, slot, m_small).c_str());
-          if (!hn.centre.empty())
-            it.print(W / 2 + sx, y + sy, id(f_small), TextAlign::TOP_CENTER, fit(hn.centre, slot, m_small).c_str());
-          if (!hn.right.empty())
-            it.print(W - inset - 2 + sx, y + sy, id(f_small), TextAlign::TOP_RIGHT, fit(hn.right, slot, m_small).c_str());
-          bottom -= 2;
-        }
-        const struct { font::Font *f; int pitch; } sizes[] = {
-            {id(f_msg20), 21}, {id(f_info), 15}};
-        std::vector<std::string> lines;
-        font::Font *bf = nullptr;
-        int pitch = 0;
-        for (const auto &sz : sizes) {
-          bool cut = false;
-          lines = wrap(m.text, inner_w - 4, std::max(1, (bottom - top) / sz.pitch), width_in(sz.f), &cut);
-          bf = sz.f;
-          pitch = sz.pitch;
-          if (!cut) break;
-        }
-        int y = top + ((bottom - top) - (int) lines.size() * pitch) / 2;
-        for (const auto &l : lines) {
-          it.print(W / 2 + sx, y + sy, bf, TextAlign::TOP_CENTER, l.c_str());
-          y += pitch;
-        }
-        const int bar = (int) (inner_w * nq.remaining(now) + 0.5f);
-        if (bar > 0) it.filled_rectangle(inset + sx, H - inset - 2 + sy, bar, 2);
+        const bool oled_dimmed = (id(oled_protect).state() == OledPowerState::ON_DIMMED);
+        const bool binary_fb = !id(oled).supports_grayscale() || (app.render_mode == RENDER_BINARY);
+        const StaticProtectionTier notif_tier = id(oled_protect).last().static_tier;
+        const bool notif_simplified = id(oled_protect).last().simplified_layout;
+        const UiLuminance notif_lum = resolve_static_luminance(app.profile, binary_fb, oled_dimmed, notif_tier, true);
+        const bool notif_wide_ok = notif_simplified && shift_r > 2 && bm_small != nullptr;
+        const int nsx = notif_wide_ok ? wide_x : sx;
+        const int nsy = notif_wide_ok ? wide_y : sy;
+        auto draw_txt = [&it, nsx, nsy, binary_fb](int x, int y, TextAlign ta, font::Font *f, const UiBitmapFont *bm,
+                                                   const char *txt, uint8_t fg = 15u) {
+          if (bm) {
+            const int al = ta == TextAlign::TOP_RIGHT ? 1 : (ta == TextAlign::TOP_CENTER ? 2 : 0);
+            draw_bitmap_text_gray(*bm, x, y, al, txt, [&](int px_, int py_, uint8_t lvl) {
+              it.draw_pixel_at(px_ + nsx, py_ + nsy, gray4_color(lvl));
+            }, fg, false, binary_fb);
+          } else {
+            it.print(x + nsx, y + nsy, f, gray4_color(fg), ta, txt);
+          }
+        };
+        const Measure m_title = width_in(id(f_title), bm_title);
+        const Measure m_body = width_in(id(f_info), bm_body);
+        const Measure m_small = width_in(id(f_small), bm_small);
+        NotifyFontMetrics fm{};
+        fm.title_lh = bm_title ? bm_title->line_height : 18;
+        fm.title_pitch = bm_title ? (bm_title->line_height + 2) : 21;
+        fm.body_pitch = bm_body ? (bm_body->line_height + 2) : 15;
+        fm.small_lh = bm_small ? bm_small->line_height : 12;
+        fm.small_pitch = bm_small ? (bm_small->line_height + 1) : 14;
+        draw_notification_card(
+            m, nq.remaining(now), notif_lum, notif_simplified, fm, m_title, m_body, m_small,
+            [&](int x, int y, int align, int slot, const char *txt, uint8_t fg) {
+              const auto ta = align == 1 ? TextAlign::TOP_RIGHT : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
+              const UiBitmapFont *bm = slot == 0 ? bm_title : (slot == 1 ? bm_body : bm_small);
+              font::Font *f = slot == 0 ? (y <= 6 ? id(f_title) : id(f_msg20))
+                            : (slot == 2 && y >= 96 ? id(f_small) : id(f_info));
+              draw_txt(x, y, ta, f, bm, txt, fg);
+            },
+            [&](int x, int y, int w, uint8_t fg) {
+              it.horizontal_line(x + nsx, y + nsy, w, gray4_color(fg));
+            },
+            [&](int x, int y, int w, int h, uint8_t fg) {
+              it.filled_rectangle(x + nsx, y + nsy, w, h, gray4_color(fg));
+            });
         return;
       }
 
@@ -2649,7 +3564,10 @@ display:
         const auto &prefs = id(ui_prefs).settings();
         const auto &layout = id(active_page_layout);
         if (!id(pages).begun()) {
-          id(pages).begin(layout.size, now, layout.index_of(id(smart_navigation).effective().home_page));
+          const int start_page = id(productivity).holding() && layout.index_of(PRODUCTIVITY_PAGE) >= 0
+                                     ? PRODUCTIVITY_PAGE
+                                     : id(smart_navigation).runtime_home();
+          id(pages).begin(layout.size, now, layout.index_of(start_page));
         }
         id(pages).update(now);
         const int shown = layout.ids[id(pages).page()];
@@ -2669,23 +3587,175 @@ display:
         static Bouncer pos;
         pos.step_range(now, bounce.min_x, bounce.max_x, bounce.min_y, bounce.max_y, STEP_MS,
                        id(pages).animating() ? BOUNCE_SLIDE_PULL : 0);
-        // Shifted plot callback automatically shifts stock pages AND page indicator dots uniformly.
-        auto plot = [&it, sx, sy](int x, int y) { it.draw_pixel_at(x + sx, y + sy, display::COLOR_ON); };
+        const bool oled_dimmed = (id(oled_protect).state() == OledPowerState::ON_DIMMED);
+        const bool binary_fb = !id(oled).supports_grayscale() || (prefs.appearance.render_mode == RENDER_BINARY);
+        // Shifted plot callbacks automatically shift stock pages, icons, and indicators uniformly.
+        auto plot_gray = [&it, sx, sy](int x, int y, uint8_t lvl) {
+          it.draw_pixel_at(x + sx, y + sy, gray4_color(lvl));
+        };
+        auto plot = [&plot_gray](int x, int y) { plot_gray(x, y, 15u); };
 
-        auto measure_font = [&it](font::Font *f) {
-          return [&it, f](const std::string &s) -> int {
+        auto measure_font = [&it](font::Font *f, const UiBitmapFont *bm = nullptr) {
+          return [&it, f, bm](const std::string &s) -> int {
+            if (bm) return measure_bitmap_text(*bm, s);
             int x1, y1, w, h;
             it.get_text_bounds(0, 0, s.c_str(), f, TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
             return w;
           };
         };
-        auto m_info = measure_font(id(f_info));
-        auto m_title = measure_font(id(f_title));
+        auto print_font = [&it, &plot_gray, sx, sy, binary_fb](int x, int y, TextAlign ta, font::Font *f,
+                                                               const UiBitmapFont *bm, const char *txt,
+                                                               bool outline = false, uint8_t fg = 15u) {
+          if (bm) {
+            const int al = ta == TextAlign::TOP_RIGHT ? 1 : (ta == TextAlign::TOP_CENTER ? 2 : 0);
+            draw_bitmap_text_gray(*bm, x, y, al, txt, plot_gray, fg, outline, binary_fb);
+          } else {
+            it.print(x + sx, y + sy, f, gray4_color(fg), ta, txt);
+          }
+        };
 
         for (int i = 0; i < layout.size; ++i) {
           const int k = layout.ids[i];
           const int px = id(pages).page_x(i);
           if (px <= -W || px >= W) continue;
+          const auto eff = resolve_page_appearance(prefs.appearance, k);
+          const StaticProtectionTier page_static_tier =
+              (px == 0 && !id(pages).animating()) ? id(oled_protect).last().static_tier : StaticProtectionTier::NONE;
+          const UiLuminance lum = resolve_static_luminance(eff.profile, binary_fb, oled_dimmed, page_static_tier, false);
+          const bool is_diag_page = (k >= DOWNLOADS_PAGE && k <= NETWORK_PAGE) || k == INFO_PAGE;
+          const uint8_t text_fam = is_diag_page ? eff.diag_font : eff.body_font;
+          const UiBitmapFont *bm_info = select_bitmap_font(text_fam, is_diag_page ? ROLE_DIAG : ROLE_BODY, eff.text_size);
+          const UiBitmapFont *bm_title = select_bitmap_font(text_fam, ROLE_HEADING, eff.text_size);
+          const UiBitmapFont *bm_clock = select_clock_font(eff.clock_font, prefs.clock_24h != 0, eff.text_size, eff.num_weight);
+          const bool short_sensor = (k == PM1_PAGE || k == PM25_PAGE || k == PM10_PAGE || k == RH_PAGE);
+          const UiBitmapFont *bm_sensor = select_bitmap_font(
+              eff.sensor_font, (short_sensor && eff.text_size == TEXT_LARGE) ? ROLE_HERO_XL : ROLE_HERO,
+              eff.text_size, eff.num_weight);
+          const bool hero_outline = eff.num_style == NUM_OUTLINED;
+          auto m_info = measure_font(id(f_info), bm_info);
+          auto m_title = measure_font(id(f_title), bm_title);
+
+          if (k >= PAGE_COUNT) {
+            const auto &page = id(smart_navigation).widget(k);
+            auto wall = id(wall_clock).now();
+            const uint32_t epoch = wall.is_valid() ? wall.timestamp : 0;
+            const auto *body = select_bitmap_font(eff.body_font, ROLE_BODY, TEXT_COMPACT);
+            const auto &advisor = id(advisor_engine).current();
+            const auto sample = [now](float v, uint32_t at) { return at && now - at < 180000u ? v : NAN; };
+            const auto reading = [&](char source) -> std::pair<const char *, std::string> {
+              static constexpr const char *labels[] = {"Time","Date","PM1.0","PM2.5","PM10","CO2","Temperature",
+                  "Humidity","Air status","Ventilation","Power","Battery","Focus / timer","Stopwatch","Reminder",
+                  "Outdoor temp","Outdoor AQI","Downloads","Progress","NAS used","Backup","Network","Routers","Device",
+                  "CO2 6h","PM2.5 6h","CO2 6h avg","PM2.5 6h avg"};
+              char text[48] = "Unavailable";
+              const auto number = [&](float value, const char *format) {
+                if (std::isfinite(value)) std::snprintf(text, sizeof(text), format, double(value));
+              };
+              const char *value = text;
+              const auto &engine = id(productivity);
+              switch (source) {
+                case 'a': if (epoch) wall.strftime(text, sizeof(text), prefs.clock_24h ? "%H:%M" : "%I:%M %p"); break;
+                case 'b': if (epoch) wall.strftime(text, sizeof(text), "%a %d %b"); break;
+                case 'c': number(sample(id(pm1).state,id(pm1_last_ms)), "%.0f ug/m3"); break;
+                case 'd': number(sample(id(pm25).state,id(pm25_last_ms)), "%.0f ug/m3"); break;
+                case 'e': number(sample(id(pm10).state,id(pm10_last_ms)), "%.0f ug/m3"); break;
+                case 'f': number(sample(id(co2).state,id(co2_last_ms)), "%.0f ppm"); break;
+                case 'g': number(sample(id(temp_comp).state,id(temp_last_ms)), "%.1f C"); break;
+                case 'h': number(sample(id(rh_comp).state,id(humi_last_ms)), "%.0f%%"); break;
+                case 'i': value = cgdn1_advisor::severity_tag(advisor.severity); break;
+                case 'j': value = advisor.ventilation.headline.c_str(); break;
+                case 'k': value = id(usb_power).state ? "USB" : "Battery"; break;
+                case 'l': number(id(battery_level).state, "%.0f%%"); break;
+                case 'm': case 'o':
+                  value = clock_summary_footer(source == 'm' ? 7 : 6, {}, text, NAN, NAN, "", engine, epoch);
+                  break;
+                case 'n': std::snprintf(text, sizeof(text), "%lu s", (unsigned long)(engine.stopwatch.elapsed/1000)); break;
+                case '0': case '1': {
+                  const auto sum = (source == '0' ? id(co2_spark) : id(pm25_spark)).summary();
+                  if (sum.high == cgdn1_display::HistorySpark::GAP) value = "no data";
+                  else std::snprintf(text, sizeof(text), "%u (%u-%u)", unsigned(sum.mean), unsigned(sum.low),
+                                     unsigned(sum.high));
+                  break;
+                }
+                #ifdef USE_MQTT
+                case 'p': { const auto v = cgdn1_mqtt::context().weather(epoch); if (v.ts) number(v.temp,"%.1f C"); break; }
+                case 'q': { const auto v = cgdn1_mqtt::context().air(epoch); if (v.ts) number(v.us_aqi,"%.0f"); break; }
+                case 'r': case 's': {
+                  const auto v = cgdn1_mqtt::context().transmission(epoch);
+                  if (v.ts && v.avail) {
+                    if (source == 'r') number(v.active,"%.0f active");
+                    else if (v.progress >= 0) number(v.progress,"%.0f%%");
+                  }
+                  break;
+                }
+                case 't': { const auto v = cgdn1_mqtt::context().nas(epoch); if (v.ts && v.mounted && v.used_pct >= 0) number(v.used_pct,"%.0f%%"); break; }
+                case 'u': {
+                  const auto v = cgdn1_mqtt::context().backup(epoch);
+                  constexpr const char *names[]{"Unknown","Completed","Failed","Running","Overdue"};
+                  if (v.ts) value = names[static_cast<unsigned>(v.state)];
+                  break;
+                }
+                case 'v': {
+                  const auto v = cgdn1_mqtt::context().network(epoch);
+                  constexpr const char *names[]{"Unknown","Up","Down","Maintenance"};
+                  if (v.ts) value = names[static_cast<unsigned>(v.inet)];
+                  break;
+                }
+                case 'w': {
+                  const auto v = cgdn1_mqtt::context().routers(epoch);
+                  if (v.ts) std::snprintf(text,sizeof(text),"%u/%u online",unsigned(v.online),unsigned(v.total));
+                  break;
+                }
+                #endif
+                case 'x': value = "CGDN1"; break;
+                case 'y': case 'z': {
+                  const uint16_t peak = (source == 'y' ? id(co2_spark) : id(pm25_spark)).peak();
+                  if (peak == cgdn1_display::HistorySpark::GAP) value = "no data";
+                  else std::snprintf(text, sizeof(text), "max %u", unsigned(peak));
+                  break;
+                }
+              }
+              return {labels[cgdn1_display::widget_index(source)], value};
+            };
+            draw_widgets(page, measure_font(id(f_info), body), [&](int x, int y, const char *text, bool primary) {
+              print_font(px+x, y, TextAlign::TOP_CENTER, id(f_info), body, text, false, primary ? lum.primary : lum.secondary);
+            }, reading, [&](char source, cgdn1_display::WidgetCell box) {
+              const bool co2_line = source == 'y';
+              draw_sparkline((co2_line ? id(co2_spark) : id(pm25_spark)).values(), px + box.x, box.y,
+                             box.width, box.height, co2_line ? 100 : 10,
+                             [&](int x, int y) { plot_gray(x, y, lum.primary); });
+            }, [&](int x, int y) { plot_gray(px + x, y, lum.secondary); });
+            continue;
+          }
+          if (k == PRODUCTIVITY_PAGE) {
+            const auto *body = select_bitmap_font(eff.body_font, ROLE_BODY, std::min<uint8_t>(eff.text_size, TEXT_NORMAL));
+            const auto *hero = select_bitmap_font(eff.sensor_font, ROLE_HERO, eff.text_size, eff.num_weight);
+            const auto wall = id(wall_clock).now();
+            const bool prod_simplified = (px == 0 && !id(pages).animating()) && id(oled_protect).last().simplified_layout;
+            const bool prod_non_agenda = id(productivity).selected_view() != cgdn1_productivity::View::Agenda;
+            const bool prod_wide_ok = prod_non_agenda && shift_r > 2 && px == 0 && !id(pages).animating() &&
+                                      body != nullptr && hero != nullptr && (shift_r <= 4 || prod_simplified);
+            const int pdx = prod_wide_ok ? wide_x - sx : 0, pdy = prod_wide_ok ? wide_y - sy : 0;
+            draw_productivity(id(productivity), wall.is_valid() ? wall.timestamp : 0,
+                id(advisor_engine).current().headline.c_str(), measure_font(id(f_info), body),
+                [&](int x, int y, bool center, const char *text) {
+                  print_font(px + pdx + x, y + pdy, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
+                             id(f_info), body, text, false, lum.secondary);
+                },
+                [&](int x, int y, const char *text, const char *maximum) {
+                  if (hero) {
+                    const int scale = std::min(100, 14400 / std::max(1, bitmap_text_right_extent(*hero, maximum)));
+                    draw_bitmap_text_gray(*hero, px + pdx + x, y + pdy, 2, text, plot_gray, lum.primary, hero_outline, binary_fb, scale);
+                  } else {
+                    auto *font = measure_font(id(f_clock))(maximum) <= 144 ? id(f_clock) : id(f_text);
+                    print_font(px + pdx + x, y + pdy, TextAlign::TOP_CENTER, font, nullptr, text, false, lum.primary);
+                  }
+                },
+                [&](int x, int y, int width) { it.horizontal_line(px + pdx + x + sx, y + pdy + sy, width, gray4_color(lum.secondary)); },
+                [](uint32_t ts, char *out, size_t size) { ESPTime::from_epoch_local(ts).strftime(out, size, "%H:%M"); },
+                prod_simplified);
+            continue;
+          }
 
           if (k == CLOCK_PAGE) {
             // ---- Redesigned Clock Page (12h AM/PM default + 24h option, compact T/RH icons,
@@ -2696,72 +3766,331 @@ display:
             float outdoor_pm = api_fresh ? id(outdoor_pm25_val) : NAN;
             int weather_code = id(outdoor_weather_code);
             int outdoor_aqi = -1;
+            int daylight = -1;
+            bool weather_mqtt = false, air_mqtt = false;
             #ifdef USE_MQTT
             const auto weather = cgdn1_mqtt::context().weather(t.is_valid() ? t.timestamp : 0);
             if (weather.ts) {
               outdoor_temp = weather.temp;
               weather_code = weather.wmo;
+              weather_mqtt = true;
             }
             const auto air = cgdn1_mqtt::context().air(t.is_valid() ? t.timestamp : 0);
             if (air.ts) {
               outdoor_pm = air.pm25;
               outdoor_aqi = air.us_aqi;
+              air_mqtt = true;
             }
+            if (const auto forecast = cgdn1_mqtt::context().forecast(t.is_valid() ? t.timestamp : 0))
+              daylight = forecast->daylight_at(t.timestamp);
             #endif
-            char date[24] = "";
-            if (t.is_valid()) t.strftime(date, sizeof(date), "%a %d %b");
-            const bool indoor_pm_fresh = id(pm25_last_ms) && now - id(pm25_last_ms) < 180000u;
+            char weekday[20] = "", month_day[12] = "", numeric[8] = "";
+            if (t.is_valid()) {
+              t.strftime(weekday, sizeof(weekday), "%a, %d %b");
+              t.strftime(month_day, sizeof(month_day), "%d %b");
+              t.strftime(numeric, sizeof(numeric), "%d/%m");
+            }
+            const auto fresh = [now](uint32_t stamp) { return stamp && now - stamp < 180000u; };
             ClockReadings readings;
-            readings.date = date;
+            readings.date = {weekday, month_day, numeric};
             readings.synced = t.is_valid();
             readings.usb = id(usb_power).state;
             readings.hour = t.hour;
+            readings.daylight = daylight;
             readings.minute = t.minute;
             readings.wmo = weather_code;
+            readings.ambient_severity = static_cast<uint8_t>(id(advisor_engine).current().severity);
             readings.aqi = outdoor_aqi;
             readings.outdoor = outdoor_temp;
-            readings.temperature = id(temp_comp).state;
-            readings.humidity = id(rh_comp).state;
+            readings.temperature = fresh(id(temp_last_ms)) ? id(temp_comp).state : NAN;
+            readings.humidity = fresh(id(humi_last_ms)) ? id(rh_comp).state : NAN;
             readings.battery = id(battery_level).state;
-            readings.co2 = id(co2).state;
-            readings.indoor_pm = indoor_pm_fresh ? id(pm25).state : NAN;
+            readings.co2 = fresh(id(co2_last_ms)) ? id(co2).state : NAN;
+            readings.indoor_pm = fresh(id(pm25_last_ms)) ? id(pm25).state : NAN;
             readings.outdoor_pm = outdoor_pm;
-            #ifdef USE_MQTT
-            readings.modeled_weather = weather.ts != 0;
-            readings.modeled_air = air.ts != 0;
-            #endif
-            draw_clock(prefs, readings, SAFE_MARGIN + 2, m_info, measure_font(id(f_clock)),
-                       [&](int x, int y, bool center, bool large, const char *text) {
-                         it.print(px + x + sx, y + sy, large ? id(f_clock) : id(f_info),
-                                  center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT, text);
+            readings.weather_mqtt = weather_mqtt;
+            readings.air_mqtt = air_mqtt;
+            const auto &nav = id(smart_navigation);
+            readings.show_time = nav.show_clock_time();
+            char summary[48]{};
+            readings.summary_footer = clock_summary_footer(nav.clock_footer(), readings, summary,
+                fresh(id(pm1_last_ms)) ? id(pm1).state : NAN, fresh(id(pm10_last_ms)) ? id(pm10).state : NAN,
+                cgdn1_advisor::severity_tag(id(advisor_engine).current().severity), id(productivity),
+                t.is_valid() ? t.timestamp : 0);
+            const auto *clock_body = select_bitmap_font(eff.body_font, ROLE_BODY,
+                                                         std::min<uint8_t>(eff.text_size, TEXT_NORMAL));
+            const auto clock_measure = measure_font(id(f_info), clock_body);
+            const auto ink_x = [](font::Font *font, const UiBitmapFont *bm, const char *text) {
+              if (bm) return bitmap_text_ink_x(*bm, text);
+              TextInkX ink;
+              int cursor = 0;
+              // Clock numerals, placeholders and periods use ASCII glyphs.
+              for (; *text; ++text) {
+                if (const auto *glyph = font->find_glyph(static_cast<uint8_t>(*text))) {
+                  const int left = cursor + glyph->offset_x;
+                  if (!ink.width()) ink.left = left;
+                  ink.left = std::min(ink.left, left);
+                  ink.right = std::max(ink.right, left + glyph->width);
+                  cursor += glyph->advance;
+                }
+              }
+              return ink;
+            };
+            const int hero_baseline = bm_clock ? bm_clock->ascent : id(f_clock)->get_baseline();
+            const int body_baseline = clock_body ? clock_body->ascent : id(f_info)->get_baseline();
+            // Wide shift only on the measured sparse layout, never mid-slide.
+            const bool wide_ok = shift_r > 2 && px == 0 && !id(pages).animating() && clock_minimal_centered(prefs, readings);
+            const int cdx = wide_ok ? wide_x - sx : 0, cdy = wide_ok ? wide_y - sy : 0;
+            draw_clock(prefs, readings, clock_measure,
+                       [&](const char *text) { return ink_x(id(f_info), clock_body, text); },
+                       [&](const char *text) { return ink_x(id(f_clock), bm_clock, text); },
+                       hero_baseline - body_baseline,
+                       [&](int x, int y, bool center, const char *text) {
+                         print_font(px + cdx + x, y + cdy, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
+                                    id(f_info), clock_body, text, false, lum.secondary);
                        },
-                       [&](int x, int y) { plot(px + x, y); });
+                       [&](int x, int y, int scale, const char *text) {
+                         if (bm_clock)
+                           draw_bitmap_text_gray(*bm_clock, px + cdx + x, y + cdy, 0, text, plot_gray,
+                                                 lum.primary, hero_outline, binary_fb, scale);
+                         else
+                           print_font(px + cdx + x, y + cdy, TextAlign::TOP_LEFT, id(f_clock), nullptr, text, false, lum.primary);
+                       },
+                       [&](int x, int y) { plot_gray(px + cdx + x, y + cdy, lum.secondary); });
             continue;
           }
 
+          if (px == 0 && !id(pages).animating() && id(detail_view).active_for(k, now)) {
+            const float rem = id(detail_view).remaining(now);
+            auto m_info_c = [&it, bm_info](const char *s) -> int {
+              if (bm_info) return measure_bitmap_text(*bm_info, std::string_view(s));
+              int x1, y1, w, h;
+              it.get_text_bounds(0, 0, s, id(f_info), TextAlign::TOP_LEFT, &x1, &y1, &w, &h);
+              return w;
+            };
+            auto d_print = [&](int x, int y, int align, int role, const char *txt) {
+              const auto ta = align == 1 ? TextAlign::TOP_RIGHT : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
+              const uint8_t fg = role == 0 ? lum.primary : (role == 1 ? lum.heading : lum.label);
+              print_font(px + x, y, ta, id(f_info), bm_info, txt, false, fg);
+            };
+            auto d_hline = [&](int x, int y, int w) { it.horizontal_line(px + x + sx, y + sy, w, gray4_color(lum.divider)); };
+            auto d_rect = [&](int x, int y, int w, int h) { it.filled_rectangle(px + x + sx, y + sy, w, h, gray4_color(lum.secondary)); };
+
+            if (k == ASSISTANT_PAGE) {
+              using namespace cgdn1_advisor;
+              const auto &rec = id(advisor_engine).current();
+              const auto &th = id(advisor_engine).thresholds();
+              char lim[32], out_s[32], g1[64]{}, g2[64]{};
+              std::snprintf(lim, sizeof(lim), "CO2 %.0f / PM %.0f", th.co2_high_enter, th.pm25_elevated_enter);
+              float opm = id(outdoor_pm25_val), otmp = id(outdoor_temp_val);
+              bool adv_mqtt_air = false, adv_mqtt_weather = false;
+              const bool api_ok = id(outdoor_updated_ms) != 0 && (now - id(outdoor_updated_ms) < 7200000u);
+              if (!api_ok) { opm = NAN; otmp = NAN; }
+              #ifdef USE_MQTT
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid()) {
+                const auto air = cgdn1_mqtt::context().air(clk.timestamp);
+                const auto wth = cgdn1_mqtt::context().weather(clk.timestamp);
+                if (air.ts) { opm = air.pm25; adv_mqtt_air = true; }
+                if (wth.ts) { otmp = wth.temp; adv_mqtt_weather = true; }
+              }
+              #endif
+              if (std::isfinite(opm) && std::isfinite(otmp)) std::snprintf(out_s, sizeof(out_s), "PM %.0f / %.0fC", opm, otmp);
+              else if (std::isfinite(opm)) std::snprintf(out_s, sizeof(out_s), "PM %.0f ug/m3", opm);
+              else if (std::isfinite(otmp)) std::snprintf(out_s, sizeof(out_s), "%.1f C", otmp);
+              else std::snprintf(out_s, sizeof(out_s), "Unavailable");
+              DetailRow rows[4]{{"Limits", lim}, {"Outdoor", out_s}, {"", ""}, {"", ""}};
+              if (rec.snoozed) {
+                const unsigned mins = (id(advisor_engine).snooze_remaining_ms(now) + 59999u) / 60000u;
+                std::snprintf(g1, sizeof(g1), "%u min left", mins);
+                rows[2] = {"Snooze", g1};
+                if (rec.guidance[0]) { fit_cstr(rec.guidance, 152, g2, sizeof(g2), m_info_c); rows[3] = {g2, ""}; }
+              } else {
+                const char *src = rec.guidance[0] ? rec.guidance : (rec.sustained ? "Sustained 15m+ exposure" : "Readings within limits");
+                wrap_two_lines(src, 152, g1, sizeof(g1), g2, sizeof(g2), m_info_c);
+                rows[2] = {g1, ""};
+                rows[3] = {g2, ""};
+              }
+              const char *adv_footer = adv_mqtt_air ? "CAMS/Open-Meteo" : (adv_mqtt_weather ? "Open-Meteo" : nullptr);
+              draw_detail_card("ADVICE DETAIL", severity_tag(rec.severity), rows, 4, rem, m_info_c, d_print, d_hline, d_rect, adv_footer);
+              continue;
+            }
+
+            if (k >= SENSOR_BASE && k < INFO_PAGE) {
+              const size_t si = static_cast<size_t>(k - SENSOR_BASE);
+              const auto ts = id(trend_tracker).snapshot(now);
+              const cgdn1_advisor::SensorTrend *dtls[6]{
+                  &ts.pm1_detail, &ts.pm25_detail, &ts.pm10_detail, &ts.co2_detail, &ts.temp_detail, &ts.humi_detail};
+              const uint32_t stamps[6]{id(pm1_last_ms), id(pm25_last_ms), id(pm10_last_ms),
+                                       id(co2_last_ms), id(temp_last_ms), id(humi_last_ms)};
+              const auto &dtl = *dtls[si];
+              SensorDetailData sd;
+              sd.page = k;
+              sd.trend = cgdn1_advisor::trend_label(dtl.direction, dtl.ready);
+              sd.d5 = dtl.delta_5m; sd.d15 = dtl.delta_15m; sd.d30 = dtl.delta_30m; sd.rate = dtl.rate_per_min;
+              sd.conf = cgdn1_advisor::confidence_label(dtl.confidence);
+              if (stamps[si] && now - stamps[si] <= sensor_sample_max_age(si))
+                sd.age_s = static_cast<uint16_t>(std::min<uint32_t>((now - stamps[si]) / 1000u, 65534u));
+              FixedTarget tgt = prefs.targets[si];
+              const auto &rprof = cgdn1_led::regional_pm(id(led_pm_standard).active_index().value_or(0));
+              if (k == PM25_PAGE && (prefs.regional_links & REGIONAL_PAGE_PM25)) tgt = {0, rprof.pm25_target, cgdn1_led::PM25_RECOVERY_BUFFER};
+              else if (k == PM10_PAGE && (prefs.regional_links & REGIONAL_PAGE_PM10)) tgt = {0, rprof.pm10_target, cgdn1_led::PM10_RECOVERY_BUFFER};
+              else if (k == PM25_PAGE && prefs.follow_pm25) tgt = {0, static_cast<int16_t>(std::lround(id(advisor_pm25_elevated).state)), 5};
+              else if (k == CO2_PAGE && prefs.follow_co2) tgt = {0, static_cast<int16_t>(std::lround(id(advisor_co2_high).state)), 100};
+              const float sc = k >= TEMP_PAGE ? 0.1f : 1.0f;
+              if (valid_target(si, tgt)) { sd.low = tgt.low * sc; sd.high = tgt.high * sc; sd.hyst = tgt.hysteresis * sc; }
+              if (k == TEMP_PAGE) {
+                sd.raw_val = id(t_raw).get_raw_state();
+                if (std::isfinite(sd.raw_val) && std::isfinite(id(temp_comp).state)) sd.comp_or_off = id(temp_comp).state - sd.raw_val;
+                if (id(outdoor_updated_ms) && now - id(outdoor_updated_ms) < 7200000u) sd.outdoor_val = id(outdoor_temp_val);
+                #ifdef USE_MQTT
+                const auto clk = id(wall_clock).now();
+                if (clk.is_valid()) { const auto w = cgdn1_mqtt::context().weather(clk.timestamp); if (w.ts) { sd.outdoor_val = w.temp; sd.outdoor_mqtt = true; } }
+                #endif
+              } else if (k == RH_PAGE) {
+                sd.raw_val = id(rh_raw).get_raw_state();
+                sd.comp_or_off = id(tc_rh_offset).state;
+              } else if (k == PM25_PAGE) {
+                if (id(outdoor_updated_ms) && now - id(outdoor_updated_ms) < 7200000u) sd.outdoor_val = id(outdoor_pm25_val);
+                #ifdef USE_MQTT
+                const auto clk = id(wall_clock).now();
+                if (clk.is_valid()) { const auto a = cgdn1_mqtt::context().air(clk.timestamp); if (a.ts) { sd.outdoor_val = a.pm25; sd.outdoor_mqtt = true; } }
+                #endif
+              }
+              std::array<uint16_t, HistorySpark::SLOTS> spark_vals{};
+              if (k == CO2_PAGE || k == PM25_PAGE) {
+                const auto &sp = (k == CO2_PAGE) ? id(co2_spark) : id(pm25_spark);
+                spark_vals = sp.values();
+                sd.spark = &spark_vals;
+                sd.spark_sum = sp.summary();
+              }
+              draw_sensor_detail(sd, rem, m_info_c, d_print, d_hline, d_rect,
+                                 [&](int x, int y) { plot_gray(px + x, y, lum.primary); });
+              continue;
+            }
+
+            if (k == FORECAST_PAGE) {
+              std::array<ForecastRow, 4> rows{};
+              int high = 0, low = 0;
+              bool daily = false;
+              #ifdef USE_MQTT
+              const auto t = id(wall_clock).now();
+              const uint32_t epoch = t.is_valid() ? t.timestamp : 0;
+              if (const auto forecast = cgdn1_mqtt::context().forecast(epoch)) {
+                daily = forecast->until > epoch;
+                high = forecast->high;
+                low = forecast->low;
+                size_t skipped = 0, available = 0;
+                for (size_t n = 0; n < forecast->hours.size() && available < rows.size(); ++n) {
+                  const uint32_t valid = forecast->base + n * 3600u;
+                  const auto &period = forecast->hours[n];
+                  if (valid <= epoch || period.wmo == 255) continue;
+                  if (skipped < 4) { ++skipped; continue; }
+                  auto &row = rows[available++];
+                  const auto local = ESPTime::from_epoch_local(valid);
+                  std::snprintf(row.time, sizeof(row.time), "%02u:%02u", (unsigned) local.hour, (unsigned) local.minute);
+                  row.temp = period.temp; row.wmo = period.wmo;
+                  row.night = period.daylight == 0; row.rain = period.rain == 255 ? -1 : period.rain;
+                }
+              }
+              #endif
+              if (rows[0].time[0]) {
+                draw_forecast(rows, NAN, -1, false, daily, high, low, m_info,
+                              [&](int x, int y, bool center, const char *text) {
+                                print_font(px + x, y, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
+                                           id(f_info), bm_info, text, false, y < 30 ? lum.heading : lum.secondary);
+                              },
+                              [&](int x, int y) { plot_gray(px + x, y, lum.secondary); }, "NEXT +5-8H", "Open-Meteo");
+                const int bw = static_cast<int>(152.0f * std::max(0.0f, std::min(1.0f, rem)) + 0.5f);
+                if (bw > 0) d_rect(4, 118, bw, 2);
+              } else {
+                DetailRow fb[3]{{"Extended hours", "Unavailable"}, {"Outdoor model", "Waiting"}, {}};
+                size_t fb_n = 2;
+                #ifdef USE_MQTT
+                char aqi_s[24]{}, pm_s[24]{};
+                if (epoch) {
+                  const auto air = cgdn1_mqtt::context().air(epoch);
+                  if (air.ts) {
+                    std::snprintf(aqi_s, sizeof(aqi_s), "%u", unsigned(air.us_aqi));
+                    std::snprintf(pm_s, sizeof(pm_s), "%.0f ug/m3", air.pm25);
+                    fb[0] = {"Outdoor AQI", aqi_s};
+                    fb[1] = {"Outdoor PM2.5", pm_s};
+                    fb[2] = {"Source", "CAMS/Open-Meteo"};
+                    fb_n = 3;
+                  }
+                }
+                #endif
+                draw_detail_card("FORECAST DETAIL", "MODEL", fb, fb_n, rem, m_info_c, d_print, d_hline, d_rect);
+              }
+              continue;
+            }
+
+            if (k == NETWORK_PAGE) {
+              char tag[16] = "STALE", r12[32] = "--", r34[32] = "--", links[36] = "--", r3[32] = "--";
+              #ifdef USE_MQTT
+              auto *broker = ::esphome::mqtt::global_mqtt_client;
+              const bool mqtt_on = broker != nullptr && broker->is_connected();
+              const auto t = id(wall_clock).now();
+              const uint32_t epoch = t.is_valid() ? t.timestamp : 0;
+              const auto net_st = mqtt_on ? cgdn1_mqtt::context().network(epoch) : cgdn1_mqtt::InfraNetwork{};
+              const auto rtr = mqtt_on ? cgdn1_mqtt::context().routers(epoch) : cgdn1_mqtt::InfraRouters{};
+              auto fmt_r = [&](int idx, char *out, size_t sz) {
+                if (idx >= rtr.total) { std::snprintf(out, sz, "--"); return; }
+                const auto st = rtr.state[idx];
+                if (st == cgdn1_mqtt::LinkState::DOWN) std::snprintf(out, sz, "DN(%u)", unsigned(rtr.fails[idx]));
+                else if (st == cgdn1_mqtt::LinkState::OK && rtr.ms[idx] >= 0) std::snprintf(out, sz, "%dms", int(rtr.ms[idx]));
+                else std::snprintf(out, sz, "%s", infra_detail::link_token(static_cast<uint8_t>(st)));
+              };
+              if (rtr.ts != 0) {
+                char a[12], b[12];
+                fmt_r(0, a, sizeof(a)); fmt_r(1, b, sizeof(b));
+                std::snprintf(r12, sizeof(r12), "%s / %s", a, b);
+                fmt_r(2, a, sizeof(a)); fmt_r(3, b, sizeof(b));
+                std::snprintf(r34, sizeof(r34), "%s / %s", a, b);
+              }
+              if (net_st.ts != 0) {
+                if (net_st.up_s > 0) infra_detail::fmt_age_short(net_st.up_s, tag, sizeof(tag));
+                else std::snprintf(tag, sizeof(tag), "OK");
+                const char *ts_tok = net_st.ts_state == cgdn1_mqtt::TailscaleState::RUNNING ? "OK"
+                    : (net_st.ts_state == cgdn1_mqtt::TailscaleState::STOPPED ||
+                       net_st.ts_state == cgdn1_mqtt::TailscaleState::NEEDS_LOGIN) ? "ERR" : "--";
+                std::snprintf(links, sizeof(links), "GW:%s DNS:%s TS:%s",
+                              infra_detail::link_token(static_cast<uint8_t>(net_st.gw)),
+                              infra_detail::link_token(static_cast<uint8_t>(net_st.dns)), ts_tok);
+                if (net_st.temp_c >= 0 && net_st.ram_mb >= 0)
+                  std::snprintf(r3, sizeof(r3), "%dC / %dM", int(net_st.temp_c), int(net_st.ram_mb));
+                else if (net_st.ram_mb >= 0)
+                  std::snprintf(r3, sizeof(r3), "RAM %dM", int(net_st.ram_mb));
+                else if (net_st.temp_c >= 0)
+                  std::snprintf(r3, sizeof(r3), "%dC", int(net_st.temp_c));
+                else if (net_st.svc_down > 0)
+                  std::snprintf(r3, sizeof(r3), "%u svc down", unsigned(net_st.svc_down));
+              }
+              #endif
+              DetailRow rows[4]{{"R1 / R2", r12}, {"R3 / R4", r34}, {"Links", links}, {"Collector", r3}};
+              draw_detail_card("NETWORK DETAIL", tag, rows, 4, rem, m_info_c, d_print, d_hline, d_rect);
+              continue;
+            }
+          }
+
           if (k == ASSISTANT_PAGE) {
-            // ---- Redesigned Uncluttered Air Assistant Page:
-            //      1. Compact header + severity tag (no divider clutter)
-            //      2. 16x16 contextual icon + single prominent non-truncated recommendation
-            //      3. Single driving sensor reading + 12x12 trend icon (no duplicated 2x2 grid)
-            //      4. Brief secondary context
-            //      5. Contextual touch hint ONLY when an unsnoozed advisory is actionable
             using namespace cgdn1_advisor;
             const auto &rec = id(advisor_engine).current();
             const auto ts = id(trend_tracker).snapshot();
             const auto hdr = layout_two_col("ASSISTANT", severity_tag(rec.severity), W, SAFE_MARGIN + 2, 6, m_info);
-            it.print(px + hdr.left_x + sx, 16 + sy, id(f_info), TextAlign::TOP_LEFT, hdr.left.c_str());
-            it.print(px + hdr.right_x + sx, 16 + sy, id(f_info), TextAlign::TOP_RIGHT, hdr.right.c_str());
+            print_font(px + hdr.left_x, 9, TextAlign::TOP_LEFT, id(f_info), bm_info, hdr.left.c_str(), false, lum.label);
+            print_font(px + hdr.right_x, 9, TextAlign::TOP_RIGHT, id(f_info), bm_info, hdr.right.c_str(), false, lum.heading);
+            it.horizontal_line(px + SAFE_MARGIN + 2 + sx, 24 + sy, W - 2 * (SAFE_MARGIN + 2), gray4_color(lum.divider));
 
             const auto copy = assistant_copy(rec.code, rec.outdoor_air);
-            draw_ui_icon(rec.snoozed ? UI_ICON_SNOOZE : *copy.icon, px + SAFE_MARGIN + 2, 37, plot);
+            draw_styled_icon(rec.snoozed ? UI_ICON_SNOOZE : *copy.icon, px + SAFE_MARGIN + 2, 35, eff.icon_style, plot);
             const int hl_x = SAFE_MARGIN + 22;
             const int hl_max = W - SAFE_MARGIN - 2 - hl_x;
-            auto m_small = measure_font(id(f_small));
+            auto m_small = measure_font(id(f_small), bm_info);
             const bool large_headline = m_title(copy.headline) <= hl_max;
             const auto headline = fit_text_width(copy.headline, hl_max, large_headline ? m_title : m_small);
-            it.print(px + hl_x + sx, 37 + sy, large_headline ? id(f_title) : id(f_small),
-                     TextAlign::TOP_LEFT, headline.c_str());
+            print_font(px + hl_x, 35, TextAlign::TOP_LEFT, large_headline ? id(f_title) : id(f_small),
+                       large_headline ? bm_title : bm_info, headline.c_str(), false, lum.primary);
 
             // Primary driving metric + 12x12 trend icon (y=63)
             char metric[32] = "";
@@ -2785,6 +4114,32 @@ display:
             } else if (is_pm && !std::isnan(id(pm25).state)) {
               snprintf(metric, sizeof(metric), "%.0f µg/m³", id(pm25).state);
               t_icon = pick_trend(ts.pm25, ts.pm25_ready);
+            } else if (rec.code == AdviceCode::PRED_CO2_APPROACHING && rec.prediction.eta_high_min > 0) {
+              snprintf(metric, sizeof(metric), "CO2 %.0f (~%u-%um)", id(co2).state,
+                       unsigned(rec.prediction.eta_low_min), unsigned(rec.prediction.eta_high_min));
+              t_icon = pick_trend(ts.co2, ts.co2_ready);
+            } else if (rec.code == AdviceCode::PRED_PM25_APPROACHING && rec.prediction.eta_high_min > 0) {
+              snprintf(metric, sizeof(metric), "PM2.5 %.0f (~%u-%um)", id(pm25).state,
+                       unsigned(rec.prediction.eta_low_min), unsigned(rec.prediction.eta_high_min));
+              t_icon = pick_trend(ts.pm25, ts.pm25_ready);
+            } else if (rec.code == AdviceCode::CONFLICT_CO2_OUTDOOR_PM || rec.code == AdviceCode::CONFLICT_BOTH_PM) {
+              float out_pm = id(outdoor_pm25_val);
+              #ifdef USE_MQTT
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid()) {
+                const auto air = cgdn1_mqtt::context().air(clk.timestamp);
+                if (air.ts) out_pm = air.pm25;
+              }
+              #endif
+              if (std::isfinite(out_pm))
+                snprintf(metric, sizeof(metric), "CO2 %.0f  Out PM %.0f", id(co2).state, out_pm);
+              else
+                snprintf(metric, sizeof(metric), "CO2 %.0f  PM %.0f", id(co2).state, id(pm25).state);
+            } else if (rec.code == AdviceCode::ACTION_IN_PROGRESS || rec.code == AdviceCode::ACTION_TARGET_REACHED) {
+              if (std::isfinite(rec.action.primary_baseline) && std::isfinite(rec.action.primary_current)) {
+                snprintf(metric, sizeof(metric), "%.0f -> %.0f (%um)", rec.action.primary_baseline,
+                         rec.action.primary_current, unsigned(rec.action.elapsed_s / 60u));
+              }
             } else if (is_temp && !std::isnan(id(temp_comp).state)) {
               snprintf(metric, sizeof(metric), "Temp %.1f°C", id(temp_comp).state);
               t_icon = pick_trend(ts.temp, ts.temp_ready);
@@ -2803,36 +4158,44 @@ display:
               const int mw = m_small(m_fit);
               const int total_mw = mw + (t_icon ? 15 : 0);
               const int mx = std::max(SAFE_MARGIN + 2, (W - total_mw) / 2);
-              it.print(px + mx + sx, 62 + sy, id(f_small), TextAlign::TOP_LEFT, m_fit.c_str());
+              print_font(px + mx, 62, TextAlign::TOP_LEFT, id(f_small), bm_info, m_fit.c_str(), false, lum.secondary);
               if (t_icon != nullptr)
-                draw_ui_icon(*t_icon, px + mx + mw + 3, 64, plot);
+                draw_styled_icon(*t_icon, px + mx + mw + 3, 64, eff.icon_style,
+                                 [&](int ix, int iy) { plot_gray(ix, iy, lum.secondary); });
             }
 
-            // Brief secondary context
+            // Brief secondary context (y=84)
             const std::string sec_txt = copy.detail;
-            it.print(px + W / 2 + sx, 81 + sy, id(f_info), TextAlign::TOP_CENTER, fit_text_width(sec_txt, W - 2 * (SAFE_MARGIN + 2), m_info).c_str());
+            print_font(px + W / 2, 84, TextAlign::TOP_CENTER, id(f_info), bm_info,
+                       fit_text_width(sec_txt, W - 2 * (SAFE_MARGIN + 2), m_info).c_str(), false, lum.label);
 
+            // Contextual touch hint (y=104): ONLY shown when an actionable advisory can be snoozed.
+            // Advice built on publisher air data is credited there, or by a small tag under the
+            // header while the hint needs the line.
+            const char *hint = rec.severity >= Severity::NOTICE
+                ? assistant_hint(rec.snoozed, id(smart_navigation).position_of(SmartNavigation::Tap::Snooze))
+                : "";
+            bool outdoor_credit = false;
             #ifdef USE_MQTT
-            const auto wall_time = id(wall_clock).now();
-            const auto air = cgdn1_mqtt::context().air(wall_time.is_valid() ? wall_time.timestamp : 0);
-            if (air.ts && rec.outdoor_air != OutdoorAir::UNKNOWN &&
-                (is_co2 || rec.code == AdviceCode::PM25_HIGH_OPEN_WINDOW ||
-                 rec.code == AdviceCode::PM25_HIGH_CLOSE_WINDOW)) {
-              it.print(px + W / 2 + sx, 95 + sy, id(f_info), TextAlign::TOP_CENTER, "Open-Meteo / CAMS");
+            if (advice_uses_outdoor(rec.code, rec.outdoor_air)) {
+              const auto clk = id(wall_clock).now();
+              outdoor_credit = clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts;
             }
             #endif
-
-            // Contextual touch hint for actionable advice
-            if (rec.severity >= Severity::NOTICE) {
-              it.print(px + W / 2 + sx, 109 + sy, id(f_info), TextAlign::TOP_CENTER,
-                       assistant_hint(rec.snoozed));
+            if (*hint) {
+              print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, hint, false, lum.label);
+              if (outdoor_credit)
+                draw_provider_tag(W - SAFE_MARGIN - 2 - provider_tag_width(TAG_CAMS_OPEN_METEO), 27,
+                                  TAG_CAMS_OPEN_METEO, [&](int x, int y) { plot_gray(px + x, y, lum.label); });
+            } else if (outdoor_credit) {
+              print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, "CAMS/Open-Meteo", false, lum.label);
             }
             continue;
           }
 
           if (k >= SENSOR_BASE && k < INFO_PAGE) {
             const auto &e = sensor_pg[k - SENSOR_BASE];
-            if (prefs.layouts[k - SENSOR_BASE] == SENSOR_CLASSIC) {
+            if (prefs.layouts[k - SENSOR_BASE] == SENSOR_CLASSIC && eff.sensor_font == FONT_LEGACY) {
               draw_page(make_page(e.kind, e.value, now), pos.x + px, pos.y, plot);
             } else {
               const uint32_t sample_times[]{id(pm1_last_ms), id(pm25_last_ms), id(pm10_last_ms),
@@ -2840,21 +4203,28 @@ display:
               const auto stamp = sample_times[k - SENSOR_BASE];
               const bool fresh = stamp && now - stamp <= sensor_sample_max_age(k - SENSOR_BASE) &&
                                  std::isfinite(e.value);
-              const auto measure_value = measure_font(id(f_clock));
+              const auto measure_value = measure_font(id(f_clock), bm_sensor);
               const auto trends = id(trend_tracker).snapshot();
               const char *trend = nullptr;
               using cgdn1_advisor::trend_label;
               if (k == CO2_PAGE && trends.co2_ready) trend = trend_label(trends.co2);
               if (k == PM25_PAGE && trends.pm25_ready) trend = trend_label(trends.pm25);
+              if (k == PM10_PAGE && trends.pm10_detail.ready && trends.pm10_detail.fresh)
+                trend = trend_label(trends.pm10_detail.direction);
               if (k == TEMP_PAGE && trends.temp_ready) trend = trend_label(trends.temp);
               if (k == RH_PAGE && trends.humi_ready) trend = trend_label(trends.humi);
+              if (prefs.layouts[k - SENSOR_BASE] != SENSOR_MINIMAL)
+                it.horizontal_line(px + SAFE_MARGIN + 2 + sx, 24 + sy, W - 2 * (SAFE_MARGIN + 2), gray4_color(lum.divider));
               draw_sensor_layout(k, prefs, e.value, fresh,
                                  [&](bool large, const std::string &label) {
                                    return large ? measure_value(label) : m_info(label);
                                  },
                                  [&](int y, bool large, const char *label) {
-                                   it.print(px + W / 2 + sx, y + sy, large ? id(f_clock) : id(f_info),
-                                            TextAlign::TOP_CENTER, label);
+                                   print_font(px + W / 2, y, TextAlign::TOP_CENTER,
+                                              large ? id(f_clock) : id(f_info),
+                                              large ? bm_sensor : bm_info, label,
+                                              large && hero_outline,
+                                              large ? lum.primary : (y < 24 ? lum.heading : lum.secondary));
                                  }, trend);
             }
             continue;
@@ -2873,7 +4243,7 @@ display:
               const auto weather = cgdn1_mqtt::context().weather(epoch);
               current = weather.temp;
               wmo = weather.wmo;
-              night = t.hour < 6 || t.hour >= 19;
+              night = clock_weather_night(t.hour, forecast->daylight_at(epoch));
               daily = forecast->until > epoch;
               high = forecast->high;
               low = forecast->low;
@@ -2894,10 +4264,10 @@ display:
             #endif
             draw_forecast(rows, current, wmo, night, daily, high, low, m_info,
                           [&](int x, int y, bool center, const char *text) {
-                            it.print(px + x + sx, y + sy, id(f_info),
-                                     center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT, text);
+                            print_font(px + x, y, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
+                                       id(f_info), bm_info, text, false, y < 30 ? lum.heading : lum.secondary);
                           },
-                          [&](int x, int y) { plot(px + x, y); });
+                          [&](int x, int y) { plot_gray(px + x, y, lum.secondary); });
             continue;
           }
 
@@ -2905,9 +4275,11 @@ display:
             auto infra_print = [&](int x, int y, int align, bool title_font, const char *text) {
               const auto ta = align == 1 ? TextAlign::TOP_RIGHT
                             : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
-              it.print(px + x + sx, y + sy, title_font ? id(f_title) : id(f_info), ta, text);
+              print_font(px + x, y, ta, title_font ? id(f_title) : id(f_info),
+                         title_font ? bm_title : bm_info, text, false,
+                         title_font ? lum.primary : (y <= 22 ? lum.heading : lum.secondary));
             };
-            auto infra_plot = [&](int x, int y) { plot(px + x, y); };
+            auto infra_plot = [&](int x, int y) { plot_gray(px + x, y, lum.secondary); };
             const auto t = id(wall_clock).now();
             const uint32_t epoch = t.is_valid() ? t.timestamp : 0;
             bool mqtt_on = false;
@@ -2930,6 +4302,9 @@ display:
                 dv.down_bps = tx.down_bps;
                 dv.up_bps = tx.up_bps;
                 dv.progress = tx.progress;
+                dv.fail_err = static_cast<uint8_t>(tx.fail_err);
+                std::strncpy(dv.fail_name, tx.fail_name.data(), sizeof(dv.fail_name) - 1);
+                dv.fail_name[sizeof(dv.fail_name) - 1] = '\0';
               }
               #endif
               draw_downloads_page(dv, m_info, m_title, infra_print, infra_plot);
@@ -3021,38 +4396,134 @@ display:
             continue;
           }
 
-          // ---- System Info (title and six measured-width rows)
-          it.print(px + W / 2 + sx, SYSTEM_INFO_TITLE_Y + sy, id(f_small),
-                   TextAlign::TOP_CENTER, "SYSTEM INFO");
+          if (k >= OUTLOOK_PAGE && k <= ACTION_PAGE) {
+            auto intel_print = [&](int x, int y, int align, bool title_font, const char *text) {
+              const auto ta = align == 1 ? TextAlign::TOP_RIGHT
+                            : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
+              print_font(px + x, y, ta, title_font ? id(f_title) : id(f_info),
+                         title_font ? bm_title : bm_info, text, false,
+                         title_font ? lum.primary : (y <= 22 ? lum.heading : lum.secondary));
+            };
+            auto intel_plot = [&](int x, int y) { plot_gray(px + x, y, lum.secondary); };
+            const auto &rec = id(advisor_engine).current();
+            const auto ts = id(trend_tracker).snapshot(now);
+            if (k == OUTLOOK_PAGE) {
+              OutlookView ov;
+              ov.enabled = prefs.pred_enabled;
+              ov.horizon_min = prefs.pred_horizon_idx == 0 ? 5 : (prefs.pred_horizon_idx == 2 ? 30 : 15);
+              ov.state = rec.prediction.state;
+              ov.metric = rec.prediction.metric;
+              ov.confidence = rec.prediction.confidence;
+              ov.current = rec.prediction.current;
+              ov.target = rec.prediction.target;
+              ov.rate_per_min = rec.prediction.rate_per_min;
+              ov.eta_low_min = rec.prediction.eta_low_min;
+              ov.eta_high_min = rec.prediction.eta_high_min;
+              const auto &dtl = ov.metric == cgdn1_advisor::PredMetric::PM25 ? ts.pm25_detail : ts.co2_detail;
+              ov.dir = dtl.direction;
+              ov.ready = dtl.ready;
+              ov.stale = !dtl.fresh;
+              ov.coverage_pct = dtl.coverage_pct;
+              draw_outlook_page(ov, m_info, m_title, intel_print, intel_plot);
+            } else if (k == VENTILATION_PAGE) {
+              VentilationView vv;
+              vv.guidance_enabled = prefs.vent_guidance;
+              vv.state = rec.ventilation.state;
+              vv.outdoor_trend = rec.ventilation.outdoor_trend;
+              vv.opportunity_in_hours = rec.ventilation.opportunity_in_hours;
+              vv.co2 = id(co2).state;
+              vv.pm25 = id(pm25).state;
+              vv.co2_fresh = ts.co2_detail.fresh;
+              vv.pm25_fresh = ts.pm25_detail.fresh;
+              vv.outdoor_pm25 = id(outdoor_pm25_val);
+              vv.temp_delta_c = rec.ventilation.temp_delta_c;
+              vv.outdoor_fresh = rec.ventilation.state != cgdn1_advisor::VentState::UNAVAILABLE &&
+                                 std::isfinite(vv.outdoor_pm25);
+              #ifdef USE_MQTT
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid()) {
+                const auto air = cgdn1_mqtt::context().air(clk.timestamp);
+                if (air.ts) {
+                  vv.outdoor_pm25 = air.pm25;
+                  vv.outdoor_aqi = air.us_aqi;
+                  vv.outdoor_fresh = true;
+                  vv.outdoor_mqtt = true;
+                }
+              }
+              #endif
+              vv.headline = rec.ventilation.headline;
+              vv.guidance = rec.ventilation.guidance;
+              draw_ventilation_page(vv, m_info, m_title, intel_print, intel_plot);
+            } else {
+              ActionView av;
+              av.active = rec.action.active;
+              av.recent_visible = rec.action.recent_visible;
+              av.type = rec.action.type;
+              av.outcome = rec.action.outcome;
+              av.confidence = rec.action.confidence;
+              av.elapsed_s = rec.action.elapsed_s;
+              av.primary_baseline = rec.action.primary_baseline;
+              av.primary_current = rec.action.primary_current;
+              av.primary_rate_per_min = rec.action.primary_rate_per_min;
+              av.pct_change = rec.action.pct_change;
+              av.targets_co2 = rec.action.targets_co2;
+              av.mixed_changes = rec.action.mixed_changes;
+              av.coverage_pct = rec.action.coverage_pct;
+              draw_action_page(av, m_info, m_title, intel_print, intel_plot);
+            }
+            continue;
+          }
+
+          // ---- System Info (compact dashboard: dedicated full IPv4 row, omit NVS unless low)
+          bool mqtt_on = false;
+          #ifdef USE_MQTT
+          if (auto *broker = ::esphome::mqtt::global_mqtt_client) mqtt_on = broker->is_connected();
+          #endif
+          const auto sys_hdr = layout_two_col("SYSTEM INFO", "v${fw_version}", W, SAFE_MARGIN + 2, 6, m_info);
+          print_font(px + sys_hdr.left_x, 9, TextAlign::TOP_LEFT, id(f_info), bm_info, sys_hdr.left.c_str(), false, lum.heading);
+          print_font(px + sys_hdr.right_x, 9, TextAlign::TOP_RIGHT, id(f_info), bm_info, sys_hdr.right.c_str(), false, lum.label);
+          it.horizontal_line(px + SAFE_MARGIN + 2 + sx, 24 + sy, W - 2 * (SAFE_MARGIN + 2), gray4_color(lum.divider));
           int row = 0;
           auto line = [&](const char *left, const char *right = "") {
             const int y = system_info_row_y(row++);
             const auto lay = layout_two_col(left ? left : "", right ? right : "", W, SAFE_MARGIN + 2, 6, m_info);
             if (!lay.left.empty())
-              it.print(px + lay.left_x + sx, y + sy, id(f_info), TextAlign::TOP_LEFT, lay.left.c_str());
+              print_font(px + lay.left_x, y, TextAlign::TOP_LEFT, id(f_info), bm_info, lay.left.c_str(), false, lum.label);
             if (!lay.right.empty())
-              it.print(px + lay.right_x + sx, y + sy, id(f_info), TextAlign::TOP_RIGHT, lay.right.c_str());
+              print_font(px + lay.right_x, y, TextAlign::TOP_RIGHT, id(f_info), bm_info, lay.right.c_str(), false, lum.primary);
           };
           char l[48], r[24];
-          line("CGDN1 v${fw_version}", "IDF 5.5");
-          line("ESPHome " ESPHOME_VERSION);
           auto *wf = wifi::global_wifi_component;
           if (net) {
-            snprintf(l, sizeof(l), "%s", ip4());
+            line("IP", ip4());
+            line("MQTT", mqtt_on ? "Connected" : "Local");
             snprintf(r, sizeof(r), "%d dBm", (int) wf->wifi_rssi());
-            line(l, r);
+            line("Wi-Fi", r);
           } else {
-            line("WiFi offline");
+            line("IP", "--");
+            line("MQTT", "Offline");
+            line("Wi-Fi", "Offline");
           }
           format_battery_compact(id(battery_voltage).state, id(battery_level).state, l, sizeof(l));
-          line(l, id(usb_power).state ? "USB" : "BAT");
-          snprintf(l, sizeof(l), "NVS avail %u", (unsigned) id(boot).nvs_available_entries());
-          snprintf(r, sizeof(r), "E:%u W:%u", (unsigned) id(boot).nvs_erase_blocked_count(),
-                   (unsigned) id(boot).nvs_flash_write_blocked_count());
-          line(l, r);
-          format_uptime_compact((uint32_t) (millis_64() / 60000), r, sizeof(r));
-          line("Uptime", r);
+          line(id(usb_power).state ? "USB" : "Battery", l);
+          const unsigned nvs_avail = (unsigned) id(boot).nvs_available_entries();
+          if (nvs_avail < 20) {
+            snprintf(r, sizeof(r), "%u free", nvs_avail);
+            line("NVS LOW", r);
+          } else {
+            format_uptime_compact((uint32_t) (millis_64() / 60000), r, sizeof(r));
+            line("Uptime", r);
+          }
         }
-        if (id(pages).indicator_visible(now)) draw_page_dots(id(pages).page(), layout.size, plot);
+        const UiBitmapFont *ind_bm = select_bitmap_font(prefs.appearance.body_font, ROLE_BODY, TEXT_COMPACT);
+        const UiLuminance ind_lum = resolve_luminance(prefs.appearance.profile, binary_fb, oled_dimmed);
+        draw_page_indicator(id(pages).page(), layout.size, prefs.appearance.indicator_mode,
+                            id(pages).indicator_visible(now), false,
+                            [&](int x, int y, int align, const char *txt) {
+                              const auto ta = align == 1 ? TextAlign::TOP_RIGHT
+                                            : (align == 2 ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT);
+                              print_font(x, y, ta, id(f_info), ind_bm, txt, false, ind_lum.label);
+                            },
+                            [&](int x, int y) { plot_gray(x, y, ind_lum.divider); });
         return;
       }

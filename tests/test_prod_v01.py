@@ -31,9 +31,24 @@ def _load_prod_yaml() -> dict:
     return yaml.load(PROD_YAML.read_text(encoding="utf-8"), Loader=_Loader)
 
 
-def test_prod_yaml_safety_and_feature_invariants():
-    cfg = _load_prod_yaml()
+def restored_key_count(cfg: dict) -> int:
+    """Physical NVS preference keys the configuration asks ESPHome to restore."""
+    restored = 1  # PagePreferences retains the former restoring global's single physical key.
+    for domain in ("globals", "number", "select", "datetime", "switch", "light", "text"):
+        for entry in cfg.get(domain, []):
+            if entry.get("restore_value") in (True, "true"):
+                restored += 1
+            if str(entry.get("restore_mode", "")).upper().startswith("RESTORE_"):
+                restored += 1
+    return restored
 
+
+def test_prod_yaml_safety_and_feature_invariants():
+    assert_prod_invariants(_load_prod_yaml())
+
+
+def assert_prod_invariants(cfg: dict) -> None:
+    """Holds for the production YAML and for each merged production profile."""
     # Boot & safety flags
     boot = cfg["cgdn1_boot"]
     assert boot["trial_mode"] is False
@@ -84,14 +99,7 @@ def test_prod_yaml_safety_and_feature_invariants():
     # Disciplined NVS preference budget (<= 24 restored keys vs 171 available hardware entries)
     ui_prefs = next(g for g in cfg["globals"] if g.get("id") == "ui_prefs")
     assert ui_prefs["type"] == "cgdn1_display::PagePreferences" and not ui_prefs.get("restore_value")
-    restored = 1  # PagePreferences retains the former restoring global's single physical key.
-    for domain in ("globals", "number", "select", "datetime", "switch", "light", "text"):
-        for entry in cfg.get(domain, []):
-            if entry.get("restore_value") is True:
-                restored += 1
-            rm = str(entry.get("restore_mode", ""))
-            if rm.upper().startswith("RESTORE_"):
-                restored += 1
+    restored = restored_key_count(cfg)
     assert restored <= 24, f"NVS restored key budget exceeded: {restored} > 24"
 
 
@@ -127,6 +135,28 @@ int main() {
   ci.auto_brightness = 0.5f;
   auto out_half = ctrl.tick(ci);
   assert(near(out_half.g, out_full.g * 0.5f));
+  assert(ctrl.configure_colour(0,0xff0000,true));
+  assert(!ctrl.configure_colour(0,0xff0000,true));
+  assert(near(ctrl.tick(ci).r,0.5f) && ctrl.auto_colour() == cgdn1_led::GREEN);
+  assert(ctrl.configure_colour(4,0x0000ff,true));
+  ci.session_colour = 4;
+  assert(near(ctrl.tick(ci).b,0.5f));
+  ci.critical_environment = true;
+  assert(near(ctrl.tick(ci).r,0.5f));
+  assert(ctrl.configure_behaviour(1,2,2,50));
+  ci.environment_colour = 0;
+  ci.critical_environment = false;
+  ci.quiet_hours = true;
+  ci.tick_ms = 0;
+  assert(near(ctrl.tick(ci).r,0.25f));
+  ci.tick_ms = 1200;
+  assert(near(ctrl.tick(ci).r,0.05f));
+  ci.tick_ms = 7200;
+  assert(near(ctrl.tick(ci).r,0.25f));
+  ci.critical_environment = true;  // urgent alerts ignore effects and quiet-hours dimming
+  ci.tick_ms = 1200;
+  assert(near(ctrl.tick(ci).r,0.5f));
+  ci.critical_environment = false;
 
   // 2. Manual mode works independently even when OLED display is off
   ci.mode = cgdn1_led::LedMode::MANUAL;

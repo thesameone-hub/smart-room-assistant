@@ -1,0 +1,19 @@
+# Merge each topic into the matching existing Mosquitto user block. These
+# examples contain account roles and no deployment credentials.
+user cgdn1
+topic read home/productivity/agenda
+topic read cgdn1/productivity/set
+topic write cgdn1/productivity/result
+topic write cgdn1/productivity/sessions
+topic write cgdn1/productivity/events
+
+user dashboard-reader
+topic read cgdn1/productivity/sessions
+topic read cgdn1/productivity/events
+
+user dashboard-control
+topic write cgdn1/productivity/set
+topic read cgdn1/productivity/result
+
+user productivity-publisher
+topic write home/productivity/agenda

@@ -1,184 +1,259 @@
-"""Preview the production weather clock rows with the pinned OLED fonts."""
-import os
-import shutil
-from pathlib import Path
+"""Check the Home/Clock layout and render it with the firmware bitmap fonts."""
 
-import pytest
+import os
+from pathlib import Path
 
 from test_v030 import ROOT, compile_cpp
 
 
 def test_weather_clock_rows(tmp_path):
-    from PIL import Image, ImageDraw, ImageFont
+    compile_cpp(tmp_path, r'''
+#include <cassert>
+#include <string>
+#include <vector>
+#include "components/cgdn1_display/weather_clock.h"
 
-    font_file = ROOT / "assets/fonts/RobotoCondensed-700.ttf"
-    assert font_file.is_file(), "missing bundled OLED font"
-    font = ImageFont.truetype(str(font_file), 14)
-    components = tmp_path / "esphome/components"
-    shutil.copytree(ROOT / "components/cgdn1_display", components / "cgdn1_display")
-    widths = ", ".join(str(round(font.getlength(chr(c)))) for c in range(32, 127))
-    result = compile_cpp(tmp_path, r'''
-#include <iostream>
-#include "esphome/components/cgdn1_display/weather_clock.h"
 using namespace esphome::cgdn1_display;
+
 int main() {
-  const int advances[] = {''' + widths + r'''};
-  const auto measure = [&](const std::string &text) {
-    int width = 0;
-    for (unsigned char c : text) {
-      if (c >= 32 && c < 127) width += advances[c - 32];
-      if (c == 0xB0) width += 5;  // degree symbol
+  ClockReadings summary;
+  esphome::cgdn1_productivity::Engine productivity;
+  char buffer[48]{};
+  auto footer = [&](int field) {
+    return std::string(clock_summary_footer(field, summary, buffer, NAN, 21.0f, "WAIT", productivity, 1000));
+  };
+  assert(footer(1) == "PM1.0 unavailable" && footer(3) == "PM10 21 ug/m3");
+  assert(footer(4) == "Air: WAIT" && footer(5) == "Battery power");
+  assert(footer(6) == "No cached reminder" && footer(7) == "No active session" && footer(8).empty());
+  productivity.timers[0].state = esphome::cgdn1_productivity::State::Paused;
+  productivity.timers[0].total = 45000;
+  assert(footer(7) == "Timer Paused 45 s");
+  const ClockDate date{"Wed, 30 Nov", "30 Nov", "30/11"};
+  std::vector<std::string> labels;
+  int date_x = 0, icon_pixels = 0;
+  bool centered = false;
+  const auto measure = [](const std::string &text) { return static_cast<int>(text.size()) * 6; };
+  const auto print = [&](int x, int, bool center, const char *text) {
+    if (labels.empty()) {
+      date_x = x;
+      centered = center;
     }
-    return width;
+    labels.emplace_back(text);
   };
-  const auto print = [](int x, int y, bool center, const char *text) {
-    std::cout << "t|" << x << '|' << y << '|' << center << '|' << text << '\n';
+  const auto render = [&](int width, float outdoor, int wmo, bool temperature = true, bool icon = true) {
+    labels.clear();
+    icon_pixels = 0;
+    draw_clock_weather(date, outdoor, wmo, false, width, 8, measure, print,
+                       [&](int, int) { ++icon_pixels; }, temperature, icon);
   };
-  const auto plot = [](int x, int y) { std::cout << "p|" << x << '|' << y << "\n"; };
-  const auto preview = [&](float temp, int wmo, bool night, float indoor, float outdoor,
-                           const char *date = "Wed 30 Nov", bool show_temp = true, bool show_icon = true) {
-    draw_clock_weather(date, temp, wmo, night, 160, 4, measure, print, plot, show_temp, show_icon);
-    char air[36];
-    format_clock_air(air, 850, indoor, outdoor);
-    print(80, 107, true, fit_text_width(air, 152, measure).c_str());
-    std::cout << "end\n";
-  };
-  preview(-40, 0, false, 1000, 1000);
-  preview(60, 0, true, 128, 14);
-  preview(24, -1, false, 8, NAN);
-  preview(NAN, 61, false, NAN, 14);
-  preview(80, 0, false, 8, -1);
-  preview(34, 61, true, 8, -1, "Wednesday 30 November", false, true);
-  preview(34, 61, false, 8, -1, "", true, false);
+  render(160, 24, 0);
+  assert(labels.front() == "Wed, 30 Nov" && date_x == 8 && !centered && icon_pixels > 0);
+  render(130, -40, 0);
+  assert(labels.front() == "30 Nov" && icon_pixels > 0);
+  render(122, -40, 0);
+  assert(labels.front() == "30/11" && icon_pixels > 0);
+  render(118, -40, 0);
+  assert(labels.size() == 1 && labels.front().find("Out") == 0);
+  render(160, NAN, 0);
+  assert(labels.size() == 1 && labels.front() == "Wed, 30 Nov" && centered && !icon_pixels);
+  render(160, 24, -1);
+  assert(labels.size() == 2 && !icon_pixels);
+  render(160, 24, 0, false, true);
+  assert(labels.size() == 1 && icon_pixels > 0);
+  render(160, 24, 0, true, false);
+  assert(labels.size() == 2 && !icon_pixels);
 }
-''', tmp_path)
-    output_dir = os.getenv("CGDN1_PREVIEW_DIR")
-    points_by_case = []
-    for index, case in enumerate(result.strip().removesuffix("end").strip().split("\nend\n")):
-        rows = [row.split("|") for row in case.splitlines()]
-        text = [row[4] for row in rows if row[0] == "t"]
-        points_by_case.append([(row[1], row[2]) for row in rows if row[0] == "p"])
-        assert len(text) == (3 if index < 3 else 2)
-        assert text[-1] == (
-            "PM2.5 In 1000 Out 1000", "PM2.5 In 128 Out 14", "CO2 850  PM2.5 8",
-            "CO2 850  PM2.5 --", "CO2 850  PM2.5 8", "CO2 850  PM2.5 8", "CO2 850  PM2.5 8",
-        )[index]
-        for sx in range(-2, 3):
-            for sy in range(-2, 3):
-                image = Image.new("1", (160, 128))
-                header_ink = []
-                draw = ImageDraw.Draw(image)
-                for kind, x, y, *rest in rows:
-                    pos = (int(x) + sx, int(y) + sy)
-                    if kind == "p":
-                        draw.point(pos, fill=1)
-                        continue
-                    centered, label = rest
-                    anchor = "mt" if centered == "1" else "lt"
-                    draw.text(pos, label, fill=1, font=font, anchor=anchor)
-                    if int(y) == 16:
-                        header_ink.append(draw.textbbox(pos, label, font=font, anchor=anchor))
-                if len(header_ink) == 2:
-                    icon_x = [int(x) + sx for x, _ in points_by_case[-1]]
-                    assert header_ink[0][2] < min(icon_x or [header_ink[1][0]])
-                    assert max(icon_x or [header_ink[0][2]]) < header_ink[1][0]
-                left, top, right, bottom = image.getbbox()
-                assert 2 <= left < right <= 158 and 2 <= top < bottom <= 126, (index, sx, sy, image.getbbox(), rows)
-                if output_dir and sx == sy == 0:
-                    output = Path(output_dir)
-                    output.mkdir(parents=True, exist_ok=True)
-                    image.save(output / f"weather-clock-rows-{index}.png")
-    assert points_by_case[0] and points_by_case[1]
-    assert points_by_case[0] != points_by_case[1]
-    assert not any(points_by_case[2:5])
-    assert points_by_case[5] and not points_by_case[6]
+''', ROOT)
+
+
+CASES = (
+    ("modern-weather-12h", "Modern / Weather / 12 h", "Everyday readings, USB"),
+    ("modern-weather-24h-battery", "Modern / Weather / 24 h", "Everyday readings, 74% battery"),
+    ("readability-weather-extremes", "High Readability / Weather / 12 h", "Extreme values, 100% battery"),
+    ("modern-classic-missing", "Modern / Classic / 12 h", "Humidity only, 12% battery"),
+    ("readability-air-24h", "High Readability / Air / 24 h", "Modeled outdoor US AQI"),
+    ("modern-minimal-12h", "Modern / Minimal / 12 h", "Centered clock, USB"),
+    ("readability-minimal-24h", "High Readability / Minimal / 24 h", "Centered clock, USB"),
+    ("modern-weather-missing", "Modern / Weather / 12 h", "Weather and indoor PM unavailable"),
+    ("summary-reminder", "Modern / Summary", "Long reminder footer, time hidden"),
+)
+
+
+def clock_frames(tmp_path):
+    """Render the nine Home/Clock styles with the firmware renderer; one 160x128 hex-gray frame per line."""
+    output = compile_cpp(tmp_path, r'''
+#include <array>
+#include <cassert>
+#include <iostream>
+#include <string>
+#include <vector>
+#include "components/cgdn1_display/ui_fonts.h"
+#include "components/cgdn1_display/ui_layout.h"
+#include "components/cgdn1_display/weather_clock.h"
+
+using namespace esphome::cgdn1_display;
+
+int main() {
+  const uint8_t styles[] = {WEATHER_CLOCK, WEATHER_CLOCK, WEATHER_CLOCK, CLASSIC_CLOCK,
+                            AIR_CLOCK, MINIMAL_CLOCK, MINIMAL_CLOCK, WEATHER_CLOCK, WEATHER_CLOCK};
+  for (int i = 0; i < 9; ++i) {
+    PageSettings prefs;
+    set_style_defaults(prefs, styles[i]);
+    prefs.clock_24h = i == 1 || i == 4 || i == 6;
+    AppearanceSettings appearance;
+    apply_profile_preset(appearance, i == 2 || i == 4 || i == 6 ? PROFILE_HIGH_READABILITY : PROFILE_MODERN);
+    appearance.render_mode = RENDER_GRAYSCALE;
+    const auto eff = resolve_page_appearance(appearance, 0);
+    const auto lum = resolve_luminance(eff.profile, false, false);
+    const auto &body = *select_bitmap_font(eff.body_font, ROLE_BODY, std::min<uint8_t>(eff.text_size, TEXT_NORMAL));
+    const auto &hero = *select_clock_font(eff.clock_font, prefs.clock_24h != 0, eff.text_size, eff.num_weight);
+    assert(hero.bpp == 4 && body.bpp == 4);
+    ClockReadings r;
+    r.date = {"Wed, 30 Nov", "30 Nov", "30/11"};
+    r.synced = true;
+    r.hour = i == 0 ? 9 : i == 2 ? 23 : 19;
+    r.minute = i == 2 ? 59 : 41;
+    r.usb = i != 1 && i != 2 && i != 3;
+    prefs.battery_icon = i == 3 ? BATTERY_HIDDEN : BATTERY_AUTO;
+    r.battery = i == 2 ? 100 : i == 3 ? 12 : 74;
+    r.wmo = 2;
+    r.ambient_severity = i == 2 ? 4 : 1;
+    r.outdoor = i == 2 ? -40 : 28;
+    r.temperature = i == 2 ? -39.9f : 25.8f;
+    r.humidity = i == 2 ? 100 : 54;
+    r.indoor_pm = i == 2 ? 1000 : 18;
+    r.outdoor_pm = i == 2 ? 1000 : 32;
+    r.co2 = i == 2 ? 40000 : 842;
+    r.aqi = 112;
+    if (i == 3) r.temperature = r.co2 = NAN;
+    if (i == 7) r.outdoor = r.humidity = r.indoor_pm = NAN;
+    if (i == 8) {
+      r.show_time = false;
+      r.summary_footer = "Reminder with a long label that must fit the measured width";
+    }
+    std::array<uint8_t, OLED_W * OLED_H> pixels{};
+    std::array<int, OLED_W * OLED_H> owners{};
+    std::vector<std::string> text;
+    int operation = 1;
+    const auto plot = [&](int x, int y, uint8_t level) {
+      // Prove bounds at every supported x/y pixel shift, including every corner.
+      assert(x >= 4 && x < OLED_W - 4 && y >= 4 && y < OLED_H - 4);
+      const size_t index = y * OLED_W + x;
+      assert(!owners[index] || owners[index] == operation);
+      owners[index] = operation;
+      pixels[index] = std::max(pixels[index], level);
+    };
+    draw_clock(prefs, r,
+        [&](const std::string &str) { return measure_bitmap_text(body, str); },
+        [&](const char *str) { return bitmap_text_ink_x(body, str); },
+        [&](const char *str) { return bitmap_text_ink_x(hero, str); },
+        hero.ascent - body.ascent,
+        [&](int x, int y, bool center, const char *str) {
+          ++operation;
+          text.emplace_back(str);
+          draw_bitmap_text_gray(body, x, y, center ? 2 : 0, str, plot, lum.secondary);
+          ++operation;
+        },
+        [&](int x, int y, int scale, const char *str) {
+          ++operation;
+          text.emplace_back(str);
+          draw_bitmap_text_gray(hero, x, y, 0, str, plot, lum.primary, false, false, scale);
+          ++operation;
+        },
+        [&](int x, int y) { plot(x, y, lum.secondary); });
+    const auto contains = [&](const char *str) {
+      return std::find(text.begin(), text.end(), str) != text.end();
+    };
+    assert(contains("AM") == (i == 0));
+    assert(contains("PM") == (i != 0 && !prefs.clock_24h && r.show_time));
+    if (i == 8) assert(text.back().find("Reminder") == 0 && text.back().substr(text.back().size()-2) == "..");
+    assert(contains("74%") == (i == 1));
+    if (i == 0 || i == 1) assert(contains("Wed, 30 Nov"));
+    if (i == 2) assert(contains("30 Nov") && !contains("Wed, 30 Nov"));
+    assert(contains("Out model") == (i < 3));
+    assert(contains("US AQI model 112") == (i == 4));
+    if (i == 3) assert(contains("54%") && contains("12%") && !contains("CO2 842 ppm") && !contains("--°"));
+    if (i == 7) assert(contains("PM2.5 model 32") && !contains("Out 28°") && !contains("--%"));
+    if (i == 5 || i == 6) assert(text.size() == (prefs.clock_24h ? 1u : 2u));
+    std::array<bool, 16> levels{};
+    for (const auto pixel : pixels) {
+      levels[pixel] = true;
+      std::cout << "0123456789abcdef"[pixel];
+    }
+    assert(std::count(levels.begin(), levels.end(), true) > 4);
+    std::cout << std::endl;
+    if (i == 0 || i == 4 || i == 7) {
+      // MQTT-sourced outdoor PM2.5 / AQI names the model (CAMS) in the existing label.
+      auto cr = r;
+      cr.air_mqtt = true;
+      std::vector<std::string> ctext;
+      draw_clock(prefs, cr,
+          [&](const std::string &str) { return measure_bitmap_text(body, str); },
+          [&](const char *str) { return bitmap_text_ink_x(body, str); },
+          [&](const char *str) { return bitmap_text_ink_x(hero, str); },
+          hero.ascent - body.ascent,
+          [&](int, int, bool, const char *str) { ctext.emplace_back(str); },
+          [&](int, int, int, const char *str) { ctext.emplace_back(str); },
+          [&](int, int) {});
+      const char *want = i == 0 ? "Out CAMS" : i == 4 ? "US AQI CAMS 112" : "PM2.5 CAMS 32";
+      assert(std::find(ctext.begin(), ctext.end(), want) != ctext.end());
+    }
+    if (i == 0) {
+      // Sparse NO_ROW clock shows Open-Meteo only for MQTT weather, never HA globals.
+      for (int mqtt = 0; mqtt < 2; ++mqtt) {
+        auto mp = prefs;
+        mp.bottom_row = NO_ROW;
+        auto mr = r;
+        mr.summary_footer = nullptr;
+        mr.weather_mqtt = (mqtt == 1);
+        std::vector<std::string> mtext;
+        draw_clock(mp, mr,
+            [&](const std::string &str) { return measure_bitmap_text(body, str); },
+            [&](const char *str) { return bitmap_text_ink_x(body, str); },
+            [&](const char *str) { return bitmap_text_ink_x(hero, str); },
+            hero.ascent - body.ascent,
+            [&](int x, int y, bool center, const char *str) {
+              mtext.emplace_back(str);
+              draw_bitmap_text_gray(body, x, y, center ? 2 : 0, str, [&](int px, int py, uint8_t) {
+                assert(px >= 4 && px < OLED_W - 4 && py >= 4 && py < OLED_H - 4 && py < 121);
+              }, lum.secondary);
+            },
+            [&](int x, int y, int scale, const char *str) {
+              draw_bitmap_text_gray(hero, x, y, 0, str, [&](int px, int py, uint8_t) {
+                assert(px >= 4 && px < OLED_W - 4 && py >= 4 && py < OLED_H - 4);
+              }, lum.primary, false, false, scale);
+            },
+            [&](int x, int y) { assert(x >= 4 && x < OLED_W - 4 && y >= 4 && y < OLED_H - 4); });
+        const bool has_credit = std::find(mtext.begin(), mtext.end(), "Open-Meteo") != mtext.end();
+        assert(has_credit == (mqtt == 1));
+      }
+    }
+  }
+}
+''', ROOT)
+    return output.splitlines()
 
 
 def test_full_clock_styles(tmp_path):
-    from PIL import Image, ImageDraw, ImageFont
+    frames = clock_frames(tmp_path)
+    assert len(frames) == len(CASES)
+    assert all(len(frame) == 160 * 128 for frame in frames)
+    if not (directory := os.getenv("CGDN1_PREVIEW_DIR")):
+        return
 
-    files = [ROOT / f"assets/fonts/RobotoCondensed-{weight}.ttf" for weight in (700, 900)]
-    assert all(f.exists() for f in files), "missing bundled OLED fonts"
-    fonts = [ImageFont.truetype(str(file), size) for file, size in zip(files, (14, 46))]
-    shutil.copytree(ROOT / "components/cgdn1_display", tmp_path / "esphome/components/cgdn1_display")
-    widths = [", ".join(str(round(font.getlength(chr(c)))) for c in range(32, 127)) for font in fonts]
-    frames = compile_cpp(tmp_path, r'''
-#include <iostream>
-#include "esphome/components/cgdn1_display/weather_clock.h"
-using namespace esphome::cgdn1_display;
-int main() {
-  const int widths[2][95] = {{''' + widths[0] + '},{' + widths[1] + r'''}};
-  const auto measure = [&](const std::string &s, unsigned font) {
-    int width = 0;
-    for (const unsigned char ch : s) {
-      if (ch >= 32 && ch <= 126) width += widths[font][ch-32];
-      if (ch == 0xb0) width += 5;
-    }
-    return width;
-  };
-  const auto print = [](int x, int y, bool center, bool large, const char *text) {
-    std::cout << "t|" << x << '|' << y << '|' << center << '|' << large << '|' << text << '\n';
-  };
-  const auto pixel = [](int x, int y) { std::cout << "p|" << x << '|' << y << '\n'; };
-  const auto info = [&](const std::string &s) { return measure(s, 0); };
-  const auto big = [&](const std::string &s) { return measure(s, 1); };
-  for (int i = 0; i < 8; ++i) {
-    PageSettings prefs;
-    set_style_defaults(prefs, i % 4);
-    prefs.clock_24h = i >= 4;
-    prefs.battery_icon = i == 3 ? BATTERY_HIDDEN : i == 5 ? BATTERY_ALWAYS : BATTERY_AUTO;
-    if (i == 6) prefs.clock_fields = SHOW_DATE | SHOW_WEATHER_ICON;
-    ClockReadings r;
-    r.date = "Wednesday, 30 November with a long date";
-    r.synced = i != 7;
-    r.usb = i != 3;
-    r.hour = 23;
-    r.minute = 59;
-    r.wmo = 0;
-    r.aqi = i == 7 ? -1 : 500;
-    r.outdoor = i == 4 ? NAN : -40;
-    r.modeled_weather = i != 4;
-    r.modeled_air = i == 3;
-    r.temperature = i == 1 ? NAN : -39.9f;
-    r.humidity = 100;
-    r.battery = i == 3 ? 12 : 79;
-    r.co2 = 40000;
-    r.indoor_pm = r.outdoor_pm = 1000;
-    draw_clock(prefs, r, 4, info, big, print, pixel);
-    if (i != 7) std::cout << "end\n";
-  }
-}
-''', tmp_path).strip().split("\nend\n")
-    assert len(frames) == 8
-    assert all("11:59" in frame and "|PM" in frame for frame in frames[:4])
-    assert all("23:59" in frame for frame in frames[4:7])
-    assert "|79%" not in frames[0] and "|79%" in frames[5]
-    assert "|12%" in frames[3] and "Outdoor US AQI 500" in frames[3]
-    assert "Out -40" not in frames[4] and "Syncing clock" in frames[7]
-    assert "Open-Meteo model" in frames[0] and "Open-Meteo / CAMS" in frames[3]
-    assert "Open-Meteo" not in frames[4] and "Open-Meteo" not in frames[7]
-    for i, frame in enumerate(frames):
-        operations = [row.split("|") for row in frame.splitlines()]
-        for sx in range(-2, 3):
-            for sy in range(-2, 3):
-                image = Image.new("1", (160, 128))
-                draw = ImageDraw.Draw(image)
-                boxes = []
-                for kind, x, y, *rest in operations:
-                    origin = int(x) + sx, int(y) + sy
-                    if kind == "p":
-                        assert 2 <= origin[0] < 158 and 2 <= origin[1] < 126
-                        draw.point(origin, fill=1)
-                    else:
-                        center, large, text = rest
-                        font = fonts[int(large)]
-                        anchor = "mt" if center == "1" else "lt"
-                        box = draw.textbbox(origin, text, font=font, anchor=anchor)
-                        assert 2 <= box[0] <= box[2] <= 158 and 2 <= box[1] <= box[3] <= 126, (i, text, box)
-                        assert not any(box[0] < b[2] and b[0] < box[2] and box[1] < b[3] and b[1] < box[3] for b in boxes)
-                        boxes.append(box)
-                        draw.text(origin, text, font=font, anchor=anchor, fill=1)
-                if sx == sy == 0 and (directory := os.getenv("CGDN1_PREVIEW_DIR")):
-                    output = Path(directory)
-                    output.mkdir(parents=True, exist_ok=True)
-                    image.save(output / f"clock-full-{i}.png")
+    from PIL import Image, ImageDraw
+
+    path = Path(directory)
+    path.mkdir(parents=True, exist_ok=True)
+    sheet = Image.new("RGB", (4 * 350, ((len(CASES) + 3) // 4) * 320 + 62), "#242a31")
+    labels = ImageDraw.Draw(sheet)
+    labels.text((15, 12), "CGDN1 Home/Clock - actual 160 x 128 C++ renderer", fill="white")
+    labels.text((15, 32), "Panel B 4-bpp grayscale   |   Modern = Inter   |   High Readability = Atkinson Hyperlegible Next Bold digits   |   2x nearest-neighbor", fill="#d6dbe3")
+    for i, (frame, (filename, title, description)) in enumerate(zip(frames, CASES)):
+        image = Image.frombytes("L", (160, 128), bytes(int(pixel, 16) * 17 for pixel in frame))
+        image.save(path / f"{filename}.png")
+        x, y = 15 + (i % 4) * 350, 57 + (i // 4) * 320
+        labels.text((x, y), title, fill="white")
+        labels.text((x, y + 18), description, fill="#d6dbe3")
+        sheet.paste(image.resize((320, 256), Image.Resampling.NEAREST), (x, y + 40))
+    sheet.save(path / "clock-final-comparison.png")

@@ -219,7 +219,13 @@ function evaluate(state, run_marker, last_run, now, cfg) {
     return { status: status_msg, events, notifications };
 }
 
+let broker = null;
+let broker_port = 1883;
+let outbound_topics = {};
+
 function mqtt_publish(topic, payload, retain, expiry) {
+    if (!broker)
+        return false;
     topic = outbound_topics[topic] ?? topic;
     if (type(topic) != 'string' || !match(topic, /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+){1,6}$/) || length(topic) > 128)
         return false;
@@ -238,14 +244,15 @@ function mqtt_publish(topic, payload, retain, expiry) {
     return p.close() == 0;
 }
 
+if (type(ARGV) == 'array' && ARGV[0] != '--lib') {
 const mode = ARGV[0] ?? '--once';
 const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-backup';
 const raw_cfg = load_json(cfg_home + '/backup.json', 4096) ?? {};
 if (type(raw_cfg) != 'object' || raw_cfg.enabled != true)
     exit(0);
-const broker = raw_cfg.broker;
-const broker_port = raw_cfg.broker_port;
-const outbound_topics = type(raw_cfg.topics) == 'object' ? raw_cfg.topics : {};
+broker = raw_cfg.broker;
+broker_port = raw_cfg.broker_port;
+outbound_topics = type(raw_cfg.topics) == 'object' ? raw_cfg.topics : {};
 if (type(broker) != 'string' || !match(broker, /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/) ||
     type(broker_port) != 'int' || broker_port < 1 || broker_port > 65535)
     exit(2);
@@ -294,4 +301,5 @@ if (mode == '--once') {
     }
 } else {
     exit(2);
+}
 }

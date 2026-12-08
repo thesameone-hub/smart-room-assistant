@@ -12,10 +12,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from conftest import PUBLIC_PROFILES
+from conftest import PUBLIC_PROFILES, require
 
 ROOT = Path(__file__).resolve().parent.parent
 BOOT_DIR = ROOT / "components" / "cgdn1_boot"
+TRIAL_BUILD = ROOT / ".esphome" / "build" / "cgdn1-trial"
+PERM_BUILD = ROOT / ".esphome" / "build" / "cgdn1"
 
 
 class _Loader(yaml.SafeLoader):
@@ -320,11 +322,25 @@ int main() {
 
   // 6. CapacityAssessment threshold + anomaly gating
   CapacityAssessment ca{};
+  assert(std::strcmp(ca.status_label(), "ANOMALY") == 0);  // invalid -> ANOMALY
   ca.valid = true;
   ca.available_entries = 200;
   assert(ca.safe_for_esphome_writes());
+  assert(std::strcmp(ca.status_label(), "OK") == 0);
+  ca.available_entries = 104;  // below 120, zero anomalies -> LOW
+  assert(!ca.safe_for_esphome_writes());
+  assert(std::strcmp(ca.status_label(), "LOW") == 0);
+  ca.freeing_pages = 1;
+  assert(std::strcmp(ca.status_label(), "ANOMALY") == 0);
+  ca.freeing_pages = 0;
+  ca.available_entries = 200;
   ca.corrupt_pages = 1;
   assert(!ca.safe_for_esphome_writes());
+  assert(std::strcmp(ca.status_label(), "ANOMALY") == 0);
+  ca.corrupt_pages = 0;
+  ca.incompatible_pages = 1;
+  assert(!ca.safe_for_esphome_writes());
+  assert(std::strcmp(ca.status_label(), "ANOMALY") == 0);
   return 0;
 }
 """,
@@ -347,10 +363,208 @@ def test_production_source_retains_nvs_and_ota_guards(yaml_name):
     assert 'CONFIG_ESP_PHY_CALIBRATION_AND_DATA_STORAGE: "n"' in base
 
 
+def test_nvs_summary_uses_accurate_status_label():
+    cpp = (BOOT_DIR / "cgdn1_boot.cpp").read_text(encoding="utf-8")
+    assert "this->nvs_stats_.status_label()" in cpp
+    assert "LOW/ANOMALY" not in cpp
+
+
+def test_trial_yaml_static_config_zero_write_stock_preserving_and_minimal():
+    require((ROOT / "secrets.yaml").exists(), "secrets.yaml absent")
+    res = subprocess.run(
+        [sys.executable, "-m", "esphome", "config", "cgdn1_trial.yaml"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, f"esphome config cgdn1_trial.yaml failed:\n{res.stderr[-3000:]}"
+    cfg = yaml.load(res.stdout, Loader=_Loader)
+
+    boot = cfg["cgdn1_boot"]
+    assert boot["trial_mode"] is True
+    assert boot["nvs_read_only"] is True
+    assert boot["preserve_stock"] is True
+    assert boot["hold_power_latch"] is False
+    assert boot["low_battery_cutoff"] is False
+    assert boot["sensor_bus_recovery"] is False
+    assert boot["flash_log"] is False
+
+    # Touch bus recovery disabled in minimal initial Trial.
+    assert cfg["cgdn1_touch"]["touch_bus_recovery"] is False
+
+    # Stock-preserving exclusions (Section C) + no BLE.
+    for forbidden in ("ota", "captive_portal", "web_server", "update", "factory_reset", "esp32_ble"):
+        assert forbidden not in cfg, f"forbidden component {forbidden!r} present in cgdn1_trial.yaml"
+
+    # Unreachable Wi-Fi or API reboots back to stock.
+    assert cfg["api"]["reboot_timeout"] == "15min"
+    assert cfg["wifi"]["reboot_timeout"] == "15min"
+
+    # Zero persistent restore_value / RESTORE_* across all entity domains.
+    for domain in ("globals", "number", "select", "datetime", "switch"):
+        for entry in cfg.get(domain, []) or []:
+            assert entry.get("restore_value") is not True, f"{domain} entry restores value: {entry}"
+            rm = str(entry.get("restore_mode", ""))
+            assert not rm.upper().startswith("RESTORE_"), f"{domain} entry uses {rm}: {entry}"
+
+    # Read-only NVS diagnostics are exposed.
+    text_names = {e.get("name") for e in cfg.get("text_sensor", [])}
+    sensor_names = {e.get("name") for e in cfg.get("sensor", [])}
+    assert "NVS diagnostics" in text_names
+    assert "Running OTA slot" in text_names
+    assert "Other OTA slot" in text_names
+    assert "NVS available entries" in sensor_names
+    assert "NVS inits blocked" in sensor_names
+    assert "NVS erases blocked" in sensor_names
+    assert "NVS RW opens blocked" in sensor_names
+    assert "Protected flash writes blocked" in sensor_names
+
+
+def _find_elf(build_dir: Path, name: str) -> Path | None:
+    if not build_dir.exists():
+        return None
+    for pat in ("build/*.elf", ".pioenvs/*/*.elf", "**/*.elf"):
+        matches = [p for p in build_dir.glob(pat) if p.name in ("firmware.elf", f"{name}.elf")]
+        if matches:
+            return matches[0]
+    return None
+
+
+def _find_map(build_dir: Path, name: str) -> Path | None:
+    if not build_dir.exists():
+        return None
+    for pat in ("build/*.map", ".pioenvs/*/*.map", "**/*.map"):
+        matches = [p for p in build_dir.glob(pat) if p.name in ("firmware.map", f"{name}.map")]
+        if matches:
+            return matches[0]
+    return None
+
+
+def _find_xtensa_objdump() -> Path | None:
+    found = shutil.which("xtensa-esp32-elf-objdump")
+    if found:
+        return Path(found)
+    home = Path.home()
+    roots = [
+        home / ".platformio" / "packages",
+        home / ".espressif" / "tools",
+        home / ".cache" / "esphome" / "idf",
+    ]
+    local_app = os.environ.get("LOCALAPPDATA")
+    if local_app:
+        roots.insert(0, Path(local_app) / "esphome" / "Cache" / "idf")
+    for base in roots:
+        if not base.exists():
+            continue
+        for cand in base.glob("**/xtensa-esp32-elf-objdump*"):
+            if cand.is_file() and cand.suffix.lower() in ("", ".exe"):
+                return cand
+    return None
+
+
+def test_trial_elf_defines_all_nvs_and_partition_wrap_symbols():
+    from elftools.elf.elffile import ELFFile
+    from elftools.elf.sections import SymbolTableSection
+
+    elf_path = _find_elf(TRIAL_BUILD, "cgdn1-trial")
+    require(elf_path is not None, "cgdn1-trial ELF absent; run: esphome compile cgdn1_trial.yaml")
+
+    defined_funcs: dict[str, int] = {}
+    with elf_path.open("rb") as f:
+        elf = ELFFile(f)
+        for sec in elf.iter_sections():
+            if not isinstance(sec, SymbolTableSection):
+                continue
+            for sym in sec.iter_symbols():
+                if sym["st_shndx"] != "SHN_UNDEF" and sym["st_info"]["type"] == "STT_FUNC":
+                    defined_funcs[sym.name] = sym["st_size"]
+
+    required_wraps = (
+        "__wrap_nvs_flash_erase",
+        "__wrap_nvs_flash_erase_partition",
+        "__wrap_nvs_flash_erase_partition_ptr",
+        "__wrap_esp_partition_write",
+        "__wrap_esp_partition_write_raw",
+        "__wrap_esp_partition_erase_range",
+        "__wrap_nvs_flash_init",
+        "__wrap_nvs_flash_init_partition",
+        "__wrap_nvs_flash_init_partition_ptr",
+        "__wrap_nvs_open",
+        "__wrap_nvs_open_from_partition",
+    )
+    for sym in required_wraps:
+        assert sym in defined_funcs, f"missing linked wrapper symbol {sym} in {elf_path}"
+        assert defined_funcs[sym] > 0, f"wrapper {sym} has zero size"
+
+    # Real nvs_flash_init and nvs_flash_erase must be completely eliminated by --gc-sections!
+    assert "nvs_flash_erase" not in defined_funcs, "real nvs_flash_erase should be GC'd out of cgdn1-trial"
+    assert "nvs_flash_init" not in defined_funcs, "real nvs_flash_init should be GC'd out of cgdn1-trial"
+    assert not any("factory_reset" in s.lower() for s in defined_funcs), "factory_reset symbol found in ELF"
+
+
+def test_trial_elf_preferences_calls_init_open_erase_wrappers():
+    elf_path = _find_elf(TRIAL_BUILD, "cgdn1-trial")
+    require(elf_path is not None, "cgdn1-trial ELF absent; run: esphome compile cgdn1_trial.yaml")
+    objdump = _find_xtensa_objdump()
+    require(objdump is not None, "xtensa-esp32-elf-objdump not found in PATH or ESP-IDF cache")
+
+    out = subprocess.run(
+        [str(objdump), "-d", "--demangle", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    m = re.search(
+        r"^[0-9a-f]+ <esphome::esp32::ESP32Preferences::open\(\)>:\n(.*?)(?=\n^[0-9a-f]+ <|\Z)",
+        out,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None, "ESP32Preferences::open() not found in ELF disassembly"
+    open_disasm = m.group(1)
+
+    assert "<__wrap_nvs_flash_init>" in open_disasm, f"open() did not call __wrap_nvs_flash_init:\n{open_disasm}"
+    assert "<__wrap_nvs_open>" in open_disasm, f"open() did not call __wrap_nvs_open:\n{open_disasm}"
+    assert "<__wrap_nvs_flash_erase>" in open_disasm, f"open() did not call __wrap_nvs_flash_erase:\n{open_disasm}"
+    assert "<nvs_flash_init>" not in open_disasm
+    assert "<nvs_flash_erase>" not in open_disasm
+    assert "<nvs_open>" not in open_disasm
+
+
 WRAPPED = {
     "nvs_flash_erase", "nvs_flash_erase_partition", "nvs_flash_erase_partition_ptr",
     "esp_partition_write", "esp_partition_write_raw", "esp_partition_erase_range",
 }
+
+
+def test_trial_linker_map_records_all_wrappers_and_no_unwrapped_partition_writes():
+    map_path = _find_map(TRIAL_BUILD, "cgdn1-trial")
+    require(map_path is not None, "cgdn1-trial linker .map file absent; run: esphome compile cgdn1_trial.yaml")
+    text = map_path.read_text(encoding="utf-8", errors="replace")
+
+    for sym in (
+        "__wrap_nvs_flash_erase",
+        "__wrap_nvs_flash_erase_partition",
+        "__wrap_nvs_flash_erase_partition_ptr",
+        "__wrap_esp_partition_write",
+        "__wrap_esp_partition_write_raw",
+        "__wrap_esp_partition_erase_range",
+        "__wrap_nvs_flash_init",
+        "__wrap_nvs_flash_init_partition",
+        "__wrap_nvs_flash_init_partition_ptr",
+        "__wrap_nvs_open",
+        "__wrap_nvs_open_from_partition",
+    ):
+        assert sym in text, f"{sym} missing from linker map {map_path}"
+
+    # Verify in Cross Reference Table that ONLY nvs_guard.cpp.obj references raw esp_partition_write* / erase_range.
+    cref = text[text.index("Cross Reference Table") :]
+    for raw_sym in ("esp_partition_write", "esp_partition_write_raw", "esp_partition_erase_range"):
+        m = re.search(rf"^{raw_sym}\s+(\S+)\n((?:[ \t]+\S+\n)*)", cref, flags=re.MULTILINE)
+        if m is not None:
+            refs = [line.strip() for line in m.group(2).splitlines() if line.strip()]
+            for ref in refs:
+                assert "nvs_guard.cpp.obj" in ref, f"unwrapped caller {ref} referenced {raw_sym}"
 
 
 def test_public_build_links_all_flash_guards(public_build):
@@ -390,3 +604,55 @@ def test_public_build_links_all_flash_guards(public_build):
                        disasm, re.DOTALL)
     assert opened and "<__wrap_nvs_flash_erase>" in opened[1]
     assert "<nvs_flash_erase>" not in opened[1]
+
+
+def test_permanent_elf_wraps_nvs_erase_and_partition_boundaries():
+    elf_path = _find_elf(PERM_BUILD, "cgdn1")
+    require(elf_path is not None, "cgdn1 ELF absent; run: esphome compile cgdn1.yaml")
+    objdump = _find_xtensa_objdump()
+    require(objdump is not None, "xtensa-esp32-elf-objdump not found in PATH or ESP-IDF cache")
+
+    out = subprocess.run(
+        [str(objdump), "-d", "--demangle", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    m = re.search(
+        r"^[0-9a-f]+ <esphome::esp32::ESP32Preferences::open\(\)>:\n(.*?)(?=\n^[0-9a-f]+ <|\Z)",
+        out,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None
+    open_disasm = m.group(1)
+    assert "<__wrap_nvs_flash_erase>" in open_disasm
+    assert "<nvs_flash_erase>" not in open_disasm
+
+
+@pytest.mark.parametrize("build_name", ["cgdn1-prod", "cgdn1-prod-mqtt"])
+def test_prod_elf_wraps_nvs_erase_and_has_no_factory_reset(build_name):
+    elf_path = _find_elf(ROOT / ".esphome" / "build" / build_name, "cgdn1-prod")
+    require(elf_path is not None, f"{build_name} ELF absent; compile that production profile")
+    objdump = _find_xtensa_objdump()
+    require(objdump is not None, "xtensa-esp32-elf-objdump not found in PATH or ESP-IDF cache")
+
+    out = subprocess.run(
+        [str(objdump), "-d", "--demangle", str(elf_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+
+    m = re.search(
+        r"^[0-9a-f]+ <esphome::esp32::ESP32Preferences::open\(\)>:\n(.*?)(?=\n^[0-9a-f]+ <|\Z)",
+        out,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    assert m is not None
+    open_disasm = m.group(1)
+    assert "<__wrap_nvs_flash_erase>" in open_disasm
+    assert "<nvs_flash_erase>" not in open_disasm
+    assert "<__wrap_esp_partition_write>" in out
+    assert "<__wrap_esp_partition_erase_range>" in out
+    assert "factory_reset" not in out.lower()

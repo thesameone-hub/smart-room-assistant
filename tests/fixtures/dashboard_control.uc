@@ -1,6 +1,16 @@
 import { parse_settings } from './control.uc';
 
 const accepts = [
+    '{"op":"profile_apply","key":1,"boot":2,"revision":3,"expected":"-,-,4,-,1,-,-,-,-,-,-,-,-,-"}',
+    '{"op":"custom_set","schema":1,"kind":"profile","key":1,"boot":2,"revision":3,"name":"Work","values":"-,-,4,-,1,-,-,-,-,-,-,-,-,-"}',
+    '{"op":"custom_set","schema":1,"kind":"touch","key":0,"boot":2,"revision":3,"left":0,"centre":1,"right":2}',
+    '{"op":"custom_set","schema":1,"kind":"led_effect","key":0,"revision":0,"boot":1,"source":1,"effect":2,"period":3,"quiet_pct":25}',
+    '{"op":"custom_set","schema":1,"kind":"palette","key":9,"revision":0,"boot":1,"rgb":16777215,"enabled":true}',
+    '{"op":"custom_set","kind":"layout","schema":1,"key":19,"boot":1,"revision":0,"name":"Desk","layout":4,"widgets":"cdgh","before":8,"visible":true,"rotate":true,"home":false}',
+    '{"op":"custom_set","schema":1,"kind":"clock","key":0,"revision":0,"boot":7,"footer":8,"show_time":false}',
+    '{"op":"custom_read","schema":1,"kind":"dwell","key":17}',
+    '{"op":"custom_set","schema":1,"kind":"dwell","key":0,"revision":0,"boot":4294967295,"seconds":300,"pinned":true}',
+    '{"op":"pages","order":"012345679abcdefgh8","visible":262143,"rotate":0,"home":17,"return_minutes":0,"p_mode":1}',
     '{"op":"display","on":true}',
     '{"op":"brightness","value":6}',
     '{"op":"pages","order":"9012345678","visible":769,"rotate":512,"home":9,"return_minutes":0}',
@@ -10,9 +20,22 @@ const accepts = [
     '{"op":"lighting","mode":1,"scale":3,"brightness":85,"manual_brightness":55,"color":"205080"}',
     '{"op":"smart_pages","order":"9012345678","visible":769,"rotate":512,"home":9,"return_minutes":0,"sensors":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"}',
     '{"op":"clock","style":3,"fields":31,"row":2,"battery":1,"format24":true}',
-    '{"op":"notify","title":"Fixture","body":"Check the room, please","duration":5,"wake":true,"urgent":false}'
+    '{"op":"notify","title":"Fixture","body":"Check the room, please","duration":5,"wake":true,"urgent":false}',
+    '{"op":"notify","title":"Fixture","body":"Hold until ack","duration":0,"wake":true,"urgent":false,"persistent":true}',
+    '{"op":"notify","title":"Fixture","body":"Silent LED","duration":20,"wake":true,"urgent":false,"led":false}',
+    '{"op":"notify","title":"Fixture","body":"Hold quiet LED","duration":0,"wake":false,"urgent":true,"persistent":true,"led":false}',
+    '{"op":"notify_ack","target":"","action":"dismiss"}',
+    '{"op":"notify_ack","target":"0123456789abcdef0123456789abcdef","action":"snooze"}'
 ];
 const rejects = [
+    '{"op":"custom_set","schema":1,"kind":"profile","key":1,"boot":2,"revision":3,"name":"Work","values":"825,-,4,-,1,-,-,-,-,-,-,-,-,-"}',
+    '{"op":"profile_apply","key":0,"boot":2,"revision":3,"expected":"-"}',
+    '{"op":"custom_set","schema":1,"kind":"palette","key":10,"revision":0,"boot":1,"rgb":16777215,"enabled":true}',
+    '{"op":"custom_set","kind":"layout","schema":1,"key":19,"boot":1,"revision":0,"name":"Desk","layout":4,"widgets":"cdgh","before":8,"visible":false,"rotate":true,"home":false}',
+    '{"op":"custom_read","schema":1,"kind":"clock","key":1}',
+    '{"op":"custom_set","schema":1,"kind":"clock","key":0,"revision":0,"boot":7,"footer":9,"show_time":true}',
+    '{"op":"custom_read","schema":1,"kind":"shell","key":0}',
+    '{"op":"custom_set","schema":1,"kind":"dwell","key":0,"revision":0,"boot":1,"seconds":1,"pinned":true}',
     '{"op":"ota"}',
     '{"op":"reset_pages"}',
     '{"op":"pages","order":"9012345678","visible":513,"rotate":0,"home":9,"return_minutes":0}',
@@ -28,6 +51,11 @@ const rejects = [
     '{"op":"pages","order":"9876543210","visible":1,"rotate":0,"home":9,"return_minutes":0}',
     '{"op":"pages","order":"9876543211","visible":1,"rotate":0,"home":0,"return_minutes":0}',
     '{"op":"notify","title":"Fixture","body":"\\u000a","duration":5,"wake":true,"urgent":false}',
+    '{"op":"notify","title":"Fixture","body":"Bad persistent dur","duration":20,"wake":true,"urgent":false,"persistent":true}',
+    '{"op":"notify","title":"Fixture","body":"Zero timed dur","duration":0,"wake":true,"urgent":false}',
+    '{"op":"notify","title":"Fixture","body":"Bad led type","duration":20,"wake":true,"urgent":false,"led":0}',
+    '{"op":"notify_ack","target":"not-hex","action":"dismiss"}',
+    '{"op":"notify_ack","target":"","action":"clear"}',
     '{"op":"brightness","value":[6]}'
 ];
 for (let message in accepts) if (!parse_settings(message)) exit(1);

@@ -1,199 +1,145 @@
-# Smart Room Assistant
+# Smart Room Assistant (`v1.0.0-rc3`)
 
-Turn a **Qingping Air Monitor Lite (CGDN1)** into a local-first room monitor. The device measures indoor air, shows the readings on its OLED screen, and gives practical advice based on trends. It can work on its own or connect to a local browser dashboard.
+**Smart Room Assistant** turns the **Qingping Air Monitor Lite (`CGDN1`)** into a local-first indoor air quality monitor and room assistant. It runs standalone on the device with a small grayscale OLED screen, touch bar, status LED, and device web page, and can optionally connect to Home Assistant, a local MQTT broker, or a local browser dashboard.
 
-> **V0.4 developer preview.** This repository contains source code. You build the firmware on your computer. If you’re new to ESPHome or your monitor still runs Qingping’s original firmware, start with the dashboard demo below. A first-time installation from stock into Smart Room Assistant hasn’t been qualified.
+> **Pre-release and source-only notice:** `v1.0.0-rc3` is a source-only pre-release, not a final `v1.0` release or prebuilt firmware binaries. Compared with the maintainer's private build, this public tree swaps in original sensor art, replacement icons, neutral defaults (`UTC` timezone, `cgdn1` MQTT topic prefix), and updated data credits. No binary compiled from this public tree has been tested on physical hardware.
 
-[On the device](#on-the-device) · [Dashboard preview](#dashboard-preview) · [Try the demo](#try-the-dashboard-without-a-device) · [Choose a setup](#choose-a-setup) · [Check compatibility](#check-your-monitor) · [Build and install](#build-and-install) · [Recovery](#updates-and-recovery) · [Roadmap](#roadmap-to-v10) · [Acknowledgments](#acknowledgments)
+![Smart Room Assistant browser dashboard Home view showing indoor readings, modeled outdoor AQI, air outlook, and daily report](docs/screenshots/dashboard/home-now.png)
 
-## On the device
+*Browser dashboard Home view captured from the maintainer's sanitized live session. Weather data by [Open-Meteo.com](https://open-meteo.com/); modeled air quality from CAMS via Open-Meteo, CC BY 4.0.*
 
-These photos show the OLED on a Qingping Air Monitor Lite running the **V0.5.0 development build**.
+![Clock screen on the maintainer's private CGDN1 build](docs/screenshots/device/clock.jpg)
 
-![Qingping Air Monitor Lite showing the clock, indoor conditions, and PM2.5 comparison](docs/images/device/clock.jpg)
+*Physical device photograph taken on the maintainer's private `CGDN1` build; OLED icons and sensor artwork differ from this public source tree.*
 
-**Clock.** See the time, indoor temperature and humidity, battery level, and an indoor/outdoor PM2.5 comparison.
+## Features
+
+- **Indoor air monitoring:** Measures CO2, PM1.0, PM2.5, PM10, temperature, and humidity locally with a configurable RGB status LED.
+- **Trends, outlook, and ventilation advice:** Estimates how fast CO2 and PM2.5 are rising or falling, tracks ventilation or purifier actions, and suggests when opening a window helps if outdoor context is supplied.
+- **Custom OLED screens:** Includes built-in sensor, clock, forecast, outlook, productivity, and optional companion cards plus two custom widget slots, readable fonts, and adjustable page rotation timing.
+- **Quiet alerts and snoozing:** Left tap dismisses an alert page until conditions worsen or a new event triggers; right tap snoozes it; centre tap shows a brief detail card on supported screens.
+- **Timers, stopwatch, and focus cycles:** Runs three countdown timers, a lap stopwatch, and focus/break sessions directly on the monitor, with optional scheduled reminders when connected.
+- **OLED notifications:** Shows timed notices, interactive prompts, or held alerts with touch hints and snooze.
+- **Screen burn-in reduction:** Uses subtle pixel movement, inactivity dimming, idle sleep, and static-screen fadeouts to reduce OLED wear.
+- **Browser dashboard and history:** Offers an eight-section web UI with a live OLED preview, room profiles, simple threshold rules, daily/overnight reports, and CSV/JSON exports.
+
+### What works where
+
+| Capability | Standalone | Home Assistant | Connected (MQTT) | Python host (`backend.py`) | Router host (OpenWrt, experimental) |
+| --- | --- | --- | --- | --- | --- |
+| Sensors, LED, touch, OLED screens | Yes | Yes | Yes | Reads live telemetry only | Full UI + telemetry |
+| Local advice, trends, timers & focus | Yes | Yes (plus HA actions) | Yes | View only | View + live control |
+| Outdoor weather, AQI & forecast | Only via HA actions | Yes (via HA automations) | Yes (via publisher) | Displays feeds (`--fixture` or MQTT) | Displays feeds + optional scripts |
+| Browser dashboard device control | Device web UI (`:80`) | Encrypted native API (pairing untested for `rc3`) | Over local MQTT | **No** (read-only live; demo in `--fixture`) | **Yes** (HTTPS + session login) |
+| Long-term history & companion cards | No (short RAM sparklines) | No (pairing untested for `rc3`) | Receives companion feeds | 24 h RAM series + demo fixture | Yes (RAM + optional USB archive) |
+
+## Screenshot gallery
+
+Device photos below were taken on the maintainer's private build; `display.png` uses synthetic `192.0.2.50`. See [Screenshots](docs/SCREENSHOTS.md) for all device photos, sanitized live captures, and the synthetic 12-view desktop/mobile gallery.
+
+| Air Assistant (private build photo) | Persistent OLED Notification (private build photo) |
+| --- | --- |
+| ![Air Assistant alert on private build](docs/screenshots/device/air-assistant.jpg) | ![Push notification on private build](docs/screenshots/device/notification.jpg) |
+
+| Dashboard Insights (sanitized live capture) | Dashboard Display and OLED Preview (`192.0.2.50`) |
+| --- | --- |
+| ![Dashboard Insights view](docs/screenshots/dashboard/home-insights.png) | ![Dashboard Display and OLED preview](docs/screenshots/dashboard/display.png) |
+
+Outdoor values in these images: [Weather data by Open-Meteo.com](https://open-meteo.com/); air quality from CAMS via Open-Meteo, CC BY 4.0.
+
+## Supported hardware
+
+- **Target device:** Direct-I2C / Dany-ESP **Qingping Air Monitor Lite (`CGDN1`)**, `4 MB` flash, OLED Panel B (`lcd_id=1`), **already running a compatible stock-preserving ESPHome build** for native OTA updates.
+- **Untouched stock units:** First-time installation from stock Qingping firmware (`4.8.5` or other stock builds) is still **unqualified** ([Stock installation status](docs/STOCK_INSTALLATION.md)).
+- **Panel A & other variants:** Panel A (`lcd_id != 1`) has an experimental software driver tested only in host checks; coprocessor/UART models are unsupported ([Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md)).
+- **Host tools:** `2.4 GHz` Wi-Fi; Python `3.12` with [requirements-lock.txt](requirements-lock.txt) (ESPHome `2026.10.2`) to compile firmware, or Python `3.12+` with [requirements.txt](requirements.txt) for host tools and `backend.py`.
+
+## Quick start
+
+### Try the dashboard demo (no device needed)
+
+1. Install dependencies in a Python `3.12+` virtual environment:
+   ```text
+   python -m pip install -r requirements.txt
+   ```
+2. Copy [examples/dashboard.example.json](examples/dashboard.example.json) outside this repository and set a username and password (`>= 16` characters).
+3. Start the loopback demo server and open `http://127.0.0.1:8768`:
+   ```text
+   python integrations/dashboard/backend.py --config PATH_TO_PRIVATE_CONFIG --fixture tests/fixtures/dashboard-overview.json
+   ```
+
+### Build and flash the firmware
+
+Full instructions are in [Installation](docs/INSTALLATION.md) and [Configuration](docs/CONFIGURATION.md):
+
+1. Install the locked toolchain on Python `3.12`:
+   ```text
+   python -m pip install --no-deps -r requirements-lock.txt
+   ```
+2. Copy [secrets.example.yaml](secrets.example.yaml) to `secrets.yaml` and fill in your Wi-Fi, `api_key`, OTA, fallback AP, and Web UI credentials (plus MQTT settings for `cgdn1_prod_mqtt.yaml`). Set `timezone` in `cgdn1_prod.yaml` (defaults to `UTC`).
+3. Validate and compile `cgdn1_prod.yaml` (**Standalone + Home Assistant API**) or `cgdn1_prod_mqtt.yaml` (**Connected + Home Assistant API + MQTT**):
+   ```text
+   python -m esphome config cgdn1_prod.yaml
+   python -m esphome compile cgdn1_prod.yaml
+   ```
+4. Run the offline checks in [Testing](docs/TESTING.md), then keep USB-C power connected and update with authenticated native OTA.
+
+## Installation and recovery
+
+- **Native OTA on compatible ESPHome builds only:** Do not flash untouched stock monitors until a qualified install route exists ([Stock installation status](docs/STOCK_INSTALLATION.md)).
+- **No automatic rollback:** The retained bootloader cannot auto-revert a bad flash. Keep a known-good `.bin` and exported settings snapshot before updating ([OTA and recovery](docs/OTA_AND_RECOVERY.md)).
+- **Safe Mode and Fallback AP:** Five incomplete boots enter wireless Safe Mode without wearing flash; Fallback AP opens if Wi-Fi fails to connect.
+
+## Optional integrations
+
+- **Home Assistant:** Both profiles expose ESPHome's encrypted native API and service actions; live pairing with Home Assistant has not yet been tested for `v1.0.0-rc3` ([Home Assistant setup](docs/HOME_ASSISTANT.md)).
+- **Local MQTT & Python dashboard:** `cgdn1_prod_mqtt.yaml` connects to a local MQTT broker; `backend.py` runs on `127.0.0.1:8768` with HTTP Basic Auth and login rate limiting, serving live MQTT read-only ([Dashboard setup](docs/DASHBOARD.md)).
+- **Weather and outdoor AQI:** Run `tools/cgdn1_weather_publish.py` with a private config outside the repository ([Weather & AQI setup](docs/WEATHER_AQI.md)).
+- **Experimental OpenWrt Router gateway & collectors:** `integrations/dashboard/router/`, `integrations/weather/`, and `integrations/{backup,nas,network,transmission}/` add full HTTPS session-authenticated control (setup via `set_password.sh`), history archiving, and companion collectors for one OpenWrt layout with no installer ([Dashboard setup](docs/DASHBOARD.md), [Infrastructure](docs/INFRASTRUCTURE.md)).
+
+## Known limitations
+
+See [Limitations and known issues](docs/LIMITATIONS.md) and [Troubleshooting](docs/TROUBLESHOOTING.md) for full details:
+
+- **Public tree not tested on hardware:** Builds and automated checks ran on a PC, and the Router scripts ran on one OpenWrt router with synthetic data. No firmware built from this tree has run on a monitor.
+- **No app rollback & stock install unqualified:** A faulty OTA flash cannot auto-revert, and flashing directly from untouched stock firmware is unqualified.
+- **Customization and timers reset on reboot:** Custom screens, per-page timing and pinning, clock footers, touch overrides, LED palettes, profiles, threshold rules, and active timers are lost when the monitor restarts. Page order, visibility, display and appearance settings are kept.
+- **Incomplete or non-working optional features:** Battery idle auto-off is disabled because it could not power the unit off; device-side rule and profile history events are not sent to the Router unless the disabled-by-default daily briefing triggers; calendar sync and boot auto-restore are also disabled and unverified.
+- **Battery, cutoff, and Panel A unverified:** Low-battery hardware cutoff is disabled (`low_battery_cutoff: false`), battery discharge runtime and brownout behavior are unmeasured, and Panel A mode is tested in host transforms only.
+- **OLED burn-in and modeled outdoor data:** Pixel shifting and dimming slow wear rather than preventing phosphor aging; outdoor weather/AQI come from Open-Meteo and CAMS Global models (free API prohibits commercial use; [Credits](docs/CREDITS.md)).
+- **Plaintext LAN protocols & read-only Python host:** The device's embedded web page and local MQTT do not use TLS on the LAN ([SECURITY.md](SECURITY.md)), and `backend.py` cannot send live control commands without the OpenWrt Router gateway.
+
+## Architecture and licensing
 
 <details>
-<summary>More OLED photos</summary>
+<summary>Architecture overview, firmware modules, and documentation index</summary>
 
-| Page | What it shows |
-| --- | --- |
-| [Air Assistant](docs/images/device/air-assistant.jpg) | An example of an on-device PM2.5 advisory |
-| [Weather forecast](docs/images/device/forecast.jpg) | The next four hours of modeled weather |
-| [Outlook](docs/images/device/outlook.jpg) | The current CO₂ trend and threshold outlook |
-| [Ventilation](docs/images/device/ventilation.jpg) · [Second capture](docs/images/device/ventilation-compact.jpg) | Indoor readings alongside modeled outdoor particulate levels |
-| [Action tracker](docs/images/device/action.jpg) | The idle screen for manual ventilation or purifier tracking |
-| [Notification](docs/images/device/notification.jpg) | A custom message on the device |
-| [Downloads](docs/images/device/downloads.jpg) | Optional download activity |
-| [NAS storage](docs/images/device/nas-storage.jpg) | Optional storage usage and health |
-| [Backups](docs/images/device/backups.jpg) | Optional backup status |
-| [Network](docs/images/device/network.jpg) | Optional local network health |
+```mermaid
+flowchart LR
+    CGDN1["CGDN1 Firmware (Standalone + HA API, or Connected + MQTT)"]
+    HA["Home Assistant (Encrypted ESPHome Native API)"]
+    WebUI["Embedded Device Web UI (HTTP Digest Auth)"]
+    MQTT["Local MQTT Broker (Opt-in Connected)"]
+    PyDash["Python Dashboard (backend.py, Loopback Basic Auth, Read-Only Live)"]
+    OpenWrt["OpenWrt Router CGI (Experimental, HTTPS Session Login)"]
+    Pubs["Optional Publishers (Weather/AQI & Infra Collectors)"]
+
+    CGDN1 <-->|"Noise API (:6053)"| HA
+    CGDN1 --- WebUI
+    CGDN1 <-->|"Bounded <= 512 B JSON"| MQTT
+    MQTT <--> PyDash
+    MQTT <--> OpenWrt
+    Pubs -->|"Optional Feeds"| MQTT
+```
+
+- **Firmware profiles:** `cgdn1_prod.yaml` (Standalone + HA API), `cgdn1_prod_mqtt.yaml` (Connected + HA API + MQTT), `cgdn1_trial.yaml` (read-only verification), `cgdn1.yaml` (legacy Panel A compatibility).
+- **C++ ESPHome components (`components/`):** `cgdn1_advisor`, `cgdn1_display`, `cgdn1_notify`, `cgdn1_boot`, `cgdn1_led`, `cgdn1_night`, `cgdn1_touch`, `cgdn1_tcomp`.
+- **Python tools (`tools/`):** `cgdn1_weather_publish.py`, `cgdn1_transmission_publish.py`, `cgdn1_nas_publish.py`, `cgdn1_backup_publish.py`, `cgdn1_network_publish.py`, `cgdn1_display_settings.py`, `check_public_docs.py`.
+- **Documentation:** [Feature profiles](docs/FEATURE_PROFILES.md) · [Hardware compatibility](docs/HARDWARE_COMPATIBILITY.md) · [Installation](docs/INSTALLATION.md) · [Configuration](docs/CONFIGURATION.md) · [Dashboard](docs/DASHBOARD.md) · [Home Assistant](docs/HOME_ASSISTANT.md) · [Customization](docs/CUSTOMIZATION.md) · [Page dismissal](docs/PAGE_DISMISSAL.md) · [Pixel movement](docs/OLED_PIXEL_MOVEMENT.md) · [Productivity](docs/PRODUCTIVITY.md) · [History](docs/HISTORY.md) · [Offline & battery](docs/OFFLINE_AND_BATTERY.md) · [Testing](docs/TESTING.md) · [Screenshots](docs/SCREENSHOTS.md) · [Release note (`v1.0.0-rc3`)](releases/v1.0.0-rc3.md) · [Changelog](CHANGELOG.md) · [Roadmap](ROADMAP.md)
 
 </details>
 
-## Dashboard preview
-
-These screenshots show the **V0.5.0 development build**. The current public firmware source is the V0.4 developer preview, so some screens and controls shown here are still in development.
-
-![Overview showing indoor readings, outdoor context, advice, and recent trends](docs/images/overview.png)
-
-**Overview.** See indoor readings, outdoor context, and recent trends at a glance.
-
-<details>
-<summary>See all dashboard screens and the built-in device Web UI</summary>
-
-| Dashboard screen | What it shows |
-| --- | --- |
-| [Insights](docs/images/insights.png) | Sensor trends, ventilation guidance, and manual action tracking |
-| [Weather](docs/images/weather.png) | Modelled outdoor air quality and forecast data ([Open-Meteo and CAMS credits](docs/CREDITS.md)) |
-| [Display](docs/images/display.png) | Live OLED preview, clock, brightness, and display protection |
-| [Page Manager](docs/images/page-manager.png) | Page order, visibility rules, and OLED preview |
-| [Notifications](docs/images/notifications.png) | Message composer with an OLED preview |
-| [Lighting](docs/images/lighting.png) | Status light modes, brightness, and color presets |
-| [Settings](docs/images/settings.png) | Air-quality thresholds, schedules, and preferences |
-| [Infrastructure](docs/images/infrastructure.png) | Optional downloads, storage, backup, and network monitoring |
-| [System](docs/images/system.png) | Diagnostics and links to the device interface |
-| [Built-in Web UI](docs/images/embedded-web-ui.png) | Readings and controls served directly by the CGDN1 |
-
-![Page Manager showing OLED layouts and visibility controls](docs/images/page-manager.png)
-
-![Notifications showing the message composer and OLED preview](docs/images/notifications.png)
-
-</details>
-
-## What it does
-
-- **See indoor air at a glance.** View CO₂, PM1.0, PM2.5, PM10, temperature, and humidity. PM readings measure airborne particles by size. The assistant uses recent readings to suggest actions, such as airing out the room when conditions warrant it.
-- **Make the display yours.** Choose and arrange OLED pages, adjust the clock and lighting, use touch controls, and set when pages appear. Pixel shifting, dimming, and sleep help limit wear on the OLED.
-- **Control the device locally.** The monitor has a built-in browser interface with a login. The optional dedicated dashboard adds a visual Page Manager, display and lighting controls, and a message composer.
-- **Add outdoor context or home services when you want them.** Optional weather, forecast, and outdoor air quality can inform advice. Optional home-service feeds can show downloads, storage, backup, and network status.
-
-## Choose a setup
-
-| Setup | What you get | What you need |
-| --- | --- | --- |
-| **Standalone** | Indoor readings, advice, OLED and touch controls, lighting, and the device’s built-in web interface | The compatible monitor and a computer to build the firmware. Use local Wi-Fi for browser access and wireless updates. |
-| **Connected** | Standalone features plus optional weather, outdoor air-quality index (AQI), forecasts, and the dedicated dashboard | A local **MQTT broker**, which passes messages between the monitor and your services. Run the dashboard or weather publisher on a computer that can reach the broker. |
-| **Infrastructure** (experimental) | Individual pages or feeds for downloads, NAS storage, backups, and network health | The Connected firmware and a broker, plus the collectors you choose. OpenWrt is an optional host for some adapters. |
-
-**Start with Standalone** if you only want indoor monitoring. Home Assistant is optional. If you already use it, you can connect through the monitor’s encrypted ESPHome API. The clock and scheduled features need a valid time source.
-
-## Try the dashboard without a device
-
-This local demo uses sample readings. You can explore the layout before deciding whether to build firmware. It doesn’t need a monitor, broker, or weather account.
-
-1. Download the source using **Code → Download ZIP** and extract it. Open PowerShell in the extracted folder. You’ll need Python 3.12.
-2. Copy `examples/dashboard.example.json` to a folder **outside** the extracted source and name it `sra-demo.json`. Under `dashboard`, set a username and a password of at least 16 characters. Leave the local address and port at their defaults, and leave the MQTT settings alone.
-3. Run the following with the path to your copy of the configuration:
-
-```powershell
-py -3.12 integrations/dashboard/backend.py --config "C:/path/to/sra-demo.json" --fixture tests/fixtures/dashboard-overview.json
-```
-
-Open **http://127.0.0.1:8768** on the same computer and sign in with the credentials you chose. The demo uses synthetic data and doesn’t send commands to a real monitor. Press **Ctrl+C** in PowerShell to stop it.
-
-## Check your monitor
-
-| Your hardware or starting point | What you can do |
-| --- | --- |
-| **CGDN1 Direct-I²C / Dany-ESP, 4 MB, panel B (`lcd_id=1`), already running compatible ESPHome** | This is the preview’s update starting point. Confirm the hardware, bootloader, partition layout, and recovery plan before updating. |
-| **Still running original Qingping firmware** | Use the demo and read the stock-route notes. The project records a narrow stock 4.8.5 history on Direct-I²C / panel B hardware, but the public preview does not provide a qualified stock-to-project installer. |
-| **Panel A, unknown revision, or other stock versions** | Panel A has a software driver path and remains experimental. Identify the revision before attempting an update. |
-| **Coprocessor/UART variants, other Qingping models, or a modified bootloader or partition layout** | Outside this preview’s supported update path. |
-
-The **USB-C port supplies power only**. A matching product name doesn’t establish that the firmware fits your hardware. See the [hardware matrix](docs/HARDWARE_COMPATIBILITY.md) and [stock installation status](docs/STOCK_INSTALLATION.md) for the evidence behind these limits.
-
-## Build and install
-
-These instructions build the firmware **without uploading anything**. If you’re on stock firmware or can’t confirm compatibility, stop after the build or use the demo.
-
-### 1. Prepare the build tools
-
-On **Windows x64**, install Python 3.12. Download and extract the source with **Code → Download ZIP**, or clone this repository if you use Git. Open PowerShell in the folder containing `cgdn1_prod.yaml`:
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --no-deps -r requirements-lock.txt
-.\.venv\Scripts\python.exe -m pip check
-```
-
-The lock file is for Windows x64 with Python 3.12. The first build needs internet access to download ESPHome’s compiler and framework. Resolve installation errors before moving on.
-
-### 2. Set up local credentials
-
-```powershell
-Copy-Item secrets.example.yaml secrets.yaml
-.\.venv\Scripts\python.exe -c "import os, base64; print(base64.b64encode(os.urandom(32)).decode())"
-```
-
-Open `secrets.yaml` in a text editor. Enter your **2.4 GHz Wi-Fi** details, put the generated value in `api_key`, and choose separate credentials for wireless updates (OTA), the fallback Wi-Fi access point, and the built-in web interface. Standalone doesn’t use the MQTT fields. For Connected or Infrastructure, enter your broker’s address and credentials too. Keep the secrets file and the resulting firmware private. The compiled image can contain your credentials.
-
-The default time zone is UTC. Set the `timezone` substitution in `cgdn1_prod.yaml` if you want the clock and schedules to use local time.
-
-### 3. Check the configuration and build
-
-```powershell
-.\.venv\Scripts\python.exe -m esphome config cgdn1_prod.yaml
-.\.venv\Scripts\python.exe -m esphome compile cgdn1_prod.yaml
-```
-
-For Connected or Infrastructure, use `cgdn1_prod_mqtt.yaml` in both commands. Each command should succeed before you continue. These commands can help you check the setup even if you don’t have a device.
-
-### 4. Update an existing compatible ESPHome installation
-
-1. Confirm the [hardware and recovery requirements](docs/HARDWARE_COMPATIBILITY.md). Keep a private copy of your known-good firmware, credentials, and settings snapshot.
-2. Run the image and firmware safety checks for your exact build. These validate the image, memory and partition limits, and the protections for device settings. Follow [Testing](docs/TESTING.md) and the [installation guide](docs/INSTALLATION.md).
-3. Once those checks pass, keep the monitor on stable USB power and use **authenticated native ESPHome OTA** (wireless update) with the matching application image. Use the current device’s OTA credentials. Leave the bootloader and partition table in place.
-4. After the device starts, confirm readings and controls before relying on it. Open the monitor’s local IP address in your browser and use the built-in web credentials you configured.
-
-## Add optional services
-
-### Dedicated dashboard
-
-Use the Connected firmware and a working local MQTT broker. Copy [the dashboard example](examples/dashboard.example.json) outside the repo. Fill in the dashboard login and broker settings, and set `mqtt.device_namespace` to match `mqtt_device_namespace` in the firmware. The firmware default is `cgdn1`. Keep the dashboard password separate from broker credentials.
-
-Run `python integrations/dashboard/backend.py --config "C:/path/to/dashboard.json"` from the source folder with the Python dependencies installed. Open **http://127.0.0.1:8768** on the same computer. The default is an authenticated local-only service. Access from another computer requires TLS configuration. Firmware upload, calibration, reboot, and slot changes are outside the dedicated dashboard’s controls. See the [dashboard guide](docs/DASHBOARD.md).
-
-### Weather, AQI, and forecasts
-
-Copy [the weather example](examples/weather.example.json) outside the repo. Set `enabled` to `true`, supply your coordinates and local broker details, and choose the modules you want. Run `python tools/cgdn1_weather_publish.py --config "C:/path/to/weather.json"`. Enable the corresponding modules in the dashboard config if you want to see those feeds there.
-
-The optional publisher sends the coordinates you enter to Open-Meteo. Outdoor AQI is modelled and may differ from conditions at your location. The free endpoint is for noncommercial use. Indoor monitoring works with the publisher off. See [weather setup](docs/WEATHER_AQI.md) and [Open-Meteo and CAMS credits](docs/CREDITS.md).
-
-### Home infrastructure
-
-Add one collector at a time using [the infrastructure example](examples/infrastructure.example.json). Downloads, storage, backups, and network monitoring are independent options. Start with all modules off and configure only the service you already run. Live OpenWrt operation remains unqualified. See [Infrastructure](docs/INFRASTRUCTURE.md).
-
-## Updates and recovery
-
-**The stock bootloader has no automatic application rollback.** A later update can overwrite the remaining stock app. Previous-slot recovery requires a reachable running device and a known-good alternate image. Safe Mode requires the device to get far enough to initialize it. The fallback access point helps with network settings, but it can’t repair a broken firmware image.
-
-In the project’s **simulated** power-interruption tests, 1 of 20 transitions to the V4 preference format left no usable settings record. Physical interruption behavior remains unverified. Save your settings separately before updating. See [OTA and recovery](docs/OTA_AND_RECOVERY.md).
-
-## Roadmap to V1.0
-
-| Version | Focus |
-| --- | --- |
-| **V0.4.0** | Public source preview for Standalone and optional Connected features |
-| **V0.5.0** | Development preview of predictive warnings, ventilation guidance, and manual action tracking |
-| **V0.6–V0.7 proposed** | Qualify first installation and recovery, then improve daily OLED and dashboard use, customization and profiles |
-| **V0.8–V0.9 proposed** | Local history, better integration and multi-monitor coverage, then a release candidate with a tested support matrix |
-| **V1.0 target** | Stable release for explicitly validated hardware with a tested setup, update and recovery path |
-
-See the [full roadmap](ROADMAP.md), [changelog](CHANGELOG.md), and [GitHub releases](https://github.com/thesameone-hub/smart-room-assistant/releases).
-
-## Get help or contribute
-
-For a bug report, include the monitor revision if known, the profile and commit you used, what you expected, and the first relevant error. Remove Wi-Fi details, credentials, coordinates, device addresses, and private logs. For a security issue, follow the [security policy](SECURITY.md).
-
-[Contributing](CONTRIBUTING.md) · [Architecture](docs/ARCHITECTURE.md) · [Third-party notices](THIRD_PARTY_NOTICES.md) · [License scope](docs/LICENSE_SCOPE.md)
-
-## Acknowledgments
-
-- **Oleksandr Martynenko (nemethhh)** provided the ESPHome CGDN1 firmware foundation this project builds on. [Upstream firmware](https://github.com/nemethhh/esphome-qingping-cgdn1)
-- **Sasha Marushchak (noxend)** inspired the local browser controls and on-device interface. [CGDN1 firmware reference](https://github.com/noxend/qingping-cgdn1)
-- **Vladislav Ivaschenko (ivaschru)** provided a reference for OLED layout ideas, hardware profiles, and a community installer. [Anything to ESPHome](https://github.com/ivaschru/anything-to-esphome)
-- **ESPHome contributors**, **Google’s Roboto Condensed team**, and **Open-Meteo and CAMS** provide the build/runtime foundation, typeface and optional outdoor data. [Third-party notices](THIRD_PARTY_NOTICES.md) · [Data credits](docs/CREDITS.md)
-
-Smart Room Assistant is an independent project unaffiliated with Qingping.
+- **Project license:** [MIT](LICENSE) (upstream ESPHome CGDN1 base copyright 2026 Oleksandr Martynenko; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)).
+- **Firmware runtime compliance:** ESPHome's C++ runtime is GPLv3 (firmware C/C++ source files carry GPLv3 obligations when compiled and distributed as binaries, while Python tooling and other files are MIT; source-only release with no binaries, see [docs/LICENSE_SCOPE.md](docs/LICENSE_SCOPE.md)).
+- **OLED artwork & fonts:** Independently drawn bitmap assets ([assets/oled/PROVENANCE.md](assets/oled/PROVENANCE.md)) and bundled Apache-2.0 (`Roboto Condensed`) + SIL OFL-1.1 (`Inter`, `Atkinson Hyperlegible Next`, `IBM Plex Mono`) fonts (`assets/fonts/provenance.json`).
+- **Weather & air quality data:** Data by [Open-Meteo](https://open-meteo.com/) and Copernicus Atmosphere Monitoring Service (CAMS) under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) ([docs/CREDITS.md](docs/CREDITS.md)).

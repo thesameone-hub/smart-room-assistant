@@ -23,7 +23,7 @@ def main() -> None:
     appdata = os.environ.get("LOCALAPPDATA")
     if not appdata:
         raise SystemExit("Run this from your Windows user session.")
-    output = (Path(appdata) / "CGDN1" / "Router3" / "cgdn1.passwd").resolve()
+    output = (Path(appdata) / "CGDN1" / "Mosquitto" / "cgdn1.passwd").resolve()
     repo = Path(__file__).resolve().parents[1]
     if repo in output.parents or output.exists():
         raise SystemExit("Use a new password file outside the checkout. Existing files are preserved.")
@@ -45,7 +45,7 @@ def main() -> None:
     output.parent.mkdir(parents=True, exist_ok=True)
     with output.open("x", encoding="ascii", newline="\n") as handle:
         handle.writelines(entries)
-    print("Hashed password file created under %LOCALAPPDATA%\\CGDN1\\Router3.")
+    print("Hashed password file created under %LOCALAPPDATA%\\CGDN1\\Mosquitto.")
 
 
 if __name__ == "__main__":

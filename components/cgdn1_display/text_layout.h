@@ -12,6 +12,12 @@
 
 namespace esphome::cgdn1_display {
 
+struct TextInkX {
+  int left{0};
+  int right{0};  // Exclusive
+  int width() const { return right - left; }
+};
+
 struct TwoColLayout {
   std::string left;
   std::string right;

@@ -44,13 +44,21 @@
 #include <string>
 
 #include "display_math.h"
+#include "detail_view.h"
+#include "appearance.h"
 #include "oled_protection.h"
 #include "page_manager.h"
+#include "shift_slack.h"
 #include "forecast_layout.h"
 #include "infra_pages.h"
+#include "intelligence_pages.h"
+#include "notify_layout.h"
+#include "productivity_page.h"
 #include "stock_page.h"
 #include "text_layout.h"
+#include "ui_fonts.h"
 #include "ui_icons.h"
+#include "ui_layout.h"
 
 #include "esphome/components/display/display_buffer.h"
 #include "esphome/components/spi/spi.h"
@@ -70,10 +78,24 @@ static constexpr uint32_t LCD_ID_FLASH_ADDR = 0x3d205d;
 enum Variant : uint8_t { VARIANT_AUTO = 0, VARIANT_A = 1, VARIANT_B = 2 };
 enum TestPattern : uint8_t {
   TEST_PATTERN_OFF = 0,
-  TEST_PATTERN_ORIENTATION,  // double border, 4 distinct corner markers, up arrow, "TOP", L/R, variant
+  TEST_PATTERN_ORIENTATION,   // double border, 4 distinct corner markers, up arrow, "TOP", L/R, variant
   TEST_PATTERN_CHECKERBOARD,  // 8 x 8 px squares, top-left square lit
   TEST_PATTERN_WHITE,         // every pixel lit
+  TEST_PATTERN_GRAYSCALE,     // bounded 16-step (0x0..0xF) calibration ramp, 2-min auto-expiry
 };
+
+inline Color gray4_color(uint8_t level4) {
+  const uint8_t v = static_cast<uint8_t>((level4 & 0x0Fu) * 17u);
+  return Color(v, v, v);
+}
+
+inline uint8_t color_to_gray4(Color color) {
+  uint8_t mx = color.r;
+  if (color.g > mx) mx = color.g;
+  if (color.b > mx) mx = color.b;
+  if (color.w > mx) mx = color.w;
+  return static_cast<uint8_t>(mx >> 4);
+}
 
 class Cgdn1Display : public display::DisplayBuffer,
                      public spi::SPIDevice<spi::BIT_ORDER_MSB_FIRST, spi::CLOCK_POLARITY_LOW,
@@ -116,9 +138,14 @@ class Cgdn1Display : public display::DisplayBuffer,
 
   /// Diagnostic frame drawn instead of the lambda. Redraws at once.
   void set_test_pattern(TestPattern p);
-  /// Same, by name ("off", "orientation", "checkerboard", "white"); false if unknown.
+  /// Same, by name ("off", "orientation", "checkerboard", "white", "grayscale"); false if unknown.
   bool set_test_pattern(const char *name);
   TestPattern get_test_pattern() const { return this->pattern_; }
+
+  /// True when the resolved panel supports native 4-bpp grayscale (Panel B / CH1120).
+  bool supports_grayscale() const { return this->variant_ == VARIANT_B; }
+  /// Draw a logical (rotated) pixel at 4-bpp luminance (0x0..0xF); Panel A thresholds >= 8.
+  void draw_gray_pixel(int x, int y, uint8_t level4) { this->draw_pixel_at(x, y, gray4_color(level4)); }
 
   /// Variant in use ('A'/'B'; '?' before setup), the probed factory lcd_id (-1 = not read).
   char variant_letter() const;
@@ -138,7 +165,9 @@ class Cgdn1Display : public display::DisplayBuffer,
   void clear_gram_b_();
   void render_();
   void draw_test_pattern_();
+  void draw_grayscale_pattern_(int w, int h);
   void draw_glyph_(int x, int y, char c, int scale);
+  void draw_hex_digit_(int x, int y, uint8_t nibble, Color color);
   void write_frame_(bool force);
   void write_frame_a_();
   void write_frame_b_();

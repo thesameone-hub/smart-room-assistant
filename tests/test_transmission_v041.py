@@ -356,10 +356,11 @@ def test_openwrt_scripts_privacy_and_dashboard_limits():
     init = (ROOT / "integrations" / "transmission" / "cgdn1-transmission.init").read_text(encoding="utf-8")
     collect_uc = (ROOT / "integrations" / "dashboard" / "router" / "collect.uc").read_text(encoding="utf-8")
 
-    for banned in ('"name"', '"downloadDir"', '"files"', '"trackers"', '"errorString"'):
+    for banned in ('"downloadDir"', '"files"', '"fileStats"', '"trackers"', '"trackerStats"', '"peers"'):
         assert banned not in uc
     assert "cfg.rpc_host != '127.0.0.1'" in uc
     assert "/mnt/fixture-nas" not in uc and "/mnt/fixture-nas" not in sh and "/mnt/fixture-nas" not in init
     assert "/proc/mounts" in sh and "/proc/mounts" in init
     assert "'home/infra/transmission/status'" in collect_uc
+    assert "collect_msg_fields" not in uc  # status payload omits torrent names/errors
     assert (ROOT / "integrations" / "dashboard" / "preview.js").stat().st_size < 65536

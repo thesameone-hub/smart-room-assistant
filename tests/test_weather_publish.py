@@ -1,8 +1,12 @@
 import json
 from pathlib import Path
 import runpy
+import shutil
+import subprocess
 
 import pytest
+
+from conftest import require
 
 mod = runpy.run_path(str(Path(__file__).resolve().parents[1] / "tools/cgdn1_weather_publish.py"))
 WEATHER, AIR = (f[0] for f in mod["FEEDS"])
@@ -165,3 +169,53 @@ def test_global_cams_feed_and_quota_are_bounded():
     list(mod["collect"](cfg, get=denied, pause=delays.append, report=log.append))
     assert len(calls) == 1 and calls[0]["domains"] == ["cams_global"]
     assert delays == [] and log == ["home/outdoor/aqi: provider quota reached"]
+
+
+def test_ucode_forecast_script_matches_contract():
+    node = shutil.which("node")
+    require(node is not None, "node is required for ucode-shim.cjs")
+    root = Path(__file__).resolve().parents[1]
+    forecast_uc = root / "integrations/weather/cgdn1-forecast.uc"
+    shim = root / "tests/fixtures/ucode-shim.cjs"
+    assert forecast_uc.is_file()
+
+    valid = forecast_response()
+    valid["hourly"]["temperature_2m"][1] = -40
+    valid["hourly"]["temperature_2m"][2] = 60
+    valid["hourly"]["weather_code"][2] = 99
+    valid["hourly"]["precipitation_probability"][2] = None
+    valid["hourly"]["is_day"][3] = None
+    day0 = NOW - (NOW % 86400)
+    valid["daily"] = {"time": [day0, day0 + 86400], "temperature_2m_max": [18.4, 17], "temperature_2m_min": [-2.6, 0]}
+
+    stale = forecast_response()
+    stale["current"]["time"] = NOW - 7200
+    bad_daily = forecast_response()
+    bad_daily["daily"] = {"time": [day0], "temperature_2m_max": [5], "temperature_2m_min": [10]}
+    all_missing = forecast_response()
+    all_missing["hourly"]["temperature_2m"] = [None] * 25
+
+    script = r"""
+const { load } = require(process.argv[1]);
+const f = load(process.argv[2]);
+const now = Number(process.argv[3]);
+const cases = JSON.parse(process.argv[4]);
+console.log(JSON.stringify({
+  ok: f.normalize_forecast(cases.valid, now),
+  stale: f.normalize_forecast(cases.stale, now),
+  bad_daily: f.normalize_forecast(cases.bad_daily, now),
+  all_missing: f.normalize_forecast(cases.all_missing, now),
+}));
+"""
+    payload = json.dumps({"valid": valid, "stale": stale, "bad_daily": bad_daily, "all_missing": all_missing})
+    proc = subprocess.run([node, "-e", script, str(shim), str(forecast_uc), str(NOW), payload],
+                          capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout)
+    msg = res["ok"]
+    assert msg is not None
+    assert len(json.dumps(msg, separators=(",", ":")).encode("utf-8")) <= mod["MAX_PAYLOAD"]
+    assert msg["hourly"][:27] == "000001020100991------------"
+    assert (msg["until"], msg["hi"], msg["lo"]) == (day0 + 86400, 18, -3)
+    assert res["stale"] is None
+    assert res["bad_daily"] is None
+    assert res["all_missing"] is None

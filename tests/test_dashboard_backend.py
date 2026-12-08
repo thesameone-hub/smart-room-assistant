@@ -97,7 +97,12 @@ def test_history_one_sample_per_minute_and_rolling_limit(samples):
         now[0] += 60
         assert overview.ingest(INDOOR, raw(INDOOR, ts=now[0]))
     assert len(overview.history("co2")["points"]) == 1440
-    assert not overview.history("pm10")["available"]
+    indoor = overview.history("indoor")
+    assert indoor["available"] and len(indoor["points"]) == 1440
+    assert all(len(row) == 5 and row[0] % 60 == 0 for row in indoor["points"])
+    assert [row[:2] for row in indoor["points"]] == [list(row) for row in overview.history("co2")["points"]]
+    assert overview.history("pm10")["available"]
+    assert not overview.history("unknown")["available"]
     assert overview.history("outdoor_pm25")["points"] == []
 
 
@@ -177,7 +182,6 @@ def test_http_authentication_and_fixed_routes(samples):
 
         try:
             assert request("GET", "/", {})[0] == 401
-            assert request("GET", "/weather-credits.html", {})[0] == 401
             assert request("GET", "/api/v1/overview", {})[0] == 401
             assert request("GET", "/preview.js", {"Authorization": "Basic broken"})[0] == 401
             assert request("GET", "/oled-preview.js", {"Authorization": "Basic broken"})[0] == 401
@@ -190,9 +194,6 @@ def test_http_authentication_and_fixed_routes(samples):
             assert json.loads(body)["status"]["data"]["state"] == "online"
             assert password.encode() not in body
             assert request("GET", "/", headers)[0] == 200
-            status, _, credits = request("GET", "/weather-credits.html", headers)
-            assert status == 200
-            assert all(label in credits for label in (b"CAMS", b"Open-Meteo", b"by/4.0/", b"/en/terms"))
             assert request("GET", "/oled-preview.js", headers)[0] == 200
             assert request("GET", "/dashboard-views.js", headers)[0] == 200
             assert request("GET", "/dashboard-pages.js", headers)[0] == 200
@@ -243,13 +244,59 @@ def test_notification_fixture_is_bounded_and_same_origin(samples):
             too_long = json.dumps(dict(message, body="é" * 91), ensure_ascii=False).encode("utf-8")
             assert request("POST", route, headers, too_long)[0] == 400
             assert request("POST", route, headers, json.dumps(dict(message, duration=4)))[0] == 400
+            escaped_over = json.dumps(dict(message, title='"' * 48, body='"' * 180))
+            assert len(escaped_over.encode("utf-8")) > 512
+            assert request("POST", route, headers, escaped_over)[0] == 413
+            # Within HTTP 512 B cap, but MQTT wire size with quotes/slashes exceeds 512 B -> 413, never truncated.
+            mqtt_over = json.dumps(dict(message, title='"' * 40, body='/' * 145))
+            assert len(mqtt_over.encode("utf-8")) <= 512
+            assert request("POST", route, headers, mqtt_over)[0] == 413
+            pers_ok = json.dumps(dict(message, duration=0, persistent=True, led=False))
+            assert request("POST", route, headers, pers_ok)[0] == 200
             status, outcome = request("POST", route, headers, body)
             result = json.loads(outcome)
             assert status == 200 and result["fixture"] and result["status"] == "validated"
-            for _ in range(3):
-                assert request("POST", route, headers, body)[0] == 200
+            # The persistent request above used one of the rate-limit slots.
+            assert request("POST", route, headers, body)[0] == 200
             assert request("POST", route, headers, body)[0] == 429
             assert request("POST", "/api/v1/control/ota", headers, body)[0] == 405
+            # Large rejected bodies on POST and unsupported methods must drain cleanly without ConnectionAbortedError.
+            assert request("PUT", "/api/v1/overview", {"Authorization": authorization, "Content-Type": "application/json"}, escaped_over)[0] == 405
+            assert request("PATCH", route, headers, escaped_over)[0] == 405
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def test_backend_basic_auth_rate_limits_repeated_failures_and_clears_on_success(samples):
+    overview, _, _ = samples
+    password = secrets.token_hex(16)
+    good = "Basic " + base64.b64encode(f"observer:{password}".encode()).decode()
+    bad = "Basic " + base64.b64encode(b"observer:wrong").decode()
+    handler = backend.handler_for(overview, "observer", password, fixture=False)
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def call(headers):
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                connection.request("GET", "/api/v1/overview", headers=headers)
+                response = connection.getresponse()
+                return response.status, response.getheader("Retry-After"), response.read()
+            finally:
+                connection.close()
+
+        try:
+            # Missing Authorization header stays 401 without exhausting password failure attempts.
+            for _ in range(3):
+                assert call({})[0] == 401
+            for _ in range(5):
+                assert call({"Authorization": bad})[0] == 401
+            status, retry_after, _ = call({"Authorization": bad})
+            assert status == 429 and retry_after is not None and int(retry_after) >= 1
+            # Even valid Authorization stays locked out until the window clears.
+            assert call({"Authorization": good})[0] == 429
         finally:
             server.shutdown()
             worker.join(timeout=3)

@@ -90,13 +90,13 @@ inline constexpr UiIcon UI_ICON_SNOOZE{16, 16, UI_SNOOZE_ROWS};
 // 12x12 Compact Inline Metric, Trend & Status Icons (8 icons)
 // ============================================================================
 
-// 11. Compact thermometer (12x12)
+// 11. Compact thermometer (12x12 — clear stem + solid bulb)
 inline constexpr uint16_t UI_THERMO_SM_ROWS[12] = {
     0x0000, 0x0F00, 0x0900, 0x0900, 0x0D00, 0x0D00, 0x0D00, 0x0D00, 0x1480, 0x2440, 0x1F80, 0x0000,
 };
 inline constexpr UiIcon UI_ICON_THERMO_SM{12, 12, UI_THERMO_SM_ROWS};
 
-// 12. Compact humidity droplet (12x12)
+// 12. Compact humidity droplet (12x12 — distinct teardrop + highlight)
 inline constexpr uint16_t UI_DROPLET_SM_ROWS[12] = {
     0x0000, 0x0200, 0x0500, 0x0900, 0x0880, 0x1080, 0x1040, 0x2840, 0x2840, 0x1780, 0x0F00, 0x0000,
 };
@@ -120,13 +120,13 @@ inline constexpr uint16_t UI_BATTERY_SM_ROWS[12] = {
 };
 inline constexpr UiIcon UI_ICON_BATTERY_SM{12, 12, UI_BATTERY_SM_ROWS};
 
-// 16. Trend Up arrow (12x12)
+// 16. Trend Up arrow (12x12 — stronger 2px shaft + clear arrowhead)
 inline constexpr uint16_t UI_TREND_UP_ROWS[12] = {
     0x0000, 0x0000, 0x0000, 0x0FC0, 0x0140, 0x0140, 0x0240, 0x0440, 0x0400, 0x7800, 0x0000, 0x0000,
 };
 inline constexpr UiIcon UI_ICON_TREND_UP{12, 12, UI_TREND_UP_ROWS};
 
-// 17. Trend Down arrow (12x12)
+// 17. Trend Down arrow (12x12 — stronger 2px shaft + clear arrowhead)
 inline constexpr uint16_t UI_TREND_DOWN_ROWS[12] = {
     0x0000, 0x0000, 0x7800, 0x0400, 0x0440, 0x0240, 0x0140, 0x0140, 0x0FC0, 0x0000, 0x0000, 0x0000,
 };
@@ -178,6 +178,12 @@ inline constexpr uint16_t UI_MOON_ROWS[12] = {
 };
 inline constexpr UiIcon UI_ICON_MOON{12, 12, UI_MOON_ROWS};
 
+inline constexpr uint16_t UI_PARTLY_CLOUDY_NIGHT_ROWS[12] = {
+    0x1800, 0x3000, 0x6000, 0x6000, 0x3400, 0x1980,
+    0x3040, 0x6020, 0x4020, 0x7FC0, 0x0000, 0x0000,
+};
+inline constexpr UiIcon UI_ICON_PARTLY_CLOUDY_NIGHT{12, 12, UI_PARTLY_CLOUDY_NIGHT_ROWS};
+
 // ============================================================================
 // 16x16 Infrastructure Icons (V0.4.5 OLED pages)
 // ============================================================================
@@ -206,7 +212,39 @@ inline constexpr uint16_t UI_NETWORK_ROWS[16] = {
 };
 inline constexpr UiIcon UI_ICON_NETWORK{16, 16, UI_NETWORK_ROWS};
 
-static constexpr int UI_ICON_COUNT = 28;
+// ============================================================================
+// 16x16 Refined Status Icons (V0.5.1 — distinct waiting/unknown/standby/failure)
+// ============================================================================
+
+// 29. Waiting / Pending clock (16x16 — neutral clock, never a checkmark)
+inline constexpr uint16_t UI_WAITING_ROWS[16] = {
+    0x07E0, 0x1818, 0x2004, 0x4182, 0x4182, 0x8181, 0x8181, 0x81F1,
+    0x81F1, 0x8001, 0x8001, 0x4002, 0x4002, 0x2004, 0x1818, 0x07E0,
+};
+inline constexpr UiIcon UI_ICON_WAITING{16, 16, UI_WAITING_ROWS};
+
+// 30. Unknown / Unrecorded state (16x16 — question circle)
+inline constexpr uint16_t UI_UNKNOWN_ROWS[16] = {
+    0x07E0, 0x1818, 0x2004, 0x43C2, 0x4662, 0x8661, 0x8061, 0x81C1,
+    0x8181, 0x8181, 0x8001, 0x4182, 0x4182, 0x2004, 0x1818, 0x07E0,
+};
+inline constexpr UiIcon UI_ICON_UNKNOWN{16, 16, UI_UNKNOWN_ROWS};
+
+// 31. Standby / Sleep crescent (16x16 — NAS HDD standby is normal)
+inline constexpr uint16_t UI_STANDBY_ROWS[16] = {
+    0x03C0, 0x0F00, 0x1C00, 0x383E, 0x3004, 0x6008, 0x6010, 0x603E,
+    0x6000, 0x6000, 0x3004, 0x381C, 0x1FF8, 0x0FF0, 0x03C0, 0x0000,
+};
+inline constexpr UiIcon UI_ICON_STANDBY{16, 16, UI_STANDBY_ROWS};
+
+// 32. Explicit Failure / Error (16x16 — X inside circle)
+inline constexpr uint16_t UI_FAILURE_ROWS[16] = {
+    0x07E0, 0x1818, 0x2004, 0x4002, 0x4662, 0x83C1, 0x8181, 0x8181,
+    0x83C1, 0x8661, 0x8001, 0x4002, 0x4002, 0x2004, 0x1818, 0x07E0,
+};
+inline constexpr UiIcon UI_ICON_FAILURE{16, 16, UI_FAILURE_ROWS};
+
+static constexpr int UI_ICON_COUNT = 33;
 
 /// Map WMO weather code (Open-Meteo standard, -1 = unknown) + day/night to a compact 12x12 icon.
 inline const UiIcon &weather_icon_for_wmo(int wmo_code, bool is_night) {
@@ -215,7 +253,7 @@ inline const UiIcon &weather_icon_for_wmo(int wmo_code, bool is_night) {
   if (wmo_code == 0)
     return is_night ? UI_ICON_MOON : UI_ICON_SUN;
   if (wmo_code == 1 || wmo_code == 2)
-    return UI_ICON_PARTLY_CLOUDY;
+    return is_night ? UI_ICON_PARTLY_CLOUDY_NIGHT : UI_ICON_PARTLY_CLOUDY;
   if (wmo_code == 3)
     return UI_ICON_CLOUD;
   if (wmo_code == 45 || wmo_code == 48)

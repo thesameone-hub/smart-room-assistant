@@ -245,7 +245,7 @@ std::string Cgdn1Boot::nvs_summary() const {
            static_cast<unsigned>(this->nvs_stats_.freeing_pages),
            static_cast<unsigned>(this->nvs_stats_.empty_pages),
            static_cast<unsigned>(this->nvs_stats_.corrupt_pages),
-           this->nvs_stats_.safe_for_esphome_writes() ? "OK" : "LOW/ANOMALY",
+           this->nvs_stats_.status_label(),
            nvs_guard_init_blocked_count(), nvs_guard_erase_blocked_count(), nvs_guard_rw_open_blocked_count(),
            nvs_guard_flash_write_blocked_count());
   return std::string(buf);

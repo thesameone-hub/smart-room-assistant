@@ -1,0 +1,20 @@
+const assert = require("node:assert/strict");
+global.window = {};
+require("../../integrations/dashboard/dashboard-views.js");
+require("../../integrations/dashboard/dashboard-history.js");
+const {roomReport, reportWindow} = window.Cgdn1Views;
+const at = (day,hour,minute=0) => new Date(2026,11,day,hour,minute).getTime()/1000;
+assert.deepEqual(reportWindow("night",at(5,10)),[at(4,22),at(5,7)]);
+assert.deepEqual(reportWindow("night",at(5,2)),[at(4,22),at(5,2)]);
+assert.deepEqual(reportWindow("night",at(5,23)),[at(5,22),at(5,23)]);
+assert.deepEqual(reportWindow("day",at(5,11,25)+30),[at(5,0),at(5,11,25)]);
+const r = roomReport([[0,600,12,21,50],[120,1000,null,20,null],[120,800,null,19,null],
+  [180,2000,30,22,60],[30,999,9,0,0]],0,180);
+assert.equal(r.minutes,3);
+assert.equal(r.rows.length,2);
+assert.deepEqual(r.stats[0],{count:2,min:600,max:800,mean:700,exposure:1400/60});
+assert.equal(r.stats[1].exposure,0.2);
+assert.equal(r.stats[1].count,1);
+assert.equal(r.stats[2].min,19);
+assert.deepEqual(roomReport([],0,60).stats,[null,null,null,null]);
+console.log("Daily and overnight windows, partial coverage, exposure, duplicate minutes and gaps passed.");

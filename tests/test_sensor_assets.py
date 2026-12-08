@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+DISPLAY = ROOT / "components/cgdn1_display"
 sys.path.insert(0, str(ROOT / "tools"))
 from gen_sensor_assets import HEADER, RECIPE, generate, pack
 
@@ -60,9 +62,19 @@ def test_panel_formats_from_driver(tmp_path):
 constexpr int PANEL_W = 128, PANEL_H = 160, B_LINES = 127, B_LINE_BYTES = 80;
 uint8_t cgdn1_display_stream[B_LINES * B_LINE_BYTES];
 struct Color {
-  bool on;
-  bool is_on() const { return on; }
+  uint8_t r, g, b, w;
+  Color() : r(0), g(0), b(0), w(0) {}
+  Color(bool on) : r(on ? 255 : 0), g(on ? 255 : 0), b(on ? 255 : 0), w(0) {}
+  Color(uint8_t r, uint8_t g, uint8_t b, uint8_t w = 0) : r(r), g(g), b(b), w(w) {}
+  bool is_on() const { return r || g || b || w; }
 };
+inline uint8_t color_to_gray4(Color color) {
+  uint8_t mx = color.r;
+  if (color.g > mx) mx = color.g;
+  if (color.b > mx) mx = color.b;
+  if (color.w > mx) mx = color.w;
+  return static_cast<uint8_t>(mx >> 4);
+}
 struct Output {
   void digital_write(bool) {}
 };
@@ -116,3 +128,24 @@ int main() {
     executable = tmp_path / ("panel.exe" if sys.platform == "win32" else "panel")
     subprocess.run([compiler, "-std=c++17", "-Wall", "-Werror", source, "-o", executable], check=True)
     subprocess.run([executable], check=True)
+
+
+def test_renderer_asset_ids_exist_in_generated_headers():
+    """Every OLED bitmap/icon identifier used by firmware renderers must exist in sensor_assets.h or ui_icons.h."""
+    defined = set(re.findall(
+        r"\b(?:ICON_[A-Z0-9_]+|UI_ICON_[A-Z0-9_]+|HUGE_DIGITS|LOADER_FRAMES)\b",
+        (DISPLAY / "sensor_assets.h").read_text(encoding="utf-8")
+        + "\n"
+        + (DISPLAY / "ui_icons.h").read_text(encoding="utf-8"),
+    ))
+    sources = [p for p in DISPLAY.iterdir() if p.suffix in (".h", ".cpp") and p.name != "sensor_assets.h"]
+    sources.extend(ROOT.glob("cgdn1*.yaml"))
+    enum_ids = {"ICON_STANDARD", "ICON_BOLD"}
+    referenced = set()
+    for src in sources:
+        referenced.update(re.findall(
+            r"\b(?:ICON_[A-Z0-9_]+|UI_ICON_[A-Z0-9_]+|HUGE_DIGITS|LOADER_FRAMES)\b",
+            src.read_text(encoding="utf-8"),
+        ))
+    missing = sorted((referenced - enum_ids) - defined)
+    assert not missing, f"missing OLED asset definitions: {missing}"
