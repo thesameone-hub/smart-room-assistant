@@ -324,6 +324,7 @@ tests/test_dashboard_b1.py
 tests/test_dashboard_backend.py
 tests/test_dashboard_browser.py
 tests/test_dashboard_control.py
+tests/test_dashboard_init.py
 tests/test_dashboard_shell_v090.py
 tests/test_dashboard_v05.py
 tests/test_detail_view.py
