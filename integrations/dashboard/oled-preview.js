@@ -450,7 +450,7 @@
     else if (c.row === 0) {
       if (hasInPm && hasOutPm) {
         drawText(ctx, "PM2.5 In", 44, 100, "center", 11, 500, DIM);
-        drawText(ctx, "Out model", 116, 100, "center", 11, 500, DIM);
+        drawText(ctx, "Out CAMS", 116, 100, "center", 11, 500, DIM);
         drawText(ctx, String(Math.round(inPm)), 44, 112, "center", 11, 500, FG);
         drawText(ctx, String(Math.round(outPm)), 116, 112, "center", 11, 500, FG);
       } else if (hasInPm) {
@@ -458,13 +458,14 @@
         footer = hasCo2 ? `CO2 ${Math.round(co2)}   ${pm}` : pm;
         if (measure(footer, 11, 500) > contentWidth) footer = pm;
       } else if (hasOutPm) {
-        footer = `PM2.5 model ${Math.round(outPm)}`;
+        footer = `PM2.5 CAMS ${Math.round(outPm)}`;
       } else if (hasCo2) {
         footer = `CO2 ${Math.round(co2)} ppm`;
       }
     }
     else if (c.row === 1 && hasCo2) footer = `CO2 ${Math.round(co2)} ppm`;
-    else if (c.row === 2 && inRange(aqi?.us_aqi, 0, 500)) footer = `US AQI model ${Math.round(aqi.us_aqi)}`;
+    else if (c.row === 2 && inRange(aqi?.us_aqi, 0, 500)) footer = `US AQI CAMS ${Math.round(aqi.us_aqi)}`;
+    else if (c.row === 3 && (showWeatherIcon || showOutTemp)) footer = "Open-Meteo";
     if (footer) drawText(ctx, footer, W / 2, 108, "center", 11, 500, DIM, contentWidth);
     return indoor != null;
   }
@@ -493,6 +494,8 @@
     drawText(ctx, detail, W / 2, 85, "center", 11, 400, DIM, W - 12);
     if (["MOD", "HIGH", "ALERT"].includes(sev)) {
       drawText(ctx, rec?.snoozed ? "Snoozed" : "Tap right: snooze", W / 2, 106, "center", 11, 500, DIM);
+    } else if (sev === "OK" && state.aqi && (rec?.code === "VENT_OPPORTUNITY" || /window|ventilat/i.test(rec?.action || ""))) {
+      drawText(ctx, "CAMS/Open-Meteo", W / 2, 104, "center", 11, 500, DIM);
     }
     return Boolean(indoor || rec);
   }
@@ -777,7 +780,7 @@
     const co2 = state.indoor?.co2 ?? (!isLive ? 1120 : null);
     drawText(ctx, `Indoor PM2.5 ${Math.round(inPm)} µg/m³`, W / 2, 58, "center", 11, 600, FG, 152);
     drawText(ctx, outPm == null ? "Outdoor PM2.5 unavailable" : `Outdoor PM2.5 ~${Math.round(outPm)}`, W / 2, 73, "center", 11, 500, FG, 152);
-    if (outPm != null) drawText(ctx, "Model estimate (µg/m³)", W / 2, 88, "center", 11, 500, DIM, 152);
+    if (outPm != null) drawText(ctx, state.aqi?.pm25 != null ? "CAMS model (µg/m³)" : "Model estimate (µg/m³)", W / 2, 88, "center", 11, 500, DIM, 152);
     if (co2 != null) drawText(ctx, `CO2 ${Math.round(co2)} ppm`, W / 2, 103, "center", 11, 500, FG, 152);
     return isLive;
   }
@@ -934,6 +937,7 @@
       "OK","Air room later","USB","88%","Focus Running 540 s","34 s","Take a break","22.1 C","48",
       "2 active","64%","42%","Completed","Up","3/3 online","CGDN1","max 1180","max 31","720 (600-1180)","14 (6-31)"];
     const sampleLine = [4,4,5,5,6,8,9,11,12,11,9,7,null,null,5,5,6,6,7,8,8,7,6,6];
+    let hasP = false, hasQ = false;
     for (const [i,source] of Array.from(page.widgets).entries()) {
       const cells = [[8,24,144,90],[8,24+46*i,144,44],[8+74*i,24,70,90],[8,24+31*i,144,29],
         [8+74*(i%2),24+46*Math.floor(i/2),70,44],i ? [8+74*(i-1),75,70,39] : [8,24,144,49]];
@@ -954,7 +958,15 @@
       }
       drawText(ctx,labels[index],x,y,"center",11,500,secondary,w);
       const value = mode === 2 ? "Unavailable" : mode === 1 ? sample[index] : values[index];
-      drawText(ctx,String(value ?? "Unavailable"),x,y+14,"center",11,500,fg,w);
+      const textVal = String(value ?? "Unavailable");
+      if (textVal !== "Unavailable") {
+        if (source === "p") hasP = true;
+        if (source === "q") hasQ = true;
+      }
+      drawText(ctx,textVal,x,y+14,"center",11,500,fg,w);
+    }
+    if (page.layout !== 3 && (hasP || hasQ)) {
+      drawText(ctx, hasQ ? "CAMS/Open-Meteo" : "Open-Meteo", W / 2, 108, "center", 11, 500, secondary);
     }
     if (bounds) {
       ctx.strokeStyle = "#717c76";

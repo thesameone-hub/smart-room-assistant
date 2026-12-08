@@ -135,6 +135,30 @@ int main() {
     for(auto px:pixels) std::cout << "0123456789abcdef"[px];
     std::cout << '\n';
   }
+  for (int layout = 0; layout < 6; ++layout) {
+    WidgetPage wp;
+    assert(widget_page("Outdoor", layout, layout == 0 ? "q" : (layout == 3 ? "apq" : "pq"), 8, true, true, false, wp));
+    for (int mqtt = 0; mqtt < 2; ++mqtt) {
+      std::set<int> prior;
+      std::string seen;
+      auto print = [&](int x, int y, const char *s, bool) {
+        seen += s; seen += '|';
+        std::set<int> ink;
+        draw_bitmap_text_gray(font, x, y, 2, s, [&](int ix, int iy, uint8_t) {
+          assert(ix >= 4 && ix < 156 && iy >= 4 && iy < 119);
+          int index = 160 * iy + ix;
+          assert(!prior.count(index));
+          ink.insert(index);
+        }, 15);
+        prior.insert(ink.begin(), ink.end());
+      };
+      draw_widgets(wp, measure, print, [](char c) {
+        return std::make_pair(c == 'q' ? "Outdoor AQI" : "Outdoor temp", c == 'p' ? "22.1 C" : "48");
+      }, [](char, WidgetCell) {}, mqtt == 1);
+      const bool expect_credit = (mqtt == 1) && (layout != 3);
+      assert((seen.find("CAMS/Open-Meteo") != std::string::npos) == expect_credit);
+    }
+  }
 }
 """, ROOT / "components/cgdn1_display")
     images = frames.splitlines()

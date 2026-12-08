@@ -157,6 +157,8 @@ const archive_route = match(path, /^\/api\/v1\/archive\/([0-5])$/);
 const history_route = match(path, /^\/api\/v1\/history\/([a-z0-9_]+)$/);
 const productivity_enabled = () => readfile('/etc/cgdn1-productivity/enabled', 3) == '1\n' &&
     stat('/etc/cgdn1-productivity/mqtt/mosquitto_pub')?.size > 0;
+// uhttpd does not pass Sec-Fetch-Site to CGI, so that clause only applies under a server that does.
+// Cross-site protection rests on Host, Origin, Referer and the SameSite=Strict session cookie.
 if (!(loopback || secure) || !prefix || !ip || ip[1] != prefix[1] || host != expected_host
     || (origin && origin != expected_origin)
     || (referer && index(referer, expected_origin + '/') != 0)

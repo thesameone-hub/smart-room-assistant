@@ -34,17 +34,16 @@ Normalize weather/AQI and forecast to existing contracts, retain timestamps/TTL/
 
 | Surface | Current implementation (`v1.0.0-rc3`) |
 |---|---|
-| Dashboard Overview & Weather views | Linked Open-Meteo / CAMS Global (CC BY 4.0) notice and link to `/weather-credits.html` |
+| Browser dashboard | Clickable `Weather data by Open-Meteo.com` next to every block with outdoor data; CAMS named and linked where air quality appears |
 | Dedicated credits page (`/weather-credits.html`) | Full Open-Meteo, CAMS Global acknowledgement, CC BY 4.0 license, normalization note, and API terms |
-| OLED Forecast page | Draws `Open-Meteo.com` at the bottom when forecast rows are present (`forecast_layout.h`) |
-| OLED Forecast detail card, Clock, Ventilation & Outlook | Label modeled values (`Out model`, `US AQI model`, `PM2.5 model`, `Model estimate (µg/m³)`); do not repeat `Open-Meteo.com` or `CAMS` on the small screen |
+| OLED screens | Compact `Open-Meteo` / `CAMS` credits where they fit, for MQTT-sourced values only; see the per-screen table and gaps in [Credits](CREDITS.md) |
 | Public docs & notices | Full Open-Meteo, CAMS Global, CC BY 4.0, coordinate-privacy, noncommercial API-term, and free-tier rate-limit disclosures |
 | Synthetic previews & fixtures | Explicitly labelled synthetic |
 
-Use [Open-Meteo](https://open-meteo.com/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [data license](https://open-meteo.com/en/licence), [CAMS attribution guidance](https://open-meteo.com/en/docs/air-quality-api#citation) and [usage terms](https://open-meteo.com/en/terms). On the non-clickable 160x128 OLED, on-screen `Open-Meteo.com` relies on CC BY 4.0 Section 3(a)(2) reasonable-manner attribution backed by full clickable links in the dashboard and docs; review Open-Meteo's stricter clickable-link wording if redistributing or using commercially. Do not imply provider endorsement. API consumption does not incorporate Open-Meteo's AGPL server source.
+Use [Open-Meteo](https://open-meteo.com/), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), [data license](https://open-meteo.com/en/licence), [CAMS attribution guidance](https://open-meteo.com/en/docs/air-quality-api#citation) and [usage terms](https://open-meteo.com/en/terms). On the non-clickable 160x128 OLED, on-screen provider names rely on CC BY 4.0 Section 3(a)(2) reasonable-manner attribution backed by full clickable links in the dashboard and docs; review Open-Meteo's stricter clickable-link wording if redistributing or using commercially. Do not imply provider endorsement. API consumption does not incorporate Open-Meteo's AGPL server source.
 
 ## Implementation and tests
 
-The [Python publisher](../tools/cgdn1_weather_publish.py) and OpenWrt scripts (`integrations/weather/`) supply provider data. The dashboard renders source labels and links to `/weather-credits.html`. Firmware draws `Open-Meteo.com` on the OLED Forecast screen and uses compact model labels on Clock and Ventilation. Use [publisher tests](../tests/test_weather_publish.py) and `tests/test_forecast_layout.py` when changing the feed contract or forecast screen.
+The [Python publisher](../tools/cgdn1_weather_publish.py) and OpenWrt scripts (`integrations/weather/`) supply provider data. The dashboard renders source labels, provider links and `/weather-credits.html`. Firmware credits are listed in [Credits](CREDITS.md). Use [publisher tests](../tests/test_weather_publish.py), `tests/test_weather_attribution.py` and `tests/test_forecast_layout.py` when changing the feed contract or a credited screen.
 
-Verify null/missing coordinates fail before requests; mock all HTTP/MQTT; no network calls in tests. Cover quota errors, stale/future time, malformed/out-of-range values, forecast payload bounds and disabled modules. Frontend tests assert credits remain visible in desktop/mobile views; OLED render tests assert data and `Open-Meteo.com` credit across shifts without clipping. See [Credits](CREDITS.md).
+Verify null/missing coordinates fail before requests; mock all HTTP/MQTT; no network calls in tests. Cover quota errors, stale/future time, malformed/out-of-range values, forecast payload bounds and disabled modules. Frontend tests assert credits remain visible in desktop/mobile views; OLED render tests assert credited layouts stay in bounds across shifts. See [Credits](CREDITS.md).

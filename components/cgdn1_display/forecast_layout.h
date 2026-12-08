@@ -65,9 +65,9 @@ void draw_forecast(const std::array<ForecastRow, 4> &rows, float current, int cu
     }
   }
   // Provider credit (CC BY 4.0), shown with the data it describes. It ends above the
-  // page-indicator row (y 121-123).
-  if (credit != nullptr)
-    print(80, 105, true, credit);
+  // page-indicator row (y 121-123) and above the detail-card progress bar (y 118).
+  if (credit != nullptr && credit[0] != '\0')
+    print(80, *summary ? 105 : 103, true, credit);
 }
 
 }  // namespace esphome::cgdn1_display

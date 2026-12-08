@@ -160,12 +160,17 @@ inline void draw_progress_bar(float remaining, FillRect &&fill_rect) {
 template <typename Measure, typename Print, typename HLine, typename FillRect>
 inline void draw_detail_card(const char *title, const char *tag, const DetailRow *rows, size_t count,
                              float remaining, Measure &&measure, Print &&print, HLine &&hline,
-                             FillRect &&fill_rect) {
+                             FillRect &&fill_rect, const char *footer = nullptr) {
   detail_internal::draw_kv_row(9, title, tag, true, measure, print);
   hline(4, 24, 152);
   const size_t n = std::min<size_t>(count, 4u);
   for (size_t i = 0; i < n; ++i)
     detail_internal::draw_kv_row(33 + static_cast<int>(i) * 18, rows[i].left, rows[i].right, false, measure, print);
+  if (footer && footer[0]) {
+    char fbuf[40]{};
+    fit_cstr(footer, 152, fbuf, sizeof(fbuf), measure);
+    if (fbuf[0]) print(80, 103, 2, 2, fbuf);
+  }
   detail_internal::draw_progress_bar(remaining, fill_rect);
 }
 
@@ -177,6 +182,7 @@ struct SensorDetailData {
   uint16_t age_s{0xFFFF};
   const char *conf{"none"};
   float raw_val{NAN}, comp_or_off{NAN}, outdoor_val{NAN};
+  bool outdoor_mqtt{false};
   const std::array<uint16_t, HistorySpark::SLOTS> *spark{nullptr};
   HistorySpark::Summary spark_sum{HistorySpark::GAP, HistorySpark::GAP, HistorySpark::GAP};
 };
@@ -276,7 +282,10 @@ inline void draw_sensor_detail(const SensorDetailData &d, float remaining, Measu
     else std::snprintf(r3, sizeof(r3), "Stale");
     rows[3] = {"Age / Conf", r3};
   }
-  draw_detail_card(title, d.trend, rows, 4, remaining, measure, print, hline, fill_rect);
+  const char *footer = (d.page == TEMP_PAGE && std::isfinite(d.outdoor_val) && d.outdoor_mqtt)
+                           ? "Open-Meteo"
+                           : nullptr;
+  draw_detail_card(title, d.trend, rows, 4, remaining, measure, print, hline, fill_rect, footer);
 }
 
 }  // namespace esphome::cgdn1_display

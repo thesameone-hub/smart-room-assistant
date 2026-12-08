@@ -1,8 +1,27 @@
 # Security policy
 
-Experimental public source until exact release acceptance. Enable GitHub private vulnerability reporting and specify supported versions before launch; no invented contact address or response SLA.
+## Supported versions
 
-Never publish credentials, coordinates, personalized firmware, flash/NVS backups, TLS private keys, or identifiable infrastructure logs. Use private reporting for vulnerabilities. Public CI has no personal credentials/source checkout or hardware connectivity.
+| Version | Security fixes |
+|---|---|
+| `main` and the latest `v1.0.0` release candidate (currently `v1.0.0-rc3`, pre-release) | Yes, as best effort |
+| `v0.4.0-preview` and earlier | No; update to the latest candidate |
+
+This is a source-only, pre-release hobby project. There are no prebuilt binaries, no response-time guarantee and no
+bug bounty. Fixes are published as source changes.
+
+## Reporting a vulnerability
+
+Report privately through GitHub: open the repository's **Security** tab and choose **Report a vulnerability**
+([private report form](https://github.com/thesameone-hub/smart-room-assistant/security/advisories/new)). Do not open a
+public issue for a suspected vulnerability. Include the affected version or commit, the component (firmware, Python
+host or Router dashboard) and steps to reproduce with synthetic data.
+
+## Handling sensitive data
+
+Never publish credentials, coordinates, personalized firmware, flash/NVS backups, TLS private keys, or identifiable infrastructure logs. Public CI has no personal credentials/source checkout or hardware connectivity.
+
+## Security boundaries
 
 - **Device protocols:** Embedded Web UI requires configured HTTP Digest auth; Native API encryption (`api_key`) and OTA auth stay enabled. Plain MQTT (`:1883`) and HTTP Digest (`:80`) are not confidential transport; keep them on trusted local network segments and never expose the device or broker directly to WAN.
 - **Python host (`integrations/dashboard/backend.py`):** Binds `127.0.0.1` loopback only with HTTP Basic Auth and a failed-login limiter; live MQTT mode is strictly read-only (`GET`/`HEAD` telemetry and charts).

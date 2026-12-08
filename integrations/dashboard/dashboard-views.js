@@ -1133,7 +1133,42 @@
     renderProfiles();
   }
 
+  function addCredit(host, cams) {
+    if (!host || host.querySelector('a[href="https://open-meteo.com/"]')) return;
+    const p = document.createElement("p");
+    p.className = "context muted-note";
+    const a = document.createElement("a");
+    a.href = "https://open-meteo.com/";
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.textContent = "Weather data by Open-Meteo.com";
+    p.append(a);
+    if (cams) {
+      const c = document.createElement("a");
+      c.href = "/weather-credits.html";
+      c.textContent = "CAMS";
+      p.append(" · ", c, " (CC BY 4.0)");
+    }
+    host.append(p);
+  }
+
+  function mountCredits() {
+    for (const [sel, cams, near] of [
+      [".recommendation", 1], ["#outdoor-summary", 1, 1], ["#overview-intel-card", 1],
+      ["#history-chart", 1, 1], ["#weather-hero-temp", 0, 1], ["#aqi-readings", 1, 1],
+      ["#comparison", 1, 1], ["#forecast-heading", 0, 1], ["#insights-summary-headline", 1, 1],
+      ["#insights-vent-card", 1, 1], ["#archive-chart", 1, 1], ["#archive-report", 1, 1],
+      ["#archive-patterns", 1, 1], ["#display-oled-caption", 1, 1], ["#app-oled-caption", 1, 1],
+      ["#oled-preview-caption", 1, 1], ["#notify-advisor-card", 1],
+    ]) {
+      const el = document.querySelector(sel);
+      addCredit(near ? el?.closest(".card,.oled-frame-col,.oled-preview-panel") : el, cams);
+    }
+  }
+  if (typeof document !== "undefined") mountCredits();
+
   root.Cgdn1Views = {
+    addCredit,
     formatTime, shortTime, hourTime, formatRelativeAge, formatDurationSec, measurement, timestamp,
     renderReadings, aqiCategory, renderWeather, renderForecast, renderTransmission, renderNas,
     renderBackup, renderNetwork, renderInfraSummary, refreshHistory, reportWindow, roomReport, bindRoomReports, wireConfigAndProfiles,

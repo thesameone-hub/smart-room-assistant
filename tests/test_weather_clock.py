@@ -182,6 +182,52 @@ int main() {
     }
     assert(std::count(levels.begin(), levels.end(), true) > 4);
     std::cout << std::endl;
+    if (i == 0 || i == 4 || i == 7) {
+      // MQTT-sourced outdoor PM2.5 / AQI names the model (CAMS) in the existing label.
+      auto cr = r;
+      cr.air_mqtt = true;
+      std::vector<std::string> ctext;
+      draw_clock(prefs, cr,
+          [&](const std::string &str) { return measure_bitmap_text(body, str); },
+          [&](const char *str) { return bitmap_text_ink_x(body, str); },
+          [&](const char *str) { return bitmap_text_ink_x(hero, str); },
+          hero.ascent - body.ascent,
+          [&](int, int, bool, const char *str) { ctext.emplace_back(str); },
+          [&](int, int, int, const char *str) { ctext.emplace_back(str); },
+          [&](int, int) {});
+      const char *want = i == 0 ? "Out CAMS" : i == 4 ? "US AQI CAMS 112" : "PM2.5 CAMS 32";
+      assert(std::find(ctext.begin(), ctext.end(), want) != ctext.end());
+    }
+    if (i == 0) {
+      // Sparse NO_ROW clock shows Open-Meteo only for MQTT weather, never HA globals.
+      for (int mqtt = 0; mqtt < 2; ++mqtt) {
+        auto mp = prefs;
+        mp.bottom_row = NO_ROW;
+        auto mr = r;
+        mr.summary_footer = nullptr;
+        mr.weather_mqtt = (mqtt == 1);
+        std::vector<std::string> mtext;
+        draw_clock(mp, mr,
+            [&](const std::string &str) { return measure_bitmap_text(body, str); },
+            [&](const char *str) { return bitmap_text_ink_x(body, str); },
+            [&](const char *str) { return bitmap_text_ink_x(hero, str); },
+            hero.ascent - body.ascent,
+            [&](int x, int y, bool center, const char *str) {
+              mtext.emplace_back(str);
+              draw_bitmap_text_gray(body, x, y, center ? 2 : 0, str, [&](int px, int py, uint8_t) {
+                assert(px >= 4 && px < OLED_W - 4 && py >= 4 && py < OLED_H - 4 && py < 121);
+              }, lum.secondary);
+            },
+            [&](int x, int y, int scale, const char *str) {
+              draw_bitmap_text_gray(hero, x, y, 0, str, [&](int px, int py, uint8_t) {
+                assert(px >= 4 && px < OLED_W - 4 && py >= 4 && py < OLED_H - 4);
+              }, lum.primary, false, false, scale);
+            },
+            [&](int x, int y) { assert(x >= 4 && x < OLED_W - 4 && y >= 4 && y < OLED_H - 4); });
+        const bool has_credit = std::find(mtext.begin(), mtext.end(), "Open-Meteo") != mtext.end();
+        assert(has_credit == (mqtt == 1));
+      }
+    }
   }
 }
 ''', ROOT)

@@ -52,6 +52,9 @@ struct ClockReadings {
   float outdoor{NAN}, temperature{NAN}, humidity{NAN}, battery{NAN};
   float co2{NAN}, indoor_pm{NAN}, outdoor_pm{NAN};
   bool show_time{true};
+  bool weather_mqtt{false};
+  // Outdoor PM2.5 / AQI came from the MQTT publisher (CAMS via Open-Meteo), so name the model.
+  bool air_mqtt{false};
   // Null inherits the stored layout. An empty string suppresses the footer.
   const char *summary_footer{nullptr};
 };
@@ -224,7 +227,7 @@ void draw_clock(const PageSettings &prefs, const ClockReadings &r, Measure measu
       std::snprintf(inside, sizeof(inside), "%.0f", r.indoor_pm);
       std::snprintf(outside, sizeof(outside), "%.0f", r.outdoor_pm);
       small(44, 100, true, "PM2.5 In");
-      small(116, 100, true, "Out model");
+      small(116, 100, true, r.air_mqtt ? "Out CAMS" : "Out model");
       small(44, 112, true, inside);
       small(116, 112, true, outside);
     } else if (indoor_pm) {
@@ -232,14 +235,21 @@ void draw_clock(const PageSettings &prefs, const ClockReadings &r, Measure measu
       if (!co2 || measure(footer) > content_width)
         std::snprintf(footer, sizeof(footer), "PM2.5 %.0f", r.indoor_pm);
     } else if (outdoor_pm) {
-      std::snprintf(footer, sizeof(footer), "PM2.5 model %.0f", r.outdoor_pm);
+      std::snprintf(footer, sizeof(footer), "PM2.5 %s %.0f", r.air_mqtt ? "CAMS" : "model", r.outdoor_pm);
     } else if (co2) {
       std::snprintf(footer, sizeof(footer), "CO2 %.0f ppm", r.co2);
     }
   } else if (prefs.bottom_row == CO2_ROW && co2)
     std::snprintf(footer, sizeof(footer), "CO2 %.0f ppm", r.co2);
   else if (prefs.bottom_row == AQI_ROW && r.aqi >= 0)
-    std::snprintf(footer, sizeof(footer), "US AQI model %d", r.aqi);
+    std::snprintf(footer, sizeof(footer), "US AQI %s %d", r.air_mqtt ? "CAMS" : "model", r.aqi);
+  else if (prefs.bottom_row == NO_ROW && r.synced && r.weather_mqtt &&
+           r.outdoor >= -40.0f && r.outdoor <= 60.0f &&
+           ((prefs.clock_fields & SHOW_OUTDOOR_TEMP) ||
+            ((prefs.clock_fields & SHOW_WEATHER_ICON) && r.wmo >= 0 && r.wmo <= 99))) {
+    small(width / 2, 105, true, "Open-Meteo");
+    return;
+  }
   if (*footer)
     small(width / 2, 108, true, footer);
 }

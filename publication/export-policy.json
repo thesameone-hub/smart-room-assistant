@@ -233,6 +233,7 @@
       "tests/test_touch_schedule.py",
       "tests/test_touch_semantics.py",
       "tests/test_v052_grayscale_and_shift.py",
+      "tests/test_weather_attribution.py",
       "tests/test_widget_pages.py",
       "tools/PUBLIC_EXPORT.md",
       "tools/capture_screenshots.py",

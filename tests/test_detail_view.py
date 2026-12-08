@@ -6,10 +6,13 @@ from test_v030 import ROOT, compile_cpp
 DISPLAY = ROOT / "components/cgdn1_display"
 
 SOURCE = r'''
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <string>
+#include <vector>
 #include "detail_view.h"
 using namespace esphome::cgdn1_display;
 
@@ -59,12 +62,15 @@ int main() {
         assert(x + sx >= 0 && x + sx < 160);
         assert(y + sy >= 0 && y + sy < 128);
       };
+      std::vector<std::string> printed;
       auto print = [&](int x, int y, int align, int /*role*/, const char *txt) {
+        if (txt && txt[0]) printed.emplace_back(txt);
         const int w = approx_measure(txt);
         const int x0 = align == 1 ? x - w : (align == 2 ? x - w / 2 : x);
         const int x1 = x0 + w;
         assert(x0 + sx >= 0 && x1 + sx <= 160);
         assert(y + sy >= 0 && y + 14 + sy <= 128);
+        if (y < 110) assert(y + 14 + sy <= 121);
       };
       auto hline = [&](int x, int y, int w) {
         assert(x + sx >= 0 && x + w + sx <= 160);
@@ -86,7 +92,12 @@ int main() {
           {l1, ""},
           {l2, ""},
       };
-      draw_detail_card("ADVICE DETAIL", "ALERT", rows, 4, 0.75f, approx_measure, print, hline, fill_rect);
+      printed.clear();
+      draw_detail_card("ADVICE DETAIL", "ALERT", rows, 4, 0.75f, approx_measure, print, hline, fill_rect, nullptr);
+      assert(std::find(printed.begin(), printed.end(), "CAMS/Open-Meteo") == printed.end());
+      printed.clear();
+      draw_detail_card("ADVICE DETAIL", "ALERT", rows, 4, 0.75f, approx_measure, print, hline, fill_rect, "CAMS/Open-Meteo");
+      assert(std::find(printed.begin(), printed.end(), "CAMS/Open-Meteo") != printed.end());
 
       // Shared sensor detail with sparkline (CO2) and without sparkline (Temp & PM10).
       HistorySpark sp;
@@ -97,11 +108,18 @@ int main() {
       co2_d.high = 1000; co2_d.hyst = 100; co2_d.spark = &vals; co2_d.spark_sum = sp.summary();
       draw_sensor_detail(co2_d, 0.5f, approx_measure, print, hline, fill_rect, check_px);
 
+      // Temp detail shows Open-Meteo only when outdoor_mqtt is true.
       SensorDetailData temp_d;
       temp_d.page = TEMP_PAGE; temp_d.trend = "Stable"; temp_d.d15 = 0.2f; temp_d.d30 = 0.4f;
       temp_d.low = 17; temp_d.high = 29; temp_d.hyst = 1; temp_d.raw_val = 26.1f; temp_d.comp_or_off = -2.6f;
       temp_d.outdoor_val = 19.5f;
+      printed.clear();
       draw_sensor_detail(temp_d, 0.9f, approx_measure, print, hline, fill_rect, check_px);
+      assert(std::find(printed.begin(), printed.end(), "Open-Meteo") == printed.end());
+      temp_d.outdoor_mqtt = true;
+      printed.clear();
+      draw_sensor_detail(temp_d, 0.9f, approx_measure, print, hline, fill_rect, check_px);
+      assert(std::find(printed.begin(), printed.end(), "Open-Meteo") != printed.end());
 
       SensorDetailData pm10_d;
       pm10_d.page = PM10_PAGE; pm10_d.trend = "Rising"; pm10_d.d5 = 3; pm10_d.d15 = 8; pm10_d.d30 = 12;

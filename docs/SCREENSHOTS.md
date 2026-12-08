@@ -2,6 +2,8 @@
 
 Device photographs and dashboard screenshots are separated below and clearly distinguish **private-build hardware photos and sanitized real browser captures** from **synthetic-data captures**.
 
+Photos and captures predate the provider credit lines now shown on several OLED screens and under outdoor data in the dashboard ([Credits](CREDITS.md)).
+
 ## Device photographs (maintainer's private `CGDN1` build)
 
 > **Important note:** These photographs were taken on the maintainer's private hardware build running `v1.0.0-rc3` on Panel B `CGDN1` hardware (cropped cleanly with EXIF metadata stripped). Because the maintainer's private build uses different icon/sensor artwork and environment defaults than this public repository, these photos illustrate hardware appearance on that private build and **do not verify the artwork or build output of this public source tree**.

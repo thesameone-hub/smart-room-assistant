@@ -47,6 +47,7 @@ struct VentilationView {
   int outdoor_aqi{-1};
   float temp_delta_c{NAN};
   bool outdoor_fresh{false};
+  bool outdoor_mqtt{false};  // PM2.5 came from the MQTT publisher (CAMS via Open-Meteo)
   std::string headline{"Ventilation"};
   std::string guidance{"Checking conditions"};
 };
@@ -202,7 +203,7 @@ inline void draw_ventilation_page(const VentilationView &v, MeasureInfo &&m_info
   infra_detail::draw_centered(58, false, indoor, m_info, print);
   infra_detail::draw_centered(73, false, outdoor, m_info, print);
   if (v.outdoor_fresh && std::isfinite(v.outdoor_pm25))
-    infra_detail::draw_centered(88, false, "Model estimate (µg/m³)", m_info, print);
+    infra_detail::draw_centered(88, false, v.outdoor_mqtt ? "CAMS model (µg/m³)" : "Model estimate (µg/m³)", m_info, print);
   if (context[0])
     infra_detail::draw_centered(103, false, context, m_info, print);
 }

@@ -65,13 +65,22 @@ inline WidgetCell widget_cell(WidgetLayout layout, int i) {
   }
 }
 
+inline const char *widget_provider_credit(const WidgetPage &page, bool has_p, bool has_q) {
+  if (page.layout == WidgetLayout::ThreeRows || (!has_p && !has_q)) return nullptr;
+  return has_q ? "CAMS/Open-Meteo" : "Open-Meteo";
+}
+
 // Label and value lines use a compact body font of at most 14 pixels high.
 template<typename Measure, typename Print, typename Reading, typename Spark>
-void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading reading, Spark spark) {
+void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading reading, Spark spark,
+                  bool provider_is_mqtt = true) {
   print(80, 6, fit_text_width(page.name.data(), 144, measure).c_str(), true);
+  bool has_p = false, has_q = false;
   for (size_t i = 0; i < 4 && page.sources[i]; ++i) {
     const auto cell = widget_cell(page.layout, i);
     const auto value = reading(page.sources[i]);
+    if (page.sources[i] == 'p' && std::string_view(value.second) != "Unavailable") has_p = true;
+    if (page.sources[i] == 'q' && std::string_view(value.second) != "Unavailable") has_q = true;
     const int x = cell.x + cell.width / 2, y = cell.y + (cell.height - 28) / 2;
     if (history_source(page.sources[i])) {
       const std::string heading = std::string(value.first) + " " + std::string(value.second);
@@ -81,6 +90,10 @@ void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading 
     }
     print(x, y, fit_text_width(value.first, cell.width, measure).c_str(), false);
     print(x, y + 14, fit_text_width(value.second, cell.width, measure).c_str(), true);
+  }
+  if (provider_is_mqtt) {
+    if (const char *credit = widget_provider_credit(page, has_p, has_q))
+      print(80, 108, fit_text_width(credit, 152, measure).c_str(), false);
   }
 }
 

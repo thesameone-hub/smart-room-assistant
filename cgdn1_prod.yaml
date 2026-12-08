@@ -2460,9 +2460,12 @@ number:
     web_server:
       sorting_group_id: grp_led
       sorting_weight: 30
+  # DISABLED (known rc3 defect): the idle auto-off could not power the unit off, so its trigger is
+  # removed and the setting is hidden. The entity stays so its stored preference key is unchanged.
   - platform: template
     id: battery_auto_off_min
     name: "Battery auto-off timeout"
+    internal: true
     icon: mdi:battery-clock
     entity_category: config
     unit_of_measurement: "min"
@@ -2473,9 +2476,6 @@ number:
     optimistic: true
     restore_value: true
     mode: box
-    web_server:
-      sorting_group_id: grp_cal
-      sorting_weight: 60
   - platform: template
     id: notify_default_ttl
     name: "Notification duration"
@@ -3331,19 +3331,8 @@ interval:
           // Centralized OLED longevity arbiter (manages sleep, dim, pixel shift, night, manual-off, OTA)
           id(oled_protect_sync).execute();
 
-          // 2. Battery-only idle auto-off (disabled by default: battery_auto_off_min == 0)
-          const float auto_off_f = id(battery_auto_off_min).state;
-          cgdn1_battery::AutoOffInputs aoi;
-          aoi.timeout_min = (std::isnan(auto_off_f) || auto_off_f <= 0.0f) ? 0u : (uint32_t) lroundf(auto_off_f);
-          aoi.usb_present = id(usb_power).state;
-          aoi.power_off_armed = id(boot).power_off_armed();
-          aoi.touch_active = id(touch).is_touched();
-          aoi.ota_active = id(led_ota);
-          aoi.idle_ms = millis() - id(battery_idle_ms);
-          if (cgdn1_battery::should_auto_power_off(aoi)) {
-            ESP_LOGI("power", "battery idle auto-off reached (%u min); powering off", (unsigned) aoi.timeout_min);
-            id(boot).power_off_long_press();
-          }
+          // 2. Battery-only idle auto-off: disabled in rc3 (power_off_long_press() requires the rear
+          //    button to be held, so a timeout could never power the unit off).
 
           // 3. Temperature/humidity self-heating compensation (exact 1s step)
           auto &tc = id(tc_engine);
@@ -3764,16 +3753,19 @@ display:
             int weather_code = id(outdoor_weather_code);
             int outdoor_aqi = -1;
             int daylight = -1;
+            bool weather_mqtt = false, air_mqtt = false;
             #ifdef USE_MQTT
             const auto weather = cgdn1_mqtt::context().weather(t.is_valid() ? t.timestamp : 0);
             if (weather.ts) {
               outdoor_temp = weather.temp;
               weather_code = weather.wmo;
+              weather_mqtt = true;
             }
             const auto air = cgdn1_mqtt::context().air(t.is_valid() ? t.timestamp : 0);
             if (air.ts) {
               outdoor_pm = air.pm25;
               outdoor_aqi = air.us_aqi;
+              air_mqtt = true;
             }
             if (const auto forecast = cgdn1_mqtt::context().forecast(t.is_valid() ? t.timestamp : 0))
               daylight = forecast->daylight_at(t.timestamp);
@@ -3802,6 +3794,8 @@ display:
             readings.co2 = fresh(id(co2_last_ms)) ? id(co2).state : NAN;
             readings.indoor_pm = fresh(id(pm25_last_ms)) ? id(pm25).state : NAN;
             readings.outdoor_pm = outdoor_pm;
+            readings.weather_mqtt = weather_mqtt;
+            readings.air_mqtt = air_mqtt;
             const auto &nav = id(smart_navigation);
             readings.show_time = nav.show_clock_time();
             char summary[48]{};
@@ -3875,6 +3869,7 @@ display:
               char lim[32], out_s[32], g1[64]{}, g2[64]{};
               std::snprintf(lim, sizeof(lim), "CO2 %.0f / PM %.0f", th.co2_high_enter, th.pm25_elevated_enter);
               float opm = id(outdoor_pm25_val), otmp = id(outdoor_temp_val);
+              bool adv_mqtt_air = false, adv_mqtt_weather = false;
               const bool api_ok = id(outdoor_updated_ms) != 0 && (now - id(outdoor_updated_ms) < 7200000u);
               if (!api_ok) { opm = NAN; otmp = NAN; }
               #ifdef USE_MQTT
@@ -3882,8 +3877,8 @@ display:
               if (clk.is_valid()) {
                 const auto air = cgdn1_mqtt::context().air(clk.timestamp);
                 const auto wth = cgdn1_mqtt::context().weather(clk.timestamp);
-                if (air.ts) opm = air.pm25;
-                if (wth.ts) otmp = wth.temp;
+                if (air.ts) { opm = air.pm25; adv_mqtt_air = true; }
+                if (wth.ts) { otmp = wth.temp; adv_mqtt_weather = true; }
               }
               #endif
               if (std::isfinite(opm) && std::isfinite(otmp)) std::snprintf(out_s, sizeof(out_s), "PM %.0f / %.0fC", opm, otmp);
@@ -3902,7 +3897,8 @@ display:
                 rows[2] = {g1, ""};
                 rows[3] = {g2, ""};
               }
-              draw_detail_card("ADVICE DETAIL", severity_tag(rec.severity), rows, 4, rem, m_info_c, d_print, d_hline, d_rect);
+              const char *adv_footer = adv_mqtt_air ? "CAMS/Open-Meteo" : (adv_mqtt_weather ? "Open-Meteo" : nullptr);
+              draw_detail_card("ADVICE DETAIL", severity_tag(rec.severity), rows, 4, rem, m_info_c, d_print, d_hline, d_rect, adv_footer);
               continue;
             }
 
@@ -3935,7 +3931,7 @@ display:
                 if (id(outdoor_updated_ms) && now - id(outdoor_updated_ms) < 7200000u) sd.outdoor_val = id(outdoor_temp_val);
                 #ifdef USE_MQTT
                 const auto clk = id(wall_clock).now();
-                if (clk.is_valid()) { const auto w = cgdn1_mqtt::context().weather(clk.timestamp); if (w.ts) sd.outdoor_val = w.temp; }
+                if (clk.is_valid()) { const auto w = cgdn1_mqtt::context().weather(clk.timestamp); if (w.ts) { sd.outdoor_val = w.temp; sd.outdoor_mqtt = true; } }
                 #endif
               } else if (k == RH_PAGE) {
                 sd.raw_val = id(rh_raw).get_raw_state();
@@ -3990,11 +3986,12 @@ display:
                                 print_font(px + x, y, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
                                            id(f_info), bm_info, text, false, y < 30 ? lum.heading : lum.secondary);
                               },
-                              [&](int x, int y) { plot_gray(px + x, y, lum.secondary); }, "NEXT +5-8H", nullptr);
+                              [&](int x, int y) { plot_gray(px + x, y, lum.secondary); }, "NEXT +5-8H", "Open-Meteo");
                 const int bw = static_cast<int>(152.0f * std::max(0.0f, std::min(1.0f, rem)) + 0.5f);
                 if (bw > 0) d_rect(4, 118, bw, 2);
               } else {
-                DetailRow fb[2]{{"Extended hours", "Unavailable"}, {"Outdoor model", "Waiting"}};
+                DetailRow fb[3]{{"Extended hours", "Unavailable"}, {"Outdoor model", "Waiting"}, {}};
+                size_t fb_n = 2;
                 #ifdef USE_MQTT
                 char aqi_s[24]{}, pm_s[24]{};
                 if (epoch) {
@@ -4004,10 +4001,12 @@ display:
                     std::snprintf(pm_s, sizeof(pm_s), "%.0f ug/m3", air.pm25);
                     fb[0] = {"Outdoor AQI", aqi_s};
                     fb[1] = {"Outdoor PM2.5", pm_s};
+                    fb[2] = {"Source", "CAMS/Open-Meteo"};
+                    fb_n = 3;
                   }
                 }
                 #endif
-                draw_detail_card("FORECAST DETAIL", "MODEL", fb, 2, rem, m_info_c, d_print, d_hline, d_rect);
+                draw_detail_card("FORECAST DETAIL", "MODEL", fb, fb_n, rem, m_info_c, d_print, d_hline, d_rect);
               }
               continue;
             }
@@ -4160,6 +4159,13 @@ display:
             if (rec.severity >= Severity::NOTICE) {
               print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info,
                          assistant_hint(rec.snoozed, id(smart_navigation).position_of(SmartNavigation::Tap::Snooze)), false, lum.label);
+            } else if (rec.code == AdviceCode::VENT_OPPORTUNITY) {
+              #ifdef USE_MQTT
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts) {
+                print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, "CAMS/Open-Meteo", false, lum.label);
+              }
+              #endif
             }
             continue;
           }
@@ -4418,6 +4424,7 @@ display:
                   vv.outdoor_pm25 = air.pm25;
                   vv.outdoor_aqi = air.us_aqi;
                   vv.outdoor_fresh = true;
+                  vv.outdoor_mqtt = true;
                 }
               }
               #endif

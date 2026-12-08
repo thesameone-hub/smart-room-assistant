@@ -377,6 +377,7 @@ tests/test_v030.py
 tests/test_v045_infra_oled.py
 tests/test_v052_grayscale_and_shift.py
 tests/test_v060_productivity.py
+tests/test_weather_attribution.py
 tests/test_weather_clock.py
 tests/test_weather_prod.py
 tests/test_weather_publish.py

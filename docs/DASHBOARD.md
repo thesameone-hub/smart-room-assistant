@@ -28,15 +28,32 @@ The OpenWrt scripts (`router/http.uc`, `control.uc`, `collect.uc`, `collector.sh
 ### Prerequisites and manual installation
 
 1. **Install required router packages:** `uhttpd`, `ucode`, `ucode-mod-fs`, `ucode-mod-digest`, a `uhttpd` TLS library (such as `libustream-mbedtls`), and `mosquitto` broker plus clients (`mosquitto_sub`, `mosquitto_pub`).
-2. **Create two service accounts and groups:**
-   - `cgdn1-dashboard` (runs `uhttpd` / CGI and owns `/etc/cgdn1-history`, `/etc/cgdn1-dashboard-state`, `/etc/cgdn1-dashboard-control`, and `/tmp/cgdn1-dashboard-control`)
-   - `cgdn1-dashfeed` (runs `collector.sh` and owns `/tmp/cgdn1-dashboard`, group `cgdn1-dashboard`)
+2. **Create two service accounts and groups** (OpenWrt's own helper functions, run as `root`):
+
+   ```sh
+   . /lib/functions.sh
+   for account in cgdn1-dashboard cgdn1-dashfeed; do
+       gid=$(group_add_next "$account")
+       user_exists "$account" || user_add "$account" "" "$gid"
+   done
+   ```
+
+   `cgdn1-dashboard` runs `uhttpd` / CGI; `cgdn1-dashfeed` runs the collector (`collector.sh`).
 3. **Verify router network assumptions (`cgdn1-dashboard.init`):** The service refuses to start unless `/tmp` is `tmpfs` and the OpenWrt `lan` interface is `up` on `l3_device` `br-lan` with an IPv4 `/24` address.
-4. **Copy web assets and router scripts:**
-   - Copy the dashboard web files (`integrations/dashboard/*.html`, `*.js`, `style.css`, `icons.svg`) into `/usr/share/cgdn1-dashboard/` (`0644`). Do **not** put them in `www/`: that is the web server's document root and must hold only the CGI script, so that every request passes the login check.
-   - Copy `integrations/dashboard/router/dashboard.cgi` to `/usr/share/cgdn1-dashboard/www/cgi-bin/dashboard` (`0755`).
-   - Copy `integrations/dashboard/router/*.uc` (`0644`) and `integrations/dashboard/router/*.sh` (`0755`) into `/usr/share/cgdn1-dashboard/router/`.
-   - Copy `integrations/dashboard/router/cgdn1-dashboard.init` to `/etc/init.d/cgdn1-dashboard` (`0755`).
+4. **Copy web assets and router scripts.** First copy `integrations/dashboard/` from your checkout to `/tmp/cgdn1-src` on the router. Files must have Unix (LF) line endings; a Windows checkout with automatic CRLF conversion will not run. Only the CGI script goes under `www/`, the web server's document root, so that every request passes the login check.
+
+   ```sh
+   SRC=/tmp/cgdn1-src
+   APP=/usr/share/cgdn1-dashboard
+   mkdir -p "$APP/router" "$APP/www/cgi-bin"
+   cp "$SRC"/*.html "$SRC"/*.js "$SRC"/style.css "$SRC"/icons.svg "$APP/"
+   cp "$SRC"/router/*.uc "$SRC"/router/*.sh "$APP/router/"
+   cp "$SRC"/router/dashboard.cgi "$APP/www/cgi-bin/dashboard"
+   cp "$SRC"/router/cgdn1-dashboard.init /etc/init.d/cgdn1-dashboard
+   chmod 0755 "$APP" "$APP/router" "$APP/www" "$APP/www/cgi-bin"
+   chmod 0644 "$APP"/*.html "$APP"/*.js "$APP"/style.css "$APP"/icons.svg "$APP"/router/*.uc
+   chmod 0755 "$APP"/router/*.sh "$APP/www/cgi-bin/dashboard" /etc/init.d/cgdn1-dashboard
+   ```
 5. **Create TLS certificate and private key (on a PC):** OpenWrt typically lacks `openssl` by default, so generate a PEM certificate and key on a PC (or issue one from a local CA) with Subject Alternative Names matching your router's LAN IP or local hostname, then import the certificate or CA into your browser/OS trust store:
 
    ```sh
@@ -46,11 +63,12 @@ The OpenWrt scripts (`router/http.uc`, `control.uc`, `collect.uc`, `collector.sh
      -addext "subjectAltName=IP:192.0.2.1,DNS:cgdn1-dashboard.local"
    ```
 
-   *(Replace `192.0.2.1` and `cgdn1-dashboard.local` with your router's LAN IP and hostname.)* Copy `tls.crt` and `tls.key` to `/etc/cgdn1-dashboard/` and set ownership and mode so `uhttpd` running as `cgdn1-dashboard` can read them while blocking other unprivileged accounts:
+   *(Replace `192.0.2.1` and `cgdn1-dashboard.local` with your router's LAN IP and hostname.)* Copy `tls.crt` and `tls.key` to `/tmp/cgdn1-src` on the router, then install them so `uhttpd` running as `cgdn1-dashboard` can read them while other unprivileged accounts cannot:
 
    ```sh
    mkdir -p /etc/cgdn1-dashboard
    chmod 0755 /etc/cgdn1-dashboard
+   mv /tmp/cgdn1-src/tls.crt /tmp/cgdn1-src/tls.key /etc/cgdn1-dashboard/
    chown root:cgdn1-dashboard /etc/cgdn1-dashboard/tls.crt /etc/cgdn1-dashboard/tls.key
    chmod 0640 /etc/cgdn1-dashboard/tls.crt /etc/cgdn1-dashboard/tls.key
    ```
@@ -63,11 +81,11 @@ The OpenWrt scripts (`router/http.uc`, `control.uc`, `collect.uc`, `collector.sh
    ```
 
    This writes `/etc/cgdn1-dashboard/auth.json` atomically (`root:cgdn1-dashboard`, mode `0640`) with a salted iterated SHA-256 hash and clears active sessions.
-7. **Configure MQTT clients and control directories:**
-   - Place the collector's `mosquitto_sub` credentials/config in `/etc/cgdn1-dashboard/mosquitto_sub` (`collector.sh` runs with `XDG_CONFIG_HOME=/etc/cgdn1-dashboard`; ensure `cgdn1-dashfeed` can read it). Optionally create `/etc/cgdn1-dashboard/forecast-enabled` or `/etc/cgdn1-dashboard/infra-enabled`.
-   - Create `/etc/cgdn1-dashboard-control` (`cgdn1-dashboard:cgdn1-dashboard`), create `/etc/cgdn1-dashboard-control/enabled` to turn on live dashboard control, and place `mosquitto_pub` and `mosquitto_sub` client configs inside `/etc/cgdn1-dashboard-control/` (`XDG_CONFIG_HOME=/etc/cgdn1-dashboard-control`).
-   - If using productivity scheduling, also configure `/etc/cgdn1-productivity/enabled` (`1`) and `/etc/cgdn1-productivity/mqtt/mosquitto_pub` (`cgdn1-dashboard:cgdn1-dashboard`).
-   - Create `/etc/cgdn1-history` and `/etc/cgdn1-dashboard-state` (`cgdn1-dashboard:cgdn1-dashboard`, `0755`), and merge broker ACL rules (see `router/history.acl`, `router/productivity.acl`, and `integrations/dashboard/mosquitto-dashboard.acl.example`).
+7. **Configure MQTT clients and control.** The scripts talk to a broker on the router itself (`127.0.0.1`). A client config file holds one option per line, for example `-u <broker-user>` and `-P <broker-password>`.
+   - Read-only monitoring: put the collector's credentials in `/etc/cgdn1-dashboard/mosquitto_sub`, readable by `cgdn1-dashfeed` (for example `root:cgdn1-dashfeed`, mode `0640`). Optionally create `/etc/cgdn1-dashboard/forecast-enabled` or `/etc/cgdn1-dashboard/infra-enabled`.
+   - Live control (optional; leave it off until you want it): create `/etc/cgdn1-dashboard-control/` with `mosquitto_pub` and `mosquitto_sub` client configs readable by `cgdn1-dashboard`, then create `/etc/cgdn1-dashboard-control/enabled`.
+   - Productivity scheduling (optional): `/etc/cgdn1-productivity/enabled` (containing `1`) and `/etc/cgdn1-productivity/mqtt/mosquitto_pub`, owned by `cgdn1-dashboard`.
+   - Merge the broker ACL rules you need (see `router/history.acl`, `router/productivity.acl` and `integrations/dashboard/mosquitto-dashboard.acl.example`). The service creates its other directories itself.
 8. **Enable and start the service:**
 
    ```sh
@@ -76,6 +94,21 @@ The OpenWrt scripts (`router/http.uc`, `control.uc`, `collect.uc`, `collector.sh
    ```
 
    Open `https://<router-lan-ip>:8089/` in your browser and sign in. Never expose port `8089` to the internet.
+
+### Removal
+
+Back up `/etc/cgdn1-history`, `/etc/cgdn1-productivity` and `/etc/cgdn1-dashboard-state` first if you want to keep report settings, schedules, saved presets or download acknowledgements. Then, as `root`:
+
+```sh
+/etc/init.d/cgdn1-dashboard stop
+/etc/init.d/cgdn1-dashboard disable
+rm -f /etc/init.d/cgdn1-dashboard
+rm -rf /usr/share/cgdn1-dashboard /tmp/cgdn1-dashboard /tmp/cgdn1-dashboard-control /tmp/cgdn1-history-restore /tmp/cgdn1-src
+rm -rf /etc/cgdn1-dashboard /etc/cgdn1-dashboard-control /etc/cgdn1-dashboard-state /etc/cgdn1-history /etc/cgdn1-productivity
+sed -i -e '/^cgdn1-dashboard:/d' -e '/^cgdn1-dashfeed:/d' /etc/passwd /etc/group /etc/shadow
+```
+
+Remove the broker accounts and ACL lines you added, and delete the certificate from your browser or OS trust store. Packages and any history archive on a USB drive are left in place.
 
 ### Authentication behavior and recovery
 
@@ -106,6 +139,6 @@ When `CGDN1_DASHBOARD_PASSWORD` (or password argument) is set, the tool refuses 
 
 ## Control contract and validation
 
-The OpenWrt control gateway (`router/control.uc`) requires a valid authenticated session plus same-`/24` subnet, `Host`, `Origin`, `Referer`, and `Sec-Fetch-Site` checks, accepts only an allowlist of operations with bounded fields, enforces the `512`-byte MQTT payload limit, and processes one command at a time (a second request gets `429 busy`). Maintenance operations (`calibrate_co2`, reboot, Safe Mode, OTA slot switch, `factory_reset`) are intentionally excluded from dashboard control and remain restricted to the authenticated embedded device Web UI or native OTA.
+The OpenWrt control gateway (`router/control.uc`) requires a valid authenticated session plus same-`/24` subnet, `Host`, `Origin` and `Referer` checks (`uhttpd` does not pass `Sec-Fetch-Site` to CGI scripts, so cross-site protection rests on these and the `SameSite=Strict` cookie), accepts only an allowlist of operations with bounded fields, enforces the `512`-byte MQTT payload limit, and processes one command at a time (a second request gets `429 busy`). Maintenance operations (`calibrate_co2`, reboot, Safe Mode, OTA slot switch, `factory_reset`) are intentionally excluded from dashboard control and remain restricted to the authenticated embedded device Web UI or native OTA.
 
 Offline tests cover Python HTTP Basic Auth/route checks, OpenWrt `control.uc` allowlists via Node, and native OpenWrt auth/session/TLS/rate-limit fixtures. See [Testing](TESTING.md).

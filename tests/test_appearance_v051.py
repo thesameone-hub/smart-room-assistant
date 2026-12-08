@@ -50,6 +50,8 @@ CPP_HARNESS = r"""
 #include "cgdn1_display/forecast_layout.h"
 #include "cgdn1_display/infra_pages.h"
 #include "cgdn1_display/intelligence_pages.h"
+#include "cgdn1_display/detail_view.h"
+#include "cgdn1_display/widget_pages.h"
 
 using namespace esphome::cgdn1_display;
 
@@ -160,14 +162,16 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
   SmartSettings p{};
   p.clock_24h = fmt24 ? 1 : 0;
 
-  if (scene == "clock_weather" || scene == "clock_classic" || scene == "clock_minimal" || scene == "clock_air") {
-    if (scene == "clock_weather") set_style_defaults(p, WEATHER_CLOCK);
+  if (scene == "clock_weather" || scene == "clock_classic" || scene == "clock_minimal" || scene == "clock_air" || scene == "clock_norow_mqtt") {
+    if (scene == "clock_weather" || scene == "clock_norow_mqtt") set_style_defaults(p, WEATHER_CLOCK);
     else if (scene == "clock_classic") set_style_defaults(p, CLASSIC_CLOCK);
     else if (scene == "clock_minimal") set_style_defaults(p, MINIMAL_CLOCK);
     else set_style_defaults(p, AIR_CLOCK);
+    if (scene == "clock_norow_mqtt") p.bottom_row = NO_ROW;
     ClockReadings r{};
     r.date = {"Wed, 02 Dec", "02 Dec", "02/12"};
     r.synced = true;
+    r.weather_mqtt = (scene == "clock_norow_mqtt");
     r.usb = false;
     r.hour = 23;
     r.minute = 41;
@@ -222,6 +226,64 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
                     draw_bitmap_text(*bm_body, x, y, center ? 2 : 0, txt ? txt : "", plot, false);
                   },
                   plot);
+  } else if (scene == "forecast_detail" || scene == "advice_detail_mqtt" || scene == "temp_detail_mqtt") {
+    const UiBitmapFont *bm_info = select_bitmap_font(rfam, ROLE_BODY, std::min<uint8_t>(text_size, TEXT_NORMAL));
+    assert(bm_info);
+    auto m_info = make_measure(bm_info);
+    auto print_info = [&](int x, int y, int align, int role, const char *txt) {
+      cv.texts.emplace_back(txt ? txt : "");
+      const UiBitmapFont *f = role == 0 ? bm_head : (role == 2 ? bm_ind : bm_info);
+      draw_bitmap_text(*f, x, y, align, txt ? txt : "", plot, false);
+    };
+    auto hline = [&](int x, int y, int w) { for (int i = 0; i < w; ++i) plot(x + i, y); };
+    auto rect = [&](int x, int y, int w, int h) {
+      for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) plot(x + i, y + j);
+    };
+    if (scene == "forecast_detail") {
+      std::array<ForecastRow, 4> rows{{
+          {"02:00", 21, 3, true, 40}, {"05:00", 20, 2, true, 10},
+          {"08:00", 23, 1, false, 0}, {"11:00", 27, 0, false, 0},
+      }};
+      draw_forecast(rows, NAN, -1, false, false, 0, 0, m_info,
+                    [&](int x, int y, bool center, const char *txt) {
+                      cv.texts.emplace_back(txt ? txt : "");
+                      draw_bitmap_text(*bm_info, x, y, center ? 2 : 0, txt ? txt : "", plot, false);
+                    },
+                    plot, "NEXT +5-8H", "Open-Meteo");
+      rect(4, 118, 120, 2);
+    } else if (scene == "advice_detail_mqtt") {
+      DetailRow rows[4]{{"Limits", "CO2 1000 / PM 25"}, {"Outdoor", "PM 42 / 28C"}, {"Open window", ""}, {"briefly.", ""}};
+      draw_detail_card("ADVICE DETAIL", "HIGH", rows, 4, 0.75f, m_info, print_info, hline, rect, "CAMS/Open-Meteo");
+    } else {
+      SensorDetailData td{};
+      td.page = TEMP_PAGE; td.trend = "Stable"; td.d15 = 0.2f; td.d30 = 0.4f;
+      td.low = 17; td.high = 29; td.hyst = 1; td.raw_val = 26.1f; td.comp_or_off = -2.6f;
+      td.outdoor_val = 28.0f; td.outdoor_mqtt = true;
+      draw_sensor_detail(td, 0.75f, m_info, print_info, hline, rect, plot);
+    }
+  } else if (scene == "widget_mqtt") {
+    const UiBitmapFont *bm_w = select_bitmap_font(rfam, ROLE_BODY, TEXT_COMPACT);
+    assert(bm_w);
+    WidgetPage wp;
+    assert(widget_page("Outdoor", 4, "pqab", 8, true, true, false, wp));
+    draw_widgets(wp, make_measure(bm_w),
+                 [&](int x, int y, const char *txt, bool) {
+                   cv.texts.emplace_back(txt ? txt : "");
+                   draw_bitmap_text(*bm_w, x, y, 2, txt ? txt : "", plot, false);
+                 },
+                 [](char c) {
+                   if (c == 'p') return std::make_pair("Outdoor temp", "28.0 C");
+                   if (c == 'q') return std::make_pair("Outdoor AQI", "112");
+                   return std::make_pair("Time", "23:41");
+                 },
+                 [](char, WidgetCell) {}, true);
+  } else if (scene == "assistant_vent_mqtt") {
+    draw_std_header("ASSISTANT", "OK", m_body, print_align);
+    draw_ui_icon(UI_ICON_CHECK_CIRCLE, 4, 36, plot);
+    print_align(24, 36, 0, true, fit_text_width("Ventilation window open", 130, m_head).c_str());
+    print_align(80, 62, 2, false, "CO2 920 ppm");
+    print_align(80, 85, 2, false, "Outdoor PM2.5 low");
+    print_align(80, 104, 2, false, "CAMS/Open-Meteo");
   } else if (scene == "assistant") {
     draw_std_header("ASSISTANT", "HIGH", m_body, print_align);
     draw_ui_icon(UI_ICON_PURIFIER, 4, 36, plot);
@@ -245,7 +307,7 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
     ov.horizon_min = 15;
     ov.coverage_pct = 92;
     draw_outlook_page(ov, m_body, m_head, print_align, plot);
-  } else if (scene == "ventilation") {
+  } else if (scene == "ventilation" || scene == "ventilation_mqtt") {
     VentilationView vv{};
     vv.guidance_enabled = true;
     vv.state = cgdn1_advisor::VentState::CONFLICT_CO2_OUTDOOR_PM;
@@ -256,6 +318,7 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
     vv.outdoor_pm25 = 78.0f;
     vv.temp_delta_c = 4.0f;
     vv.outdoor_fresh = true;
+    vv.outdoor_mqtt = scene == "ventilation_mqtt";
     draw_ventilation_page(vv, m_body, m_head, print_align, plot);
   } else if (scene == "action_idle") {
     ActionView av{};
@@ -362,6 +425,39 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Credited OLED surfaces: shift-safe [-2,+2]^2 and above indicator row y=121 at sy=+2
+  // across Inter, Atkinson, and IBM Plex Mono (plus all 3 text sizes where body text scales).
+  const std::vector<std::string> credit_scenes = {
+      "clock_norow_mqtt", "forecast_detail", "advice_detail_mqtt",
+      "temp_detail_mqtt", "assistant_vent_mqtt", "widget_mqtt",
+  };
+  for (uint8_t fam : {uint8_t(FONT_INTER), uint8_t(FONT_ATKINSON), uint8_t(FONT_PLEX_MONO)}) {
+    for (const auto &sc : credit_scenes) {
+      for (int sy = -2; sy <= 2; ++sy) {
+        for (int sx = -2; sx <= 2; ++sx) {
+          cv.sx = sx;
+          cv.sy = sy;
+          render_scene(cv, sc, fam, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_AUTO, true);
+          assert(cv.oob == 0);
+        }
+      }
+      for (int size = 0; size < 3; ++size) {
+        cv.sx = 0;
+        cv.sy = 2;
+        const bool is_detail = (sc == "forecast_detail" || sc == "advice_detail_mqtt" || sc == "temp_detail_mqtt");
+        render_scene(cv, sc, fam, static_cast<decltype(TEXT_NORMAL)>(size), NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+        // Detail cards have an existing 2 px progress bar at y 118, which reaches y 121 when shifted.
+        for (int y = is_detail ? 122 : 121; y < 128; ++y)
+          for (int x = 0; x < 160; ++x)
+            if (cv.px[y][x]) {
+              std::fprintf(stderr, "credited scene reaches indicator row: sc=%s fam=%u size=%d y=%d\n",
+                           sc.c_str(), unsigned(fam), size, y);
+              return 4;
+            }
+      }
+    }
+  }
+
   // Forecast rows and provider credit stay above the page-indicator dots (y 121-123),
   // for every family and text size at the largest downward shift.
   for (uint8_t fam : {uint8_t(FONT_INTER), uint8_t(FONT_ATKINSON), uint8_t(FONT_PLEX_MONO)}) {
@@ -399,6 +495,8 @@ int main(int argc, char **argv) {
   assert(!has_substr("Out mod PM"));
   assert(has_substr("Outdoor PM2.5"));
   assert(has_substr("Model estimate"));
+  render_scene(cv, "ventilation_mqtt", FONT_ATKINSON, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+  assert(has_substr("CAMS model"));
 
   render_scene(cv, "action_idle", FONT_INTER, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
   assert(has_substr("No active tracking"));

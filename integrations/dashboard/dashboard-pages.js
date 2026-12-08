@@ -699,6 +699,7 @@
       canvas.width = 160;
       canvas.height = 128;
       canvas.setAttribute("aria-label", "Custom page layout preview");
+      root.Cgdn1Views?.addCredit(add("div","",inputs), true);
       const zoom = select("Preview scale", ["1×","2×","3×"]);
       const dim = toggle("Dim preview");
       const dataMode = select("Preview readings", ["Current", "Sample", "Unavailable"]);
