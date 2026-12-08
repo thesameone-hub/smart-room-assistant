@@ -885,8 +885,9 @@ input:not([type="checkbox"]):not([type="range"]), select, textarea { min-height:
 .tx-acked-group > summary { cursor: pointer; font-size: .84rem; color: var(--muted); margin-bottom: 6px; }
 .tx-acked-group .tx-fail-item { margin-top: 6px; }
 .tx-ack-err { color: var(--danger, #c92a2a); }
-.login-body { display: grid; place-items: center; min-height: 100vh; padding: 16px; }
-.login-card { width: min(100%, 24rem); }
+/* The single column overrides the shell's sidebar column, which would otherwise squeeze the card. */
+.login-body { display: grid; grid-template-columns: minmax(0, 24rem); justify-content: center; align-content: center; min-height: 100vh; padding: 16px; box-sizing: border-box; }
+.login-card { width: 100%; box-sizing: border-box; }
 .login-form { display: grid; gap: 12px; margin-top: 12px; }
 .login-form label { display: grid; gap: 4px; font-weight: 600; font-size: .92rem; }
 .login-error { margin: 8px 0 0; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--danger-bg); color: var(--danger); font-size: .88rem; }

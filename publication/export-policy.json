@@ -203,6 +203,7 @@
       "tests/test_clock_12h_regression.py",
       "tests/test_config.py",
       "tests/test_config_recovery.py",
+      "tests/test_dashboard_init.py",
       "tests/test_detail_view.py",
       "tests/test_display_layout.py",
       "tests/test_display_math.py",
