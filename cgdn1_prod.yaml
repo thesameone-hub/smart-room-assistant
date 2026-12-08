@@ -3990,7 +3990,7 @@ display:
                                 print_font(px + x, y, center ? TextAlign::TOP_CENTER : TextAlign::TOP_LEFT,
                                            id(f_info), bm_info, text, false, y < 30 ? lum.heading : lum.secondary);
                               },
-                              [&](int x, int y) { plot_gray(px + x, y, lum.secondary); }, "NEXT +5-8H");
+                              [&](int x, int y) { plot_gray(px + x, y, lum.secondary); }, "NEXT +5-8H", nullptr);
                 const int bw = static_cast<int>(152.0f * std::max(0.0f, std::min(1.0f, rem)) + 0.5f);
                 if (bw > 0) d_rect(4, 118, bw, 2);
               } else {

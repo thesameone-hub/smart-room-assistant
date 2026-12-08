@@ -189,10 +189,13 @@ integrations/dashboard/dashboard-views.js
 integrations/dashboard/icons.svg
 integrations/dashboard/index.html
 integrations/dashboard/intel.py
+integrations/dashboard/login.html
+integrations/dashboard/login.js
 integrations/dashboard/mosquitto-dashboard.acl.example
 integrations/dashboard/oled-fonts.js
 integrations/dashboard/oled-preview.js
 integrations/dashboard/preview.js
+integrations/dashboard/router/auth.uc
 integrations/dashboard/router/cgdn1-dashboard.init
 integrations/dashboard/router/collect.uc
 integrations/dashboard/router/collector.sh
@@ -218,6 +221,8 @@ integrations/dashboard/router/productivity_schedule.uc
 integrations/dashboard/router/productivity_store.uc
 integrations/dashboard/router/restore.sh
 integrations/dashboard/router/restore.uc
+integrations/dashboard/router/set_password.sh
+integrations/dashboard/router/set_password.uc
 integrations/dashboard/router/transmission.uc
 integrations/dashboard/style.css
 integrations/dashboard/weather-credits.html
@@ -233,6 +238,7 @@ integrations/transmission/cgdn1-transmission.init
 integrations/transmission/cgdn1-transmission.sh
 integrations/transmission/cgdn1-transmission.uc
 integrations/weather/cgdn1-aqi-forecast.uc
+integrations/weather/cgdn1-forecast.uc
 integrations/weather/cgdn1-weather.sh
 packages/bthome_false.yaml
 packages/bthome_true.yaml
@@ -286,6 +292,7 @@ tests/fixtures/v080-reports.cjs
 tests/fixtures/v080-spark-preview-browser.js
 tests/fixtures/v090-restore-router.sh
 tests/fixtures/v090-shell.cjs
+tests/fixtures/v100-auth-router.sh
 tests/fixtures/v100-broker-limit-router.sh
 tests/fixtures/v100-collector-router.sh
 tests/fixtures/v100-collector.cjs

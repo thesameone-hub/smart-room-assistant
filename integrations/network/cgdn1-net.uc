@@ -310,7 +310,13 @@ function eval_link(state, events, notifications, cfg, now, maint, key, ok, cat, 
     return [next_state, fails];
 }
 
+let broker = null;
+let broker_port = 1883;
+let outbound_topics = {};
+
 function mqtt_publish(topic, payload, retain, expiry) {
+    if (!broker)
+        return false;
     topic = outbound_topics[topic] ?? topic;
     if (type(topic) != 'string' || !match(topic, /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+){1,6}$/) || length(topic) > 128)
         return false;
@@ -447,6 +453,12 @@ const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-net';
 const raw_cfg = load_json(cfg_home + '/targets.json', 8192);
 if (type(raw_cfg) != 'object' || raw_cfg.enabled != true)
     exit(0);
+broker = raw_cfg.broker;
+broker_port = raw_cfg.broker_port;
+outbound_topics = type(raw_cfg.topics) == 'object' ? raw_cfg.topics : {};
+if (type(broker) != 'string' || !match(broker, /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/) ||
+    type(broker_port) != 'int' || broker_port < 1 || broker_port > 65535)
+    exit(2);
 if (raw_cfg.routers != null && (type(raw_cfg.routers) != 'array' || length(raw_cfg.routers) > 4))
     exit(2);
 

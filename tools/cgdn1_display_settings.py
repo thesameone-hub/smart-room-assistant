@@ -2,11 +2,12 @@
 import argparse
 import asyncio
 import binascii
-from http.client import HTTPConnection, HTTPException
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 import json
 import os
 from pathlib import Path
 import re
+import ssl
 import sys
 import struct
 import time
@@ -322,31 +323,65 @@ def rollback_projection(blob, target):
 
 def dashboard_endpoint(origin):
     endpoint = urlsplit(origin)
-    if (endpoint.scheme != "http" or endpoint.path or endpoint.query or endpoint.fragment
+    if (endpoint.scheme not in ("http", "https") or endpoint.path or endpoint.query or endpoint.fragment
             or endpoint.username or endpoint.password or not endpoint.hostname or not endpoint.port):
-        raise ValueError("expected the private dashboard HTTP origin with explicit port")
+        raise ValueError("expected the private dashboard HTTP(S) origin with explicit port")
     return endpoint
 
 
-def page_clock_receipt(origin, page):
-    endpoint = dashboard_endpoint(origin)
-    conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=7)
+def _extract_session_cookie(response):
+    for header in response.headers.get_all("Set-Cookie", []):
+        pair = header.split(";", 1)[0].strip()
+        if pair.startswith("cgdn1_session="):
+            token = pair.split("=", 1)[1].strip()
+            if re.fullmatch(r"[0-9a-f]{64}", token):
+                return f"cgdn1_session={token}"
+    return None
 
-    def request(method, path, body=None):
+
+def page_clock_receipt(origin, page, *, username=None, password=None, ca_file=None):
+    endpoint = dashboard_endpoint(origin)
+    username = username or os.environ.get("CGDN1_DASHBOARD_USER")
+    password = password or os.environ.get("CGDN1_DASHBOARD_PASSWORD")
+    ca_file = ca_file or os.environ.get("CGDN1_DASHBOARD_CA")
+    if password and endpoint.scheme != "https" and endpoint.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("dashboard credentials require an https origin")
+    if endpoint.scheme == "https":
+        context = ssl.create_default_context(cafile=str(ca_file)) if ca_file else ssl.create_default_context()
+        conn = HTTPSConnection(endpoint.hostname, endpoint.port, timeout=7, context=context)
+    else:
+        conn = HTTPConnection(endpoint.hostname, endpoint.port, timeout=7)
+    cookie = None
+
+    def request(method, route, body=None):
         headers = {"Origin": origin, "Content-Type": "application/json"}
-        conn.request(method, "/api/v1/control/" + path, body=body, headers=headers)
+        if cookie:
+            headers["Cookie"] = cookie
+        conn.request(method, route, body=body, headers=headers)
         response = conn.getresponse()
         payload = response.read(1025)
         if response.status != 200 or len(payload) > 1024:
             raise ValueError("dashboard did not confirm the capture probe")
-        return json.loads(payload)
+        return response, json.loads(payload)
 
     try:
-        csrf = request("GET", "session").get("csrf")
+        if username and password:
+            resp, _ = request("POST", "/api/v1/auth/login", json.dumps({"username": username, "password": password}))
+            cookie = _extract_session_cookie(resp)
+            if not cookie:
+                raise ValueError("dashboard login did not return a session cookie")
+        _, session_doc = request("GET", "/api/v1/control/session")
+        csrf = session_doc.get("csrf")
         if type(csrf) is not str or not re.fullmatch("[0-9a-f]{32}", csrf):
             raise ValueError("invalid dashboard session")
-        return request("POST", "set", json.dumps({"op": "show_page", "value": page, "csrf": csrf}))
+        _, receipt = request("POST", "/api/v1/control/set", json.dumps({"op": "show_page", "value": page, "csrf": csrf}))
+        return receipt
     finally:
+        if cookie:
+            try:
+                request("POST", "/api/v1/auth/logout")
+            except (HTTPException, OSError, ValueError):
+                pass
         conn.close()
 
 

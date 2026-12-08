@@ -23,9 +23,24 @@ mkdir -m 2750 cache
 chown cgdn1-dashfeed:cgdn1-dashboard cache
 mkdir control
 # Exercise the real init decisions with mocked network/procd only.
+mkdir -m 0750 fixture-config
+printf 'fixture-cert\n' > fixture-config/tls.crt
+printf 'fixture-key\n' > fixture-config/tls.key
+chown root:cgdn1-dashboard fixture-config
+chmod 0640 fixture-config/tls.crt fixture-config/tls.key
+sed -e "s|/etc/cgdn1-dashboard/auth.json|$d/fixture-config/auth.json|g" -e "s|/tmp/cgdn1-dashboard-control|$d/control|g" auth.uc > auth.uc.tmp
+mv auth.uc.tmp auth.uc
+chmod 644 auth.uc
+mkdir -p control/sessions
+chown cgdn1-dashboard:cgdn1-dashboard control control/sessions
+chmod 0700 control control/sessions
+printf 'v060-synthetic-pass-123\n' | CGDN1_AUTH_USER=admin CGDN1_AUTH_FILE="$d/fixture-config/auth.json" \
+    CGDN1_SESSION_DIR="$d/control/sessions" CGDN1_AUTH_ITERATIONS=10000 ucode "$d/set_password.uc"
+chown root:cgdn1-dashboard fixture-config/auth.json
+chmod 0640 fixture-config/auth.json
 sed -e "s|/tmp/cgdn1-dashboard-control|$d/control|g" -e "s|/tmp/cgdn1-dashboard|$d/cache|g" -e "s|/etc/cgdn1-productivity|$d/private|g" \
     -e "s|/etc/cgdn1-dashboard-control|$d/fixture-control|g" -e "s|/etc/cgdn1-history|$d/history-config|g" \
-    -e "s|/etc/cgdn1-dashboard/|$d/fixture-config/|g" -e "s|/tmp/cgdn1-history-restore|$d/history-restore|g" cgdn1-dashboard.init > init-fixture
+    -e "s|/etc/cgdn1-dashboard/|$d/fixture-config/|g" -e "s|/etc/cgdn1-dashboard|$d/fixture-config|g" -e "s|/tmp/cgdn1-history-restore|$d/history-restore|g" cgdn1-dashboard.init > init-fixture
 cat >> init-fixture <<'INIT'
 ubus() { echo '{"up":true,"l3_device":"br-lan","ipv4-address":[{"address":"192.0.2.1","mask":24}]}'; }
 procd_open_instance() { instance=$1; }
@@ -49,7 +64,7 @@ trap 'kill "$broker" ${collector:-} 2>/dev/null || :; wait 2>/dev/null || :; cas
 sed -e "s|/etc/cgdn1-dashboard|$d/fixture-config|" -e "s|/usr/share/cgdn1-dashboard/router|$d|" -e "s|/tmp/cgdn1-dashboard|$d/cache|" -e "s|-h 127.0.0.1|-h 127.0.0.1 -p $broker_port|" -e "s|/etc/cgdn1-history|$d/history-config|g" -e "s|/tmp/cgdn1-history-restore|$d/history-restore|g" collector.sh > feed-fixture
 chmod 755 feed-fixture
 # Native HTTP CGI under the real dashboard UID, with the isolated cache.
-sed -e "s|/tmp/cgdn1-dashboard'|$d/cache'|" -e "s|/etc/cgdn1-productivity|$d/private|g" http.uc > isolated_http.uc
+sed -e "s|/tmp/cgdn1-dashboard'|$d/cache'|" -e "s|/etc/cgdn1-productivity|$d/private|g" -e "s|/tmp/cgdn1-dashboard-control|$d/control|g" http.uc > isolated_http.uc
 chmod 644 isolated_http.uc
 cat > send-fixture.uc <<'UC'
 const ts=time()-4;
@@ -75,10 +90,19 @@ collector=$!
 pub
 test -s cache/productivity_sessions
 test -s cache/productivity_events
-export SERVER_ADDR=192.0.2.1 REMOTE_ADDR=192.0.2.2 SERVER_PORT=8089 HTTP_HOST=192.0.2.1:8089 REQUEST_METHOD=GET PATH_INFO=/api/v1/productivity/state
+export SERVER_ADDR=192.0.2.1 REMOTE_ADDR=192.0.2.2 SERVER_PORT=8089 HTTP_HOST=192.0.2.1:8089 HTTPS=on
 mkdir -m 755 http-bin
 cp "$d/sh" http-bin/sh
 chmod 755 http-bin/sh
+fixture_word=v060-synthetic-pass-123
+login_body=$(printf '{"username":"admin","password":"%s"}' "$fixture_word")
+# The pipe is created as the dashboard user: ucode cannot reopen a pipe that root owns.
+cookie=$(REQUEST_METHOD=POST PATH_INFO=/api/v1/auth/login HTTP_ORIGIN=https://192.0.2.1:8089 \
+    CONTENT_TYPE=application/json CONTENT_LENGTH=${#login_body} \
+    start-stop-daemon -S -c cgdn1-dashboard -x "$d/http-bin/sh" -- -c "printf '%s' '$login_body' | ucode '$d/isolated_http.uc'" |
+    sed -n 's/^Set-Cookie: cgdn1_session=\([0-9a-f]\{64\}\).*/cgdn1_session=\1/p')
+[ -n "$cookie" ] || { echo 'FAIL v060 login cookie missing'; exit 1; }
+export REQUEST_METHOD=GET PATH_INFO=/api/v1/productivity/state HTTP_COOKIE="$cookie"
 query() {
     printf '%s\n' "$1" > private/enabled
     start-stop-daemon -S -c cgdn1-dashboard -x "$d/http-bin/sh" -- -c "ucode '$d/isolated_http.uc'" > response

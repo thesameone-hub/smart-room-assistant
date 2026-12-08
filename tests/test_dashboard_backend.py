@@ -260,6 +260,43 @@ def test_notification_fixture_is_bounded_and_same_origin(samples):
             assert request("POST", route, headers, body)[0] == 200
             assert request("POST", route, headers, body)[0] == 429
             assert request("POST", "/api/v1/control/ota", headers, body)[0] == 405
+            # Large rejected bodies on POST and unsupported methods must drain cleanly without ConnectionAbortedError.
+            assert request("PUT", "/api/v1/overview", {"Authorization": authorization, "Content-Type": "application/json"}, escaped_over)[0] == 405
+            assert request("PATCH", route, headers, escaped_over)[0] == 405
+        finally:
+            server.shutdown()
+            worker.join(timeout=3)
+
+
+def test_backend_basic_auth_rate_limits_repeated_failures_and_clears_on_success(samples):
+    overview, _, _ = samples
+    password = secrets.token_hex(16)
+    good = "Basic " + base64.b64encode(f"observer:{password}".encode()).decode()
+    bad = "Basic " + base64.b64encode(b"observer:wrong").decode()
+    handler = backend.handler_for(overview, "observer", password, fixture=False)
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
+        worker = Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+
+        def call(headers):
+            connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+            try:
+                connection.request("GET", "/api/v1/overview", headers=headers)
+                response = connection.getresponse()
+                return response.status, response.getheader("Retry-After"), response.read()
+            finally:
+                connection.close()
+
+        try:
+            # Missing Authorization header stays 401 without exhausting password failure attempts.
+            for _ in range(3):
+                assert call({})[0] == 401
+            for _ in range(5):
+                assert call({"Authorization": bad})[0] == 401
+            status, retry_after, _ = call({"Authorization": bad})
+            assert status == 429 and retry_after is not None and int(retry_after) >= 1
+            # Even valid Authorization stays locked out until the window clears.
+            assert call({"Authorization": good})[0] == 429
         finally:
             server.shutdown()
             worker.join(timeout=3)

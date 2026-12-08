@@ -282,7 +282,13 @@ function process_sample(state, mounted, disk_ok, probe, cap, cap_ts, now, warn_p
     return { status: status_msg, events, notifications };
 }
 
+let broker = null;
+let broker_port = 1883;
+let outbound_topics = {};
+
 function mqtt_publish(topic, payload, retain, expiry) {
+    if (!broker)
+        return false;
     topic = outbound_topics[topic] ?? topic;
     if (type(topic) != 'string' || !match(topic, /^[A-Za-z0-9_-]+(\/[A-Za-z0-9_-]+){1,6}$/) || length(topic) > 128)
         return false;
@@ -314,9 +320,9 @@ const cfg_home = getenv('XDG_CONFIG_HOME') || '/etc/cgdn1-nas';
 const cfg = load_json(cfg_home + '/nas.json', 4096);
 if (type(cfg) != 'object' || cfg.enabled != true)
     exit(0);
-const broker = cfg.broker;
-const broker_port = cfg.broker_port;
-const outbound_topics = type(cfg.topics) == 'object' ? cfg.topics : {};
+broker = cfg.broker;
+broker_port = cfg.broker_port;
+outbound_topics = type(cfg.topics) == 'object' ? cfg.topics : {};
 if (type(broker) != 'string' || !match(broker, /^[A-Za-z0-9][A-Za-z0-9.-]{0,127}$/) ||
     type(broker_port) != 'int' || broker_port < 1 || broker_port > 65535)
     exit(2);

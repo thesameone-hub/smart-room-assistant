@@ -1200,6 +1200,38 @@ document.querySelector("#display-discard").addEventListener("click", () => { sta
 document.querySelector("#page-discard").addEventListener("click", () => { state.lastResultMsg.pages = ""; P.renderPageDraft(pageCtx()); });
 document.querySelector("#settings-discard").addEventListener("click", () => { state.lastResultMsg.settings = ""; renderSettingsForm(); });
 
+let redirectingToLogin = false;
+function returnToLogin() {
+  if (redirectingToLogin) return;
+  redirectingToLogin = true;
+  state.csrf = null;
+  if (typeof globalThis.location?.replace === "function") globalThis.location.replace("/");
+}
+if (typeof globalThis.fetch === "function") {
+  const rawFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = async (input, init) => {
+    const res = await rawFetch(input, init);
+    const u = typeof input === "string" ? input : input?.url || "";
+    if (res?.status === 401 && u.includes("/api/") && !u.endsWith("/api/v1/auth/login")) returnToLogin();
+    return res;
+  };
+}
+(async () => {
+  const btn = document.querySelector("#auth-logout");
+  if (!btn || typeof globalThis.fetch !== "function") return;
+  try {
+    const res = await fetch("/api/v1/auth/session", { cache: "no-store" });
+    if (res.ok && (await res.json())?.authenticated === true) {
+      btn.hidden = false;
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try { await fetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin" }); } catch {}
+        returnToLogin();
+      });
+    }
+  } catch {}
+})();
+
 P.bindPresetTransfer();
 P.renderPageDraft(pageCtx());
 renderDisplayView();

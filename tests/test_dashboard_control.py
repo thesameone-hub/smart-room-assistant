@@ -118,3 +118,30 @@ fn(ctl.parse_settings, code => process.exit(code), s => process.stdout.write(s))
         ],
         check=True,
     )
+
+
+def test_router_control_enforces_expected_https_origin():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is required")
+    script = r'''
+const [shim, schedUc, ctlUc] = process.argv.slice(1);
+const { load } = require(shim);
+const sched = load(schedUc);
+const ctl = load(ctlUc, {
+  display_text: sched.display_text,
+  getenv: k => ({ HTTP_ORIGIN: "http://192.0.2.1:8089", CONTENT_LENGTH: "20", CONTENT_TYPE: "application/json" }[k] ?? null),
+  readfile: p => p.endsWith("/enabled") ? "1\n" : "0123456789abcdef0123456789abcdef",
+});
+const [st] = ctl.control_response("POST", "/api/v1/control/set", "https://192.0.2.1:8089");
+if (st !== "403 Forbidden") throw new Error("expected 403 for http origin against https target, got " + st);
+'''
+    subprocess.run(
+        [
+            node, "-e", script,
+            str(ROOT / "tests/fixtures/ucode-shim.cjs"),
+            str(ROOT / "integrations/dashboard/router/productivity_schedule.uc"),
+            str(ROOT / "integrations/dashboard/router/control.uc"),
+        ],
+        check=True,
+    )

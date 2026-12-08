@@ -5,7 +5,7 @@
 * **Swipes (`swipe_left` / `swipe_right`)** are the only way to move between pages.
 * **Taps never navigate directly:**
   * **Left tap:** Dismiss current page (acknowledge its current underlying condition).
-  * **Centre tap:** Page-specific detail card (9 s auto-expiring; second centre tap closes it) on the six sensor pages, Air Assistant, Forecast, and Network; Pause / Resume / Reset on Productivity; no-op on all other pages.
+  * **Centre tap:** Page-specific detail card (`9 s` auto-expiring; second centre tap closes it) on the six sensor pages, Air Assistant, Forecast, and Network; Pause / Resume (or Reset on a completed Timer) on Productivity (no-op on Agenda); no-op on all other pages.
   * **Right tap:** Snooze current page for 5 minutes (on Air Assistant: 30-minute advice snooze only).
   * Legacy `Next` / `Previous` tap mappings remain accepted on the wire for API compatibility, but fall back to that slot's default (`Dismiss` / `Context` / `Snooze`) and never navigate.
 * The only visual page change caused by a tap is that a dismissed or snoozed page disappears from the navigable ring, so the next eligible page is shown.
@@ -13,14 +13,14 @@
 
 ## Dismissal and snooze visibility
 
-* **Dismiss** removes a page from automatic rotation, **manual swipe**, and attention visits until its underlying condition escalates or a new actionable event occurs, or until restored (web button, dashboard `restore_dismissed`, or reboot).
-* **Snooze** removes a page from automatic rotation, **manual swipe**, and attention visits for 5 minutes.
+* **Dismiss** removes a page from automatic rotation, **manual swipe**, and attention visits until its underlying condition escalates or a new actionable event occurs, or until restored (`Restore dismissed screens` web button, dashboard `restore_dismissed`, or reboot).
+* **Snooze** removes a page from automatic rotation, **manual swipe**, and attention visits for 5 minutes (or until `resurface_page` or reboot). Note that `restore_dismissed` clears dismissed (`acked_`) pages and leaves active 5-minute snooze timers alone.
 * **Exempt pages** (**Clock**, **Air Assistant**, **Forecast**) are never dismissed or snoozed; Left and Right taps never navigate away from them.
 * **Always-eligible invariant:** Navigation always keeps at least one eligible page (even if exempt pages were disabled in preferences); the last remaining navigable page cannot be dismissed/snoozed, and a deterministic fallback guarantees a valid destination without altering stored preferences.
 * **Dashboard inspection:** Dismissed and snoozed pages remain reachable only through dashboard management (**Show on device**, 30 s lease) without clearing their dismissed/snoozed state. Swiping away from a leased page cancels the lease immediately.
 * **RAM only:** Dismiss/snooze state uses zero NVS keys and clears on device reboot. Stored page-enable, order, home, and rotation preferences are never modified by dismiss, snooze, or restore.
 
-## Resurface rules (monotone baseline & 04:00 router-restart safety)
+## Resurface rules (monotone baseline & router-restart safety)
 
 A dismissed page returns only on a new actionable event, meaningful condition change, severity escalation, or explicit restore — **never** on repeated MQTT messages, timestamps, progress/speed, value noise, stale/unavailable data, or recovery/decrease alone. Recovery lowers (re-arms) the acknowledged baseline so a subsequent recurrence resurfaces the page.
 
@@ -37,7 +37,7 @@ A dismissed page returns only on a new actionable event, meaningful condition ch
 | Outlook | Yes | Newly entering `APPROACHING` (or new approaching metric). `INSUFFICIENT_DATA` freezes. | No-op |
 | Ventilation | Yes | Newly entering an actionable state (`FAVORABLE`/`OPPORTUNITY`, `CAUTION`, or conflict). `UNAVAILABLE` freezes. | No-op |
 | Action | Yes | New action ID, or current action newly entering `WORSENING` or `TARGET_REACHED`. | No-op |
-| Productivity | Yes (never cancels sessions/reminders) | New active reminder ID, new session started (`start_seq`), or timer/focus finishing. Pause/resume/cancel/expiry re-arms without resurfacing. | Pause / Resume / Reset (no-op on Agenda) |
+| Productivity | Yes (never cancels sessions/reminders) | New active reminder ID, new session started (`start_seq`), or timer/focus finishing. Pause/resume/cancel/expiry re-arms without resurfacing. | Pause / Resume / Reset completed Timer (no-op on Agenda) |
 | Info | Yes (unless last page) | New low condition (`nvs < 20`, re-arms `>= 24`; battery `<= 15 %` off USB, re-arms on USB or `>= 18 %`). | No-op |
 | Custom pages (18–19) | Yes | Derived from mapped widget sources (`c..h`, `i`, `j`, `k/l`, `m..o`, `r/s`, `t`, `u`, `v/w`, `y/z/0/1`); passive-only pages stay dismissed until restore or reboot. | No-op |
 

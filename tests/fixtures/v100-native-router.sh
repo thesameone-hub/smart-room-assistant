@@ -86,7 +86,9 @@ for m in backup/cgdn1-backup nas/cgdn1-nas network/cgdn1-net transmission/cgdn1-
     [ -f "scripts/$m.uc" ] || { echo "FAIL missing scripts/$m.uc"; exit 1; }
     out=$(ucode "scripts/$m.uc" --no-such-mode 2>&1 || true)
     case "$out" in *'Syntax error'*|*'Exports may only'*|*'Reference error'*) echo "FAIL $m does not start natively: $out"; exit 1 ;; esac
-    printf 'import * as m from "../%s.uc";\nprint("ok\\n");\n' "scripts/$m" > "work/lib_$(basename "$m").uc"
+    printf 'import * as m from "../scripts/%s.uc";\nprint("ok\\n");\n' "$m" > "work/lib_$(basename "$m").uc"
+    lib_out=$(ucode "work/lib_$(basename "$m").uc" --lib 2>&1 || true)
+    check "$lib_out" ok "native import check for scripts/$m.uc"
 done
 echo 'native start check passed for four scripts'
 # --- E. Calendar runner: CLI modes and shell syntax under the Router's own interpreters ----------------

@@ -22,10 +22,11 @@ pass "shell syntax"
 
 chmod 0755 "$work"
 cache=$work/cache restored=$work/restored etc=$work/etc app=$work/router bin=$work/bin
-mkdir "$app" "$cache" "$cache/history" "$restored" "$etc" "$bin" "$work/control" "$work/www" "$work/www/cgi-bin"
+mkdir "$app" "$cache" "$cache/history" "$restored" "$etc" "$bin" "$work/control" "$work/control/sessions" "$work/www" "$work/www/cgi-bin"
 for module in "$src"/*.uc; do
     sed -e "s#/tmp/cgdn1-dashboard-control#$work/control#g" -e "s#/tmp/cgdn1-history-restore#$restored#g" \
         -e "s#/tmp/cgdn1-dashboard#$cache#g" -e "s#/etc/cgdn1-history#$etc#g" \
+        -e "s#/etc/cgdn1-dashboard/auth.json#$work/auth.json#g" \
         -e "s#/etc/cgdn1-dashboard/history.json#$work/history.json#g" -e "s#/usr/share/cgdn1-dashboard#$work/app#g" \
         "$module" > "$app/${module##*/}"
 done
@@ -33,9 +34,9 @@ chmod -R a+rX "$app"
 feed_user=cgdn1-dashfeed web_user=cgdn1-dashboard
 chown $feed_user:$web_user "$cache" "$cache/history"
 chmod 2750 "$cache" "$cache/history"
-chown $web_user:$web_user "$etc" "$work/control"
+chown $web_user:$web_user "$etc" "$work/control" "$work/control/sessions"
 chmod 0755 "$etc"
-chmod 0700 "$work/control"
+chmod 0700 "$work/control" "$work/control/sessions"
 chgrp $web_user "$restored"
 chmod 2751 "$restored"
 
@@ -197,17 +198,33 @@ printf '1\n' > "$work/control/enabled"
 token=$(hexdump -vn16 -e '16/1 "%02x"' /dev/urandom)
 printf '%s' "$token" > "$work/control/csrf"
 chown $web_user:$web_user "$work/control/enabled" "$work/control/csrf"
+printf 'v080-synthetic-pass-123\n' | CGDN1_AUTH_USER=admin CGDN1_AUTH_FILE="$work/auth.json" \
+    CGDN1_SESSION_DIR="$work/control/sessions" CGDN1_AUTH_ITERATIONS=10000 ucode "$app/set_password.uc"
+chown root:$web_user "$work/auth.json"
+chmod 0640 "$work/auth.json"
 if netstat -lnt | grep -q ":$port "; then fail "test port busy"; fi
 start-stop-daemon -S -q -b -m -p "$work/uhttpd.pid" -c $web_user -x /usr/sbin/uhttpd -- \
     -f -c /dev/null -p "127.0.0.1:$port" -h "$work/www" -x /cgi-bin -y /=/cgi-bin/dashboard -S -D -R -n 4 -N 20 -t 4 -T 5
 sleep 1
 http_pid=$(cat "$work/uhttpd.pid")
 origin="http://127.0.0.1:$port"
-get() { uclient-fetch -q -T 8 -O - "$origin$1"; }
+fixture_word=v080-synthetic-pass-123
+login_body=$(printf '{"username":"admin","password":"%s"}' "$fixture_word")
+{ printf 'POST /api/v1/auth/login HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nOrigin: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+    "$port" "$origin" "${#login_body}" "$login_body"; sleep 1; } | nc 127.0.0.1 "$port" > "$work/login-raw"
+grep -q '^HTTP/1\.[01] 200' "$work/login-raw" || fail "login"
+cookie=$(sed -n 's/^Set-Cookie: cgdn1_session=\([0-9a-f]\{64\}\).*/cgdn1_session=\1/p' "$work/login-raw" | tr -d '\r')
+[ -n "$cookie" ] || fail "login cookie"
+get() {
+    printf 'GET %s HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nCookie: %s\r\nConnection: close\r\n\r\n' "$1" "$port" "$cookie" |
+        { cat; sleep 2; } | nc 127.0.0.1 "$port" > "$work/get-raw"
+    grep -q '^HTTP/1\.[01] 200' "$work/get-raw" || return 1
+    sed '1,/^\r$/d' "$work/get-raw"
+}
 # uclient-fetch posts with chunked encoding, which the guards reject; browsers send a length.
 post() {
-    printf 'POST %s HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nOrigin: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
-        "$1" "$port" "$3" "${#2}" "$2" | { cat; sleep 2; } | nc 127.0.0.1 "$port" > "$work/response"
+    printf 'POST %s HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nOrigin: %s\r\nCookie: %s\r\nContent-Type: application/json\r\nContent-Length: %s\r\nConnection: close\r\n\r\n%s' \
+        "$1" "$port" "$3" "$cookie" "${#2}" "$2" | { cat; sleep 2; } | nc 127.0.0.1 "$port" > "$work/response"
     sed '1,/^\r$/d' "$work/response"
     grep -q '^HTTP/1\.[01] 200' "$work/response"
 }
@@ -273,6 +290,19 @@ echo "query, live only:      $(ucode "$app/bench.uc" "$cache/history" "$restored
 cp "$cache"/history/day.*.json "$restored"/
 chmod 0644 "$restored"/day.*.json
 echo "query, live+restored:  $(ucode "$app/bench.uc" "$cache/history" "$restored")"
+# Signed-in GET. The request is held open on a FIFO so nc ends when the server closes,
+# which keeps the elapsed time meaningful.
+archive_get() {
+    fifo=$work/request.$1
+    rm -f "$fifo"; mkfifo "$fifo"
+    nc 127.0.0.1 "$port" < "$fifo" > "$2" &
+    client=$!
+    exec 3> "$fifo"
+    printf 'GET /api/v1/archive/%s HTTP/1.0\r\nHost: 127.0.0.1:%s\r\nCookie: %s\r\nConnection: close\r\n\r\n' "$1" "$port" "$cookie" >&3
+    wait "$client"; status=$?
+    exec 3>&-
+    return $status
+}
 # Every page must finish inside the 4 s script limit, including the worst case of two copies
 # that differ and therefore must be merged.
 for variant in identical differing; do
@@ -281,16 +311,19 @@ for variant in identical differing; do
     fi
     page=0 total=0
     while [ $page -lt 6 ]; do
-        /usr/bin/time -f '%e' -o "$work/elapsed" uclient-fetch -q -T 10 -O "$work/archive.json" "$origin/api/v1/archive/$page" ||
-            fail "page $page ($variant) exceeded the HTTP limit"
+        started=$(cut -d' ' -f1 /proc/uptime)
+        archive_get "$page" "$work/archive.raw" || fail "page $page ($variant) exceeded the HTTP limit"
+        elapsed=$(awk -v a="$started" -v b="$(cut -d' ' -f1 /proc/uptime)" 'BEGIN { printf "%.2f", b - a }')
+        grep -q '^HTTP/1\.[01] 200' "$work/archive.raw" || fail "page $page ($variant) status"
+        sed '1,/^\r$/d' "$work/archive.raw" > "$work/archive.json"
         [ -n "$(jsonfilter -i "$work/archive.json" -e '@.rows[700][0]')" ] || fail "page $page truncated"
-        echo "http page $page ($variant): $(cat "$work/elapsed")s, $(wc -c < "$work/archive.json") bytes"
+        echo "http page $page ($variant): ${elapsed}s, $(wc -c < "$work/archive.json") bytes"
         page=$((page + 1))
     done
 done
 pids=
 for i in 0 1 2 3; do
-    uclient-fetch -q -T 10 -O "$work/parallel.$i" "$origin/api/v1/archive/$i" &
+    { archive_get "$i" "$work/parallel.$i" && grep -q '^HTTP/1\.[01] 200' "$work/parallel.$i"; } &
     pids="$pids $!"
 done
 ok=0

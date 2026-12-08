@@ -99,7 +99,7 @@ cycle() {
     local rc=0
     publish_feed weather "https://api.open-meteo.com/v1/forecast?$query&temperature_unit=celsius&current=temperature_2m,relative_humidity_2m,weather_code" ||
         { printf '%s\n' 'Weather fetch or publish incomplete' >&2; rc=1; }
-    publish_feed aqi "https://air-quality-api.open-meteo.com/v1/air-quality?$query&forecast_days=2&current=pm2_5,pm10,us_aqi&hourly=pm2_5,pm10,us_aqi" ||
+    publish_feed aqi "https://air-quality-api.open-meteo.com/v1/air-quality?$query&domains=cams_global&forecast_days=2&current=pm2_5,pm10,us_aqi&hourly=pm2_5,pm10,us_aqi" ||
         { printf '%s\n' 'AQI fetch or publish incomplete' >&2; rc=1; }
     if [ "$forecast_enabled" = 1 ]; then
         publish_forecast ||

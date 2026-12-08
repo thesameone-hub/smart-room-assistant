@@ -18,12 +18,10 @@ driver is untouched. The `ui_prefs` blob is unchanged, so no NVS format or key-b
 
 ## How the range is decided
 
-1. `page_shift_slack()` returns 6 only for the Clock page in Minimal style with bitmap fonts (Inter,
-   Atkinson, Plex Mono). Legacy TTF fonts and every other page return 2.
-2. The engine uses `min(adaptive ceiling, slack)` unless the page is sliding, then 2.
-3. The renderer applies the wide shift only when `clock_minimal_centered()` is true for that frame (no
-   date, weather, indoor T/RH, visible battery or bottom row). Otherwise, and for every other drawing
-   (page dots, notifications, banners), `baseline_shift()` scales it proportionally into ±2.
+1. `page_shift_slack()` (`components/cgdn1_display/shift_slack.h`) returns `6` for the Clock page in Minimal style with bitmap fonts (`Inter`, `Atkinson Hyperlegible Next`, `IBM Plex Mono`), `4` for enhanced Activity (`PRODUCTIVITY_PAGE`, non-Agenda, `>= 5 min` panel-on dwell with bitmap sensor and body fonts), `6` for simplified Activity and simplified Notification cards (`>= 30 min` panel-on dwell with bitmap fonts), and `2` (`BASELINE_SHIFT_SLACK_PX`) for legacy TTF fonts, normal notification cards, and every other page.
+2. `OledProtectionEngine` (`components/cgdn1_display/oled_protection.h`) sets `shift_adaptive_max_px = 6` only when pixel shift is enabled and `shift_distance_px >= 2` (`cgdn1_prod.yaml`); `1 px` and `Off` stay strictly at `±1 px` and `0 px`. Wide shift is suppressed while a page is sliding (`page_animating`).
+3. The renderer applies the wide shift (`wide_x`, `wide_y`) only when the measured sparse layout holds on that frame (`clock_minimal_centered()`, non-Agenda Activity in `ENHANCED`/`REDUCED`/`SIMPLIFIED`, or `SIMPLIFIED` notification card). Every other drawing (page dots, standard pages, normal notifications, banners) receives `baseline_shift()` scaled proportionally into `±2 px`.
+4. Shift timing defaults to `20 s` in `Balanced` and `Always-on` presets (`15 s` in `Maximum Protection`), configurable `10–60 s` or `120 s` via the `OLED shift interval` slider (`oled_shift_sec`), and shortens to `min(cfg, 15 s)` in `ENHANCED` (`>= 5 min`) and `min(cfg, 12 s)` in `REDUCED`/`SIMPLIFIED` (`>= 15 min`).
 
 ## Evidence (host renderer, `tests/test_oled_adaptive.py`, `tools/oled_exposure.py`)
 
@@ -109,4 +107,4 @@ width).
 
 ## Resource effect
 
-See `releases/` candidate notes for the measured image, IRAM and DRAM comparison against V0.9.0.
+See [Testing](TESTING.md) for the offline image, IRAM, DRAM, and NVS release gates (`tests/test_esphome_image.py`, `tests/test_oled_adaptive.py`, `tests/test_oled_long_static.py`).

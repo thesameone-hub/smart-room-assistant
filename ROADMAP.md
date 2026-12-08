@@ -5,8 +5,8 @@
 | Milestone | Status | Focus | Exit requirement |
 | --- | --- | --- | --- |
 | **V0.4.0** | Published preview | Standalone, MQTT dashboard, Open-Meteo feeds, experimental infra | Superseded by `v1.0.0-rc3` |
-| **V0.5.0–V0.9.x** | Merged in `rc3` | Trends, ventilation/action tracker, 4-bpp bitmap fonts, productivity, history archive, custom layouts/rules, 8-destination UI, battery/offline fixes | Host and fixture tests in place; physical acceptance ongoing |
-| **V1.0.0-rc3** | Current candidate | Public release prep, attribution, privacy sanitization, offline/battery fixes, failure acks | Clean build/test/doc gates plus hardware verification of public build |
+| **V0.5.0–V0.9.x** | Merged in `rc3` | Trends, ventilation/action tracker, 4-bpp bitmap fonts, productivity, history archive, custom layouts/rules, 8-destination UI | Host and fixture tests in place; physical acceptance ongoing |
+| **V1.0.0-rc3** | Current candidate | Public release prep, attribution, privacy sanitization, dashboard auth restoration, failure acks | Clean build/test/doc gates plus hardware verification of public build |
 | **V1.0** | Stable target | Documented, physically verified local-first room assistant | The [stable release criteria](#v10-stable-release-criteria) are met |
 
 ## Open validation items before V1.0

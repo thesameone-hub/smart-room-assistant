@@ -16,7 +16,16 @@ Read Router preset retrieves the library revision and shows the saved values. Lo
 
 ## Storage and recovery
 
-The ESP32 keeps the active dwell values in RAM. They survive broker and Router interruptions while the device stays powered. Device reboot restores inherited dwell and unpinned defaults. The Router keeps at most 33 records in the existing private dashboard-owned productivity directory, in a separate 4096-byte file. Saving checks the library revision under a file lock, validates the complete old library and writes a mode-0600 replacement before rename. An unsupported or damaged library blocks writes. Reboot preserves saved presets. The operator explicitly loads and applies a saved preset after device restart.
+### What survives reboot on the device (NVS, `<= 24` keys)
+
+1. **`PagePreferences` (`ui_prefs`, 1 NVS key `esphome/1401317478`, up to 85-byte `V8` record):** Built-in page order (`0–17`), visibility and rotation masks, default home page, auto-return-to-home minutes, auto-rotate and global rotation interval, Clock format/style/fields/bottom row/battery icon, pixel-shift interval and dim ratio, dim/sleep minute overrides, conditional sensor flags/layouts/targets, smart rotation and attention visits, infrastructure/intelligence visibility modes, regional links, prediction/ventilation/notification flags, Productivity visibility mode, and OLED appearance (`profile`, fonts, text size, weight/style, indicator mode, icon style, shift on/off and 1/2 px distance, render mode, and 18 per-page overrides). Batched every `5` minutes and flushed on ESPHome `on_shutdown`.
+2. **23 ESPHome restored entity keys:** `tc_saved`, `tc_heat_saved` (2 `tcomp` globals); `tc_temp_offset`, `tc_rh_offset`, `display_level`, `led_auto_brightness`, `battery_auto_off_min`, `notify_default_ttl`, `advisor_pm25_elevated`, `advisor_co2_high` (8 numbers); `hc_model`, `led_pm_standard`, `led_mode`, `oled_protect_mode` (4 selects); `night_start`, `night_end` (2 time inputs); `night_switch`, `notify_enabled`, `notify_advisories`, `notify_wake`, `notify_quiet_night`, `notify_led_pulse` (6 switches); `manual_led` (1 light).
+
+### What is RAM-only on the device (clears on reboot)
+
+The ESP32 keeps active `custom` objects (per-page dwell and pinning, Clock summary footer and `show_time`, custom widget pages `IDs 18–19`, touch tap mappings, LED behaviour/effects, 10-slot LED palette, 8 room profiles, and 8 automation rules), active timers/stopwatch/focus/agenda, dismissed/snoozed page masks, notification queue, and 6-hour sparklines in RAM. They survive broker and Router interruptions while the device stays powered, and clear on device reboot.
+
+On the Router, `integrations/dashboard/router/custom_library.uc` keeps at most `51` records in `/etc/cgdn1-productivity/customization.json` (`12,288`-byte limit). Saving checks the library revision under a file lock, validates the complete old library and writes a mode-`0600` replacement before rename. An unsupported or damaged library blocks writes. Reboot preserves saved presets. Automatic boot restoration (`restore.uc` / `restore.sh`) is disabled by default (`cgdn1-dashboard.init`) and not production verified; load and apply saved presets manually after device restart.
 
 ## Connected contract
 
@@ -24,7 +33,7 @@ The online status advertises `custom_schema: 1`. The normal correlated, expiring
 
 ### Transfer page presets
 
-In Advanced Page Manager, expand **Transfer page presets** to export the saved Router library. A bundle carries `config_schema_version` 1 and up to 20 dwell objects, one Clock summary two layouts and ten LED colours. Paste a bundle and choose **Preview changes to drafts**. Each checkbox shows the current draft and imported values for one page. **Stage selected changes** updates the checked drafts together. Use the individual page drawers to review, apply to the device or save on the Router. The importer accepts up to 4096 UTF-8 bytes and rejects unsupported fields, duplicate IDs and unknown versions before staging.
+In Advanced Page Manager, expand **Transfer page presets** to export the saved Router library. A bundle carries `config_schema_version` 1 (dwell objects, Clock summary, custom layouts, LED palette/behaviour, touch mappings, room profiles, and automation rules, up to 51 objects). Paste a bundle and choose **Preview changes to drafts**. Each checkbox shows the current draft and imported values for one page. **Stage selected changes** updates the checked drafts together. Use the individual page drawers to review, apply to the device or save on the Router. The importer accepts up to 12288 UTF-8 bytes and rejects unsupported fields, duplicate IDs and unknown versions before staging.
 
 ### Clock summary
 
@@ -45,7 +54,7 @@ A portable layout has seven typed fields in addition to schema, kind and key. Fo
 {"schema":1,"kind":"layout","key":18,"name":"Desk","layout":4,"widgets":"fghd","before":8,"visible":true,"rotate":true,"home":false}
 ```
 
-Layout indices 0 to 5 select single, stacked rows, columns, three rows, grid and hero with details. Widget codes a through x follow the dropdown order from Time through Device. The firmware retains two fixed-size records of at most 32 bytes each. MQTT read/set and native API configure_widget_page share validation and RAM ownership. Device reboot clears the runtime pages. Loading a private Router preset and applying it restores a chosen page.
+Layout indices 0 to 5 select single, stacked rows, columns, three rows, grid and hero with details. Widget codes `a` through `z` plus `0` and `1` (`28` sources) select Time through Device, 6-hour CO2/PM2.5 sparklines (`y`, `z`), and 6-hour average/range (`0`, `1`). The firmware retains two fixed-size records of at most 32 bytes each. MQTT read/set and native API `configure_widget_page` share validation and RAM ownership. Device reboot clears the runtime pages. Loading a private Router preset and applying it restores a chosen page.
 
 ### LED palette
 
@@ -58,7 +67,7 @@ The stock regional bands determine good, moderate, poor and critical indications
 
 Eight stable slots (`rule` objects, keys 1-8, schema 1, `custom_types` 63) share the constrained engine in `components/cgdn1_advisor/automation.h`. A rule is plain data: metric (CO2, PM1.0, PM2.5, PM10, temperature, humidity, focus active, timer/reminder needs attention), at-or-above/below comparison, threshold, hysteresis, hold duration (0-3600 s), optional minute-of-day window (equal start/end = always; needs SNTP), cooldown (60-86400 s) and one allowlisted action: notification (template 0-7), LED flash (palette 0-9), OLED wake, or built-in page (0-17). No scripts, shell, network action, rule chaining or sensor feedback exist.
 
-Guards: inputs older than 180 s never count towards a duration; a tripped rule latches until the value crosses back by the hysteresis; one execution per episode; cooldown; four-entry queue; 12 executions per rolling hour across all rules. Evaluation runs every 5 s in `automation_tick` and actions use the existing notification queue, so quiet-night and wake policies still apply. Rules reset on reboot like other customisations; Router library presets (up to 42 objects) and JSON import/export keep them. Each outcome transition is stored in a 16-entry RAM ring (sequence, time, rule, outcome, action, parameter) and logged under `automation`; V0.8 history consumes these records.
+Guards: inputs older than 180 s never count towards a duration; a tripped rule latches until the value crosses back by the hysteresis; one execution per episode; cooldown; four-entry queue; 12 executions per rolling hour across all rules. Evaluation runs every 5 s in `automation_tick` and actions use the existing notification queue, so quiet-night and wake policies still apply. Rules reset on reboot like other customisations; Router library presets (up to 51 total objects in `customization.json`) and JSON import/export keep them. Each outcome transition is stored in a 16-entry RAM ring (sequence, time, rule, outcome, action, parameter) and logged under `automation`; V0.8 history consumes these records.
 
 The dashboard Automation rules drawer provides five editable templates, a dry run that evaluates a hypothetical reading without contacting the device, revision-checked apply, Router save and JSON transfer. Router and device validation reject out-of-range fields, unknown actions, and extra keys. Verified: host engine and MQTT parser tests, Node editor regression. Not yet verified: native Router fixture and physical behaviour.
 

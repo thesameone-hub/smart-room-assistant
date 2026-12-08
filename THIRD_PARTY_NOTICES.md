@@ -13,7 +13,7 @@ The OLED artwork in this repository uses original pixel-grid recipes for the 28 
 
 ## Build dependencies, fonts and data
 
-- **ESPHome 2026.10.2** uses MIT for Python and other portions and GPLv3 for its C/C++ runtime. See [ESPHome's license](https://github.com/esphome/esphome/blob/2026.10.2/LICENSE), the [dependency lock](requirements-lock.txt), and [license scope](docs/LICENSE_SCOPE.md).
+- **ESPHome 2026.10.2** uses MIT for Python and other portions and GPLv3 for ESPHome's C++ runtime (linked by C/C++ firmware sources `.c`, `.cpp`, `.h`, `.hpp`, `.tcc`, `.ino`; ESP-IDF itself is separately licensed under Apache-2.0). See [ESPHome's license](https://github.com/esphome/esphome/blob/2026.10.2/LICENSE), the [dependency lock](requirements-lock.txt), and [license scope](docs/LICENSE_SCOPE.md).
 - **Roboto Condensed 3.008**, copyright 2011 Google Inc., is bundled with its [Apache-2.0 license](assets/fonts/Apache-2.0.txt) and [font provenance](assets/fonts/provenance.json).
 - **Inter**, Copyright 2020 The Inter Project Authors, is bundled under [SIL Open Font License 1.1](assets/fonts/inter/OFL.txt) to generate `ui_font_data.h` and `oled-fonts.js` via `tools/cgdn1_font_gen.py`.
 - **Atkinson Hyperlegible Next**, Copyright 2020-2024 The Atkinson Hyperlegible Next Project Authors, is bundled under [SIL Open Font License 1.1](assets/fonts/atkinson/OFL.txt) for High Readability OLED font generation.

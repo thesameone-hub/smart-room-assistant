@@ -65,6 +65,8 @@ SERIES = {
 }
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/login.html": ("login.html", "text/html; charset=utf-8"),
+    "/login.js": ("login.js", "application/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/preview.js": ("preview.js", "application/javascript; charset=utf-8"),
     "/oled-fonts.js": ("oled-fonts.js", "application/javascript; charset=utf-8"),
@@ -584,6 +586,11 @@ def handler_for(overview, username, password, *, fixture=False):
     allowed = {route: ((ROOT / filename).read_bytes(), mime) for route, (filename, mime) in ASSETS.items()}
     csrf = secrets.token_urlsafe(32) if fixture else ""
     attempts = deque(maxlen=6)
+    auth_lock = Lock()
+    auth_failures = {}
+    auth_window = 300.0
+    auth_max_failures = 5
+    auth_max_ips = 64
 
     class Handler(BaseHTTPRequestHandler):
         timeout = 3
@@ -593,7 +600,7 @@ def handler_for(overview, username, password, *, fixture=False):
         def log_message(self, *_):
             pass
 
-        def respond(self, status, body=b"", mime="text/plain; charset=utf-8", *, head=False):
+        def respond(self, status, body=b"", mime="text/plain; charset=utf-8", *, head=False, retry_after=None):
             self.send_response(status)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(len(body)))
@@ -603,11 +610,29 @@ def handler_for(overview, username, password, *, fixture=False):
             self.send_header("Referrer-Policy", "no-referrer")
             if status == 401:
                 self.send_header("WWW-Authenticate", 'Basic realm="Smart Room Dashboard", charset="UTF-8"')
+            if status == 429 and retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             if status == 405:
                 self.send_header("Allow", "GET, HEAD")
             self.end_headers()
             if not head:
                 self.wfile.write(body)
+
+        def _drain_body(self, limit=8192):
+            declared = self.headers.get("Content-Length", "")
+            if not declared.isdigit() or self.headers.get("Transfer-Encoding"):
+                return b""
+            size = min(int(declared), limit)
+            if size <= 0:
+                return b""
+            # A short wait: a client may declare a length and send nothing.
+            self.connection.settimeout(0.5)
+            try:
+                return self.rfile.read(size)
+            except TimeoutError:
+                return b""
+            finally:
+                self.connection.settimeout(self.timeout)
 
         def authorized(self, head=False):
             port = self.server.server_port
@@ -616,11 +641,34 @@ def handler_for(overview, username, password, *, fixture=False):
                     or self.headers.get("Sec-Fetch-Site") == "cross-site"):
                 self.respond(403, head=head)
                 return False
-            auth = self.headers.get("Authorization", "").split(maxsplit=1)
+            peer = self.client_address[0] if self.client_address else "unknown"
+            now = time.monotonic()
+            with auth_lock:
+                recent = auth_failures.get(peer)
+                if recent is not None:
+                    while recent and now - recent[0] >= auth_window:
+                        recent.popleft()
+                    if not recent:
+                        del auth_failures[peer]
+                    elif len(recent) >= auth_max_failures:
+                        wait_s = max(1, int(math.ceil(auth_window - (now - recent[0]))))
+                        self.respond(429, head=head, retry_after=wait_s)
+                        return False
+            raw_auth = self.headers.get("Authorization", "")
+            auth = raw_auth.split(maxsplit=1)
             if (len(auth) != 2 or auth[0].lower() != "basic"
                     or not secrets.compare_digest(auth[1].encode("utf-8"), token)):
+                if raw_auth:
+                    with auth_lock:
+                        if peer not in auth_failures and len(auth_failures) >= auth_max_ips:
+                            oldest = min(auth_failures, key=lambda ip: auth_failures[ip][-1] if auth_failures[ip] else 0.0)
+                            del auth_failures[oldest]
+                        bucket = auth_failures.setdefault(peer, deque(maxlen=auth_max_failures))
+                        bucket.append(now)
                 self.respond(401, head=head)
                 return False
+            with auth_lock:
+                auth_failures.pop(peer, None)
             return True
 
         def read(self, head=False):
@@ -656,19 +704,9 @@ def handler_for(overview, username, password, *, fixture=False):
             self.read(head=True)
 
         def do_POST(self):
-            # Drain a small declared body before any rejection; closing with unread
-            # data makes some clients see an aborted connection instead of the status.
-            declared = self.headers.get("Content-Length", "")
-            payload = b""
-            if declared.isdigit() and int(declared) <= 512 and not self.headers.get("Transfer-Encoding"):
-                # A short wait: a client may declare a length and send nothing.
-                self.connection.settimeout(0.5)
-                try:
-                    payload = self.rfile.read(int(declared))
-                except TimeoutError:
-                    payload = b""
-                finally:
-                    self.connection.settimeout(self.timeout)
+            # Drain declared bodies up to 8 KiB before any rejection; closing with unread
+            # data makes Windows sockets send RST (ConnectionAbortedError) instead of returning the status.
+            payload = self._drain_body()
             if not fixture or self.path not in ("/api/v1/control/notification", "/api/v1/intel/action", "/api/v1/transmission/ack"):
                 self.respond(405)
                 return
@@ -747,6 +785,7 @@ def handler_for(overview, username, password, *, fixture=False):
             self.respond(200, json.dumps(result).encode(), "application/json; charset=utf-8")
 
         def unsupported(self):
+            self._drain_body()
             self.respond(405)
 
         do_PUT = do_PATCH = do_DELETE = do_OPTIONS = unsupported

@@ -1,3 +1,4 @@
+import { auth_login_response, auth_logout_response, auth_session_check, auth_session_response, read_auth_config } from './auth.uc';
 import { library_response } from './custom_library.uc';
 import { readfile, stat } from 'fs';
 import { control_response, action_response } from './control.uc';
@@ -15,15 +16,19 @@ const peer = getenv('REMOTE_ADDR') || '';
 const host = getenv('HTTP_HOST');
 const bind = getenv('SERVER_ADDR') || '';
 const expected_host = bind + ':' + getenv('SERVER_PORT');
+const loopback = bind == '127.0.0.1' && peer == '127.0.0.1';
+const secure = getenv('HTTPS') == 'on';
+const expected_origin = (secure ? 'https://' : 'http://') + expected_host;
 const origin = getenv('HTTP_ORIGIN');
 const referer = getenv('HTTP_REFERER');
 const prefix = match(bind, /^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.)[0-9]{1,3}$/);
 const ip = match(peer, /^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.)[0-9]{1,3}$/);
 
-function respond(code, mime, body) {
+function respond(code, mime, body, extra) {
     print('Status: ' + code + '\r\n');
     print('Content-Type: ' + mime + '\r\n');
     print('Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n');
+    if (extra) print(extra);
     print("Content-Security-Policy: default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'\r\n\r\n");
     if (method != 'HEAD')
         print(body);
@@ -73,6 +78,8 @@ function snapshot() {
 
 const assets = {
     '/': ['index.html', 'text/html; charset=utf-8'],
+    '/login.html': ['login.html', 'text/html; charset=utf-8'],
+    '/login.js': ['login.js', 'application/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/preview.js': ['preview.js', 'application/javascript; charset=utf-8'],
     '/oled-fonts.js': ['oled-fonts.js', 'application/javascript; charset=utf-8'],
@@ -138,67 +145,112 @@ function archive(page) {
     return out;
 }
 
-const archive_route = match(path, /^\/api\/v1\/archive\/([0-5])$/);
-const history_route = match(path, /^\/api\/v1\/history\/([a-z0-9_]+)$/);
-const productivity_enabled = () => readfile('/etc/cgdn1-productivity/enabled', 3) == '1\n' &&
-    stat('/etc/cgdn1-productivity/mqtt/mosquitto_pub')?.size > 0;
-if (!prefix || !ip || ip[1] != prefix[1] || host != expected_host
-    || (origin && origin != 'http://' + expected_host)
-    || (referer && index(referer, 'http://' + expected_host + '/') != 0)
-    || getenv('HTTP_SEC_FETCH_SITE') == 'cross-site') {
-    respond('403 Forbidden', 'text/plain', 'Forbidden');
-} else if ((path in ['/api/v1/control/session', '/api/v1/control/state', '/api/v1/control/set']
-    || match(path, /^\/api\/v1\/control\/notification\/[0-9a-f]{32}$/)) && !getenv('QUERY_STRING')) {
-    const [status, mime, body] = control_response(method, path, 'http://' + expected_host);
-    respond(status, mime, body);
-} else if (path == '/api/v1/customization' && !getenv('QUERY_STRING')) {
-    const [status, mime, body] = library_response(method, 'http://' + expected_host);
-    respond(status, mime, body);
-} else if (path == '/api/v1/intel/action' && !getenv('QUERY_STRING')) {
-    const [status, mime, body] = action_response(method, 'http://' + expected_host, cache);
-    respond(status, mime, body);
-} else if (path == '/api/v1/productivity/schedule' && !getenv('QUERY_STRING')) {
-    if (!productivity_enabled())
-        respond('503 Service Unavailable', 'application/json; charset=utf-8', '{"error":"scheduler unavailable"}');
-    else {
-        const [status, mime, body] = schedule_response(method, 'http://' + expected_host);
-        respond(status, mime, body);
-    }
-} else if ((path == '/api/v1/report-config' || path == '/api/v1/archive-delete') && !getenv('QUERY_STRING')) {
-    const [status, mime, body] = history_admin(method, path, 'http://' + expected_host, cache);
-    respond(status, mime, body);
-} else if ((path == '/api/v1/transmission/failures' || path == '/api/v1/transmission/ack') && !getenv('QUERY_STRING')) {
-    const [status, mime, body] = transmission_response(method, path, 'http://' + expected_host);
-    respond(status, mime, body);
-} else if (method != 'GET' && method != 'HEAD') {
-    respond('405 Method Not Allowed', 'text/plain', 'Read-only dashboard');
-} else if (path == '/api/v1/overview' && !getenv('QUERY_STRING')) {
-    respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', snapshot()));
-} else if (path == '/api/v1/productivity/state' && !getenv('QUERY_STRING')) {
-    const now = time();
-    const online = productivity_enabled() &&
-        load('connected') == true && load('status')?.value?.state == 'online';
-    const current = name => {
-        const item = online ? load(name) : null;
-        return type(item?.ts) == 'int' && item.ts <= now && now - item.ts < 45
-            ? { ...item.value, ts: item.ts } : null;
-    };
-    respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', {
-        ts: now, sessions: current('productivity_sessions'), events: current('productivity_events')
-    }));
-} else if (path == '/api/v1/intel' && !getenv('QUERY_STRING')) {
-    respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', build_intel_snapshot(cache, '/tmp/cgdn1-dashboard-control', snapshot())));
-} else if (archive_route && !getenv('QUERY_STRING')) {
-    respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', archive(int(archive_route[1]))));
-} else if (history_route && !getenv('QUERY_STRING') && (history_route[1] in series || history_route[1] == 'pm10')) {
-    respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', history(history_route[1])));
-} else if (path in assets) {
-    const [file, mime] = assets[path];
+function serve_asset(file, mime) {
     const body = readfile(root + '/' + file, 131072);
     if (body == null)
         respond('404 Not Found', 'text/plain', 'Not found');
     else
         respond('200 OK', mime, body);
+}
+
+const archive_route = match(path, /^\/api\/v1\/archive\/([0-5])$/);
+const history_route = match(path, /^\/api\/v1\/history\/([a-z0-9_]+)$/);
+const productivity_enabled = () => readfile('/etc/cgdn1-productivity/enabled', 3) == '1\n' &&
+    stat('/etc/cgdn1-productivity/mqtt/mosquitto_pub')?.size > 0;
+if (!(loopback || secure) || !prefix || !ip || ip[1] != prefix[1] || host != expected_host
+    || (origin && origin != expected_origin)
+    || (referer && index(referer, expected_origin + '/') != 0)
+    || getenv('HTTP_SEC_FETCH_SITE') == 'cross-site') {
+    respond('403 Forbidden', 'text/plain', 'Forbidden');
 } else {
-    respond('404 Not Found', 'text/plain', 'Not found');
+    const cred = read_auth_config();
+    if (!cred) {
+        respond('503 Service Unavailable', 'text/plain; charset=utf-8',
+            'Authentication is not configured. Run set_password.sh on the router to set a password.');
+    } else if (path == '/api/v1/auth/login') {
+        const res = auth_login_response({
+            method,
+            origin,
+            expected_origin,
+            query: getenv('QUERY_STRING'),
+            content_type: getenv('CONTENT_TYPE'),
+            content_length: getenv('CONTENT_LENGTH'),
+            transfer_encoding: getenv('HTTP_TRANSFER_ENCODING'),
+            peer,
+            secure
+        });
+        respond(res.status, res.mime, res.body, res.headers);
+    } else {
+        const session = auth_session_check(cred, getenv('HTTP_COOKIE'));
+        if (!session) {
+            if ((method == 'GET' || method == 'HEAD') && path == '/')
+                serve_asset('login.html', 'text/html; charset=utf-8');
+            else if ((method == 'GET' || method == 'HEAD') && (path == '/login.js' || path == '/style.css'))
+                serve_asset(assets[path][0], assets[path][1]);
+            else
+                respond('401 Unauthorized', 'application/json; charset=utf-8', '{"error":"unauthorized"}');
+        } else if (path == '/api/v1/auth/session') {
+            const res = auth_session_response({ method, query: getenv('QUERY_STRING'), session });
+            respond(res.status, res.mime, res.body, res.headers);
+        } else if (path == '/api/v1/auth/logout') {
+            const res = auth_logout_response({
+                method,
+                origin,
+                expected_origin,
+                query: getenv('QUERY_STRING'),
+                session,
+                secure
+            });
+            respond(res.status, res.mime, res.body, res.headers);
+        } else if ((path in ['/api/v1/control/session', '/api/v1/control/state', '/api/v1/control/set']
+            || match(path, /^\/api\/v1\/control\/notification\/[0-9a-f]{32}$/)) && !getenv('QUERY_STRING')) {
+            const [status, mime, body] = control_response(method, path, expected_origin);
+            respond(status, mime, body);
+        } else if (path == '/api/v1/customization' && !getenv('QUERY_STRING')) {
+            const [status, mime, body] = library_response(method, expected_origin);
+            respond(status, mime, body);
+        } else if (path == '/api/v1/intel/action' && !getenv('QUERY_STRING')) {
+            const [status, mime, body] = action_response(method, expected_origin, cache);
+            respond(status, mime, body);
+        } else if (path == '/api/v1/productivity/schedule' && !getenv('QUERY_STRING')) {
+            if (!productivity_enabled())
+                respond('503 Service Unavailable', 'application/json; charset=utf-8', '{"error":"scheduler unavailable"}');
+            else {
+                const [status, mime, body] = schedule_response(method, expected_origin);
+                respond(status, mime, body);
+            }
+        } else if ((path == '/api/v1/report-config' || path == '/api/v1/archive-delete') && !getenv('QUERY_STRING')) {
+            const [status, mime, body] = history_admin(method, path, expected_origin, cache);
+            respond(status, mime, body);
+        } else if ((path == '/api/v1/transmission/failures' || path == '/api/v1/transmission/ack') && !getenv('QUERY_STRING')) {
+            const [status, mime, body] = transmission_response(method, path, expected_origin);
+            respond(status, mime, body);
+        } else if (method != 'GET' && method != 'HEAD') {
+            respond('405 Method Not Allowed', 'text/plain', 'Read-only dashboard');
+        } else if (path == '/api/v1/overview' && !getenv('QUERY_STRING')) {
+            respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', snapshot()));
+        } else if (path == '/api/v1/productivity/state' && !getenv('QUERY_STRING')) {
+            const now = time();
+            const online = productivity_enabled() &&
+                load('connected') == true && load('status')?.value?.state == 'online';
+            const current = name => {
+                const item = online ? load(name) : null;
+                return type(item?.ts) == 'int' && item.ts <= now && now - item.ts < 45
+                    ? { ...item.value, ts: item.ts } : null;
+            };
+            respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', {
+                ts: now, sessions: current('productivity_sessions'), events: current('productivity_events')
+            }));
+        } else if (path == '/api/v1/intel' && !getenv('QUERY_STRING')) {
+            respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', build_intel_snapshot(cache, '/tmp/cgdn1-dashboard-control', snapshot())));
+        } else if (archive_route && !getenv('QUERY_STRING')) {
+            respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', archive(int(archive_route[1]))));
+        } else if (history_route && !getenv('QUERY_STRING') && (history_route[1] in series || history_route[1] == 'pm10')) {
+            respond('200 OK', 'application/json; charset=utf-8', sprintf('%J', history(history_route[1])));
+        } else if (path in assets) {
+            serve_asset(assets[path][0], assets[path][1]);
+        } else {
+            respond('404 Not Found', 'text/plain', 'Not found');
+        }
+    }
 }

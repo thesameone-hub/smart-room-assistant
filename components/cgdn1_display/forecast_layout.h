@@ -17,7 +17,7 @@ struct ForecastRow {
 template<typename Measure, typename Print, typename Plot>
 void draw_forecast(const std::array<ForecastRow, 4> &rows, float current, int current_wmo,
                    bool night, bool daily, int high, int low, Measure measure, Print print, Plot plot,
-                   const char *heading = "FORECAST") {
+                   const char *heading = "FORECAST", const char *credit = "Open-Meteo.com") {
   const bool live = std::isfinite(current) && current >= -40 && current <= 60;
   char tag[18] = "";
   if (!rows[0].time[0]) {
@@ -53,7 +53,7 @@ void draw_forecast(const std::array<ForecastRow, 4> &rows, float current, int cu
   }
   for (size_t i = 0; i < rows.size() && rows[i].time[0]; ++i) {
     const auto &row = rows[i];
-    const int y = *summary ? 49 + 17 * i : 36 + 20 * i;
+    const int y = *summary ? 45 + 15 * i : 36 + 17 * i;
     print(6, y, false, row.time);
     draw_ui_icon(weather_icon_for_wmo(row.wmo, row.night), 58, y + 1, plot);
     char value[10];
@@ -64,6 +64,10 @@ void draw_forecast(const std::array<ForecastRow, 4> &rows, float current, int cu
       print(154 - measure(value), y, false, value);
     }
   }
+  // Provider credit (CC BY 4.0), shown with the data it describes. It ends above the
+  // page-indicator row (y 121-123).
+  if (credit != nullptr)
+    print(80, 105, true, credit);
 }
 
 }  // namespace esphome::cgdn1_display

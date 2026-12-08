@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+DISPLAY = ROOT / "components/cgdn1_display"
 sys.path.insert(0, str(ROOT / "tools"))
 from gen_sensor_assets import HEADER, RECIPE, generate, pack
 
@@ -126,3 +128,24 @@ int main() {
     executable = tmp_path / ("panel.exe" if sys.platform == "win32" else "panel")
     subprocess.run([compiler, "-std=c++17", "-Wall", "-Werror", source, "-o", executable], check=True)
     subprocess.run([executable], check=True)
+
+
+def test_renderer_asset_ids_exist_in_generated_headers():
+    """Every OLED bitmap/icon identifier used by firmware renderers must exist in sensor_assets.h or ui_icons.h."""
+    defined = set(re.findall(
+        r"\b(?:ICON_[A-Z0-9_]+|UI_ICON_[A-Z0-9_]+|HUGE_DIGITS|LOADER_FRAMES)\b",
+        (DISPLAY / "sensor_assets.h").read_text(encoding="utf-8")
+        + "\n"
+        + (DISPLAY / "ui_icons.h").read_text(encoding="utf-8"),
+    ))
+    sources = [p for p in DISPLAY.iterdir() if p.suffix in (".h", ".cpp") and p.name != "sensor_assets.h"]
+    sources.extend(ROOT.glob("cgdn1*.yaml"))
+    enum_ids = {"ICON_STANDARD", "ICON_BOLD"}
+    referenced = set()
+    for src in sources:
+        referenced.update(re.findall(
+            r"\b(?:ICON_[A-Z0-9_]+|UI_ICON_[A-Z0-9_]+|HUGE_DIGITS|LOADER_FRAMES)\b",
+            src.read_text(encoding="utf-8"),
+        ))
+    missing = sorted((referenced - enum_ids) - defined)
+    assert not missing, f"missing OLED asset definitions: {missing}"

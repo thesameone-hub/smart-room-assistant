@@ -47,6 +47,8 @@ const builtins = {
   int: v => Math.trunc(Number(v)),
   hex: s => parseInt(String(s), 16),
   b64enc: s => Buffer.from(String(s), "utf8").toString("base64"),
+  hexenc: s => Buffer.from(String(s), "latin1").toString("hex"),
+  hexdec: s => Buffer.from(String(s), "hex").toString("latin1"),
   sha256: s => crypto.createHash("sha256").update(String(s), "utf8").digest("hex"),
   split: (s, sep) => String(s).split(sep),
   trim: s => String(s).trim(),
@@ -57,9 +59,23 @@ const builtins = {
   json: s => JSON.parse(s),
   sprintf: ucSprintf,
   open: (path, mode = "r") => {
+    if (path === "/dev/urandom" && String(mode).startsWith("r")) {
+      return {
+        read: n => crypto.randomBytes(Math.max(0, Number(n) || 0)).toString("latin1"),
+        write: () => 0,
+        close: () => true,
+        lock: () => true,
+      };
+    }
     try {
       const fd = fs.openSync(path, mode);
       return {
+        read: n => {
+          const cap = Math.max(0, Number(n) || 0);
+          const buf = Buffer.alloc(cap);
+          const got = fs.readSync(fd, buf, 0, cap, null);
+          return buf.subarray(0, got).toString("utf8");
+        },
         write: s => fs.writeSync(fd, String(s)),
         close: () => fs.closeSync(fd),
         lock: () => true,
@@ -123,7 +139,7 @@ const byteStrings = {
 };
 
 function load(path, extra = {}) {
-  let source = fs.readFileSync(path, "utf8").replace(/^import .*$/gm, "");
+  let source = fs.readFileSync(path, "utf8").replace(/^import\s+[\s\S]*?\s+from\s+['"][^'"]+['"];\r?\n?/gm, "");
   // Native ucode rejects xport in a file that is also run as a script, so the production scripts declare none;
   // every top-level function and constant is exposed here (and xport is still accepted in pure libraries).
   const exported = [...new Set([...source.matchAll(/^(?:export )?(?:const|function) (\w+)/gm)].map(m => m[1]))];

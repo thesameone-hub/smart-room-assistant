@@ -14,11 +14,11 @@ History lives on the Router. CGDN1 keeps two six-hour sparkline rings and a 16-r
 
 Rows hold sample count, minimum, maximum and sum for CO₂, PM1.0, PM2.5, PM10, temperature and humidity, with minutes over four fixed CO₂ and PM2.5 levels, the lowest free heap, and modeled outdoor temperature, humidity, PM2.5, PM10 and US AQI. Missing minutes stay missing. Modeled values are forecasts, not outdoor measurements.
 
-Events cover air status, predictions and scoring, finished device-side actions, rule outcomes (fired, rate limited, queue full), profile activations, focus phases, finished or cancelled timers and sessions, reminder and alarm state changes, infrastructure changes, and device connectivity and firmware. Each kind is limited to 64 per day; the excess is counted and shown as "Events dropped by daily limits".
+Events cover air status, predictions and scoring, finished device-side actions, rule outcomes (fired, rate limited, queue full), profile activations, focus phases, finished or cancelled timers and sessions, reminder and alarm state changes, infrastructure changes, and device connectivity and firmware. Each kind is limited to 64 per day; the excess is counted and shown as "Events dropped by daily limits". **Known `v1.0.0-rc3` defect:** device-side `rule` and `profile` records depend on `cgdn1/telemetry/history`, which in `packages/prod_mqtt.yaml` currently executes only inside the `daily_briefing_hour` check (`"Off"` by default). Unless a daily briefing is configured and fires, device `rule` and `profile` records do not reach the Router history archive (so History event logs, event CSV exports, and Activity rule/profile counts omit them), while half-hour sensor/outdoor charts (`rows`) and Router-observed events work normally.
 
 ## Automation and profile record contract
 
-The V0.8 firmware publishes `cgdn1/telemetry/history` every 60 s (QoS 0, not retained, at most 512 B):
+The firmware builds `cgdn1/telemetry/history` payloads (QoS 0, not retained, at most 512 B; **currently gated inside the `daily_briefing_hour` check in `packages/prod_mqtt.yaml`**, so skipped when `daily_briefing_hour` is `"Off"` or suppressed by notifications/quiet-night):
 
 `{"v":1,"ts":…,"boot":…,"next":…,"night":[start,end],"r":[[sequence,kind,a,b,c,age_s],…]}`
 

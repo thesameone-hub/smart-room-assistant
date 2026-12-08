@@ -59,6 +59,8 @@ int main() {
     assert all(label in cases[0] for label in ("23:30", "00:30", "100%", "H60°", "L-40°"))
     assert "Today" not in cases[1] and "H60°" not in cases[1]
     assert "FORECAST" in cases[0] and "FORECAST" in cases[1]
+    # Provider credit travels with forecast data and is absent while there is none.
+    assert "Open-Meteo.com" in cases[0] and "Open-Meteo.com" in cases[1] and "Open-Meteo.com" not in cases[2]
     assert "Forecast unavailable" in cases[2] and "WAIT" in cases[2]
     assert "SYSTEM INFO" in cases[3]
     assert "23:30" in cases[1] and "t|6|36|0|23:30" in cases[1]
@@ -80,6 +82,8 @@ int main() {
                         boxes.append(draw.textbbox(pos, rest[1], font=font, anchor=anchor))
                         draw.text(pos, rest[1], fill=1, font=font, anchor=anchor)
                 left, top, right, bottom = image.getbbox()
+                if index < 2:  # forecast content ends above the page-indicator row even when shifted down
+                    assert bottom <= 121
                 assert 2 <= left < right <= 158 and 2 <= top < bottom <= 126
                 for i, (x0, y0, x1, y1) in enumerate(boxes):
                     assert not any(x0 <= x < x1 and y0 <= y < y1 for x, y in pixels)

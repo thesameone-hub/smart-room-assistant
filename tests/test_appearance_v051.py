@@ -362,6 +362,22 @@ int main(int argc, char **argv) {
     }
   }
 
+  // Forecast rows and provider credit stay above the page-indicator dots (y 121-123),
+  // for every family and text size at the largest downward shift.
+  for (uint8_t fam : {uint8_t(FONT_INTER), uint8_t(FONT_ATKINSON), uint8_t(FONT_PLEX_MONO)}) {
+    for (int size = 0; size < 3; ++size) {
+      cv.sx = 0;
+      cv.sy = 2;
+      render_scene(cv, "forecast", fam, static_cast<decltype(TEXT_NORMAL)>(size), NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      for (int y = 121; y < 128; ++y)
+        for (int x = 0; x < 160; ++x)
+          if (cv.px[y][x]) {
+            std::fprintf(stderr, "forecast reaches indicator row: fam=%u size=%d y=%d\n", unsigned(fam), size, y);
+            return 3;
+          }
+    }
+  }
+
   // 2. Micro-copy regression assertions
   cv.sx = 0; cv.sy = 0;
   auto has_substr = [&](const std::string &needle) {

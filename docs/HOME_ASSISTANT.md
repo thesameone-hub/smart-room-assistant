@@ -2,7 +2,7 @@
 
 > Home Assistant is optional. The encrypted ESPHome API is part of both production profiles, but pairing with a Home Assistant instance has not been verified for this release candidate.
 
-Both firmware profiles — **Standalone** (`cgdn1_prod.yaml`) and **Connected** (`cgdn1_prod_mqtt.yaml`, which includes `cgdn1_prod.yaml`) — include ESPHome's encrypted native API (`api:`) out of the box. You can connect the monitor to Home Assistant over native API, use MQTT alongside or independently, or run without either (`reboot_timeout: 0s` prevents restarts when Home Assistant is offline).
+Both firmware profiles — **Standalone** (`cgdn1_prod.yaml`) and **Connected** (`cgdn1_prod_mqtt.yaml`, which includes `cgdn1_prod.yaml`) — include ESPHome's encrypted native API (`api:`), though live pairing with a Home Assistant instance has not been verified for this release candidate. You can configure the monitor to connect to Home Assistant over native API, use MQTT alongside or independently, or run without either (`reboot_timeout: 0s` prevents restarts when Home Assistant is offline).
 
 ## Prerequisites
 

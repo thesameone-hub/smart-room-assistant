@@ -597,12 +597,13 @@
     drawIcon(ctx, weatherIconForWmo(w?.wmo ?? 2, isNight), sx, 29, FG);
     drawText(ctx, sum, sx + 16, 29, "left", 11, 600, FG);
     rows.forEach((r, idx) => {
-      const y = 49 + idx * 17;
+      const y = 45 + idx * 15;
       drawText(ctx, r.time, 8, y, "left", 11, 500, FG);
       drawIcon(ctx, weatherIconForWmo(r.wmo, r.night), 60, y, FG);
       drawText(ctx, `${r.temp}°`, 107, y, "right", 11, 600, FG);
       if (r.rain != null) drawText(ctx, `${r.rain}%`, 151, y, "right", 11, 500, DIM);
     });
+    drawText(ctx, "Open-Meteo.com", W / 2, 105, "center", 11, 500, DIM);
     return isLive;
   }
 
