@@ -42,12 +42,13 @@ def start(tmp_path, present=CREDENTIALS, empty=()):
     base = tmp_path.as_posix()
     script = INIT.read_text(encoding="utf-8")
     for old, new in (
+        # First: on Linux the substituted base itself lives under /tmp/.
+        ("/tmp/", f"{base}/tmp/"),
         ("/etc/cgdn1-dashboard-control", f"{base}/control-config"),
         ("/etc/cgdn1-dashboard-state", f"{base}/state"),
         ("/etc/cgdn1-dashboard", f"{base}/etc"),
         ("/etc/cgdn1-productivity", f"{base}/productivity"),
         ("/etc/cgdn1-history", f"{base}/history-config"),
-        ("/tmp/", f"{base}/tmp/"),
     ):
         script = script.replace(old, new)
     harness = tmp_path / "harness.sh"
