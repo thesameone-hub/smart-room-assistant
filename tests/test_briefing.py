@@ -1,4 +1,6 @@
 """Host tests for pure daily morning and overnight briefings."""
+import os
+
 from test_v030 import ROOT, compile_cpp
 
 
@@ -87,3 +89,18 @@ int main() {
   assert(queue.active() && queue.current().text == m1.body());
 }
 ''', ROOT / "components/cgdn1_display", ROOT / "components/cgdn1_notify")
+
+
+def test_two_copies_of_the_header_compile_together(tmp_path):
+    """The MQTT firmware build includes briefing.h from two different directories."""
+    source = (ROOT / "components/cgdn1_display/briefing.h").read_text(encoding="utf-8")
+    for name, stamp in (("first", 1_000_000_000), ("second", 1_100_000_000)):
+        copy = tmp_path / name / "briefing.h"
+        copy.parent.mkdir()
+        copy.write_text(source, encoding="utf-8")
+        os.utime(copy, (stamp, stamp))
+    compile_cpp(tmp_path, r'''
+#include "first/briefing.h"
+#include "second/briefing.h"
+int main() { return cgdn1_briefing::MAX_LINES == 3 ? 0 : 1; }
+''', tmp_path)

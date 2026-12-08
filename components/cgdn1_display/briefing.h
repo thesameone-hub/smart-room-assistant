@@ -1,4 +1,7 @@
-#pragma once
+// Include guard, not #pragma once: the MQTT build holds two copies of this header
+// (esphome.includes and the cgdn1_display component).
+#ifndef CGDN1_BRIEFING_H
+#define CGDN1_BRIEFING_H
 
 #include <algorithm>
 #include <array>
@@ -278,3 +281,5 @@ struct NightAirTracker {
 };
 
 }  // namespace cgdn1_briefing
+
+#endif  // CGDN1_BRIEFING_H
