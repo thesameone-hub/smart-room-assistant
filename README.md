@@ -6,7 +6,7 @@
 
 ![Smart Room Assistant browser dashboard Home view showing indoor readings, modeled outdoor AQI, air outlook, and daily report](docs/screenshots/dashboard/home-now.png)
 
-*Browser dashboard Home view captured from the maintainer's sanitized live session (outdoor values modeled by Open-Meteo / CAMS).*
+*Browser dashboard Home view captured from the maintainer's sanitized live session. Weather data by [Open-Meteo.com](https://open-meteo.com/); modeled air quality from CAMS via Open-Meteo, CC BY 4.0.*
 
 ![Clock screen on the maintainer's private CGDN1 build](docs/screenshots/device/clock.jpg)
 
@@ -44,6 +44,8 @@ Device photos below were taken on the maintainer's private build; `display.png` 
 | Dashboard Insights (sanitized live capture) | Dashboard Display and OLED Preview (`192.0.2.50`) |
 | --- | --- |
 | ![Dashboard Insights view](docs/screenshots/dashboard/home-insights.png) | ![Dashboard Display and OLED preview](docs/screenshots/dashboard/display.png) |
+
+Outdoor values in these images: [Weather data by Open-Meteo.com](https://open-meteo.com/); air quality from CAMS via Open-Meteo, CC BY 4.0.
 
 ## Supported hardware
 

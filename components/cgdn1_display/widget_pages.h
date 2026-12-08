@@ -6,6 +6,7 @@
 #include <string_view>
 #include "text_layout.h"
 #include "history_spark.h"
+#include "provider_tag.h"
 
 namespace esphome::cgdn1_display {
 
@@ -65,22 +66,29 @@ inline WidgetCell widget_cell(WidgetLayout layout, int i) {
   }
 }
 
-inline const char *widget_provider_credit(const WidgetPage &page, bool has_p, bool has_q) {
-  if (page.layout == WidgetLayout::ThreeRows || (!has_p && !has_q)) return nullptr;
+inline const char *widget_provider_credit(bool has_p, bool has_q) {
+  if (!has_p && !has_q) return nullptr;
   return has_q ? "CAMS/Open-Meteo" : "Open-Meteo";
 }
 
 // Label and value lines use a compact body font of at most 14 pixels high.
-template<typename Measure, typename Print, typename Reading, typename Spark>
+template<typename Measure, typename Print, typename Reading, typename Spark, typename Plot>
 void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading reading, Spark spark,
-                  bool provider_is_mqtt = true) {
+                  Plot plot, bool provider_is_mqtt = true) {
   print(80, 6, fit_text_width(page.name.data(), 144, measure).c_str(), true);
   bool has_p = false, has_q = false;
   for (size_t i = 0; i < 4 && page.sources[i]; ++i) {
-    const auto cell = widget_cell(page.layout, i);
+    if (page.sources[i] != 'p' && page.sources[i] != 'q') continue;
+    if (std::string_view(reading(page.sources[i]).second) == "Unavailable") continue;
+    (page.sources[i] == 'p' ? has_p : has_q) = true;
+  }
+  const char *credit = provider_is_mqtt ? widget_provider_credit(has_p, has_q) : nullptr;
+  // Three rows fill the page: they move up 3 px to leave room for the small tag.
+  const bool small_tag = credit && page.layout == WidgetLayout::ThreeRows;
+  for (size_t i = 0; i < 4 && page.sources[i]; ++i) {
+    auto cell = widget_cell(page.layout, i);
+    if (small_tag) cell.y -= 3;
     const auto value = reading(page.sources[i]);
-    if (page.sources[i] == 'p' && std::string_view(value.second) != "Unavailable") has_p = true;
-    if (page.sources[i] == 'q' && std::string_view(value.second) != "Unavailable") has_q = true;
     const int x = cell.x + cell.width / 2, y = cell.y + (cell.height - 28) / 2;
     if (history_source(page.sources[i])) {
       const std::string heading = std::string(value.first) + " " + std::string(value.second);
@@ -91,15 +99,17 @@ void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading 
     print(x, y, fit_text_width(value.first, cell.width, measure).c_str(), false);
     print(x, y + 14, fit_text_width(value.second, cell.width, measure).c_str(), true);
   }
-  if (provider_is_mqtt) {
-    if (const char *credit = widget_provider_credit(page, has_p, has_q))
-      print(80, 108, fit_text_width(credit, 152, measure).c_str(), false);
+  if (small_tag) {
+    const char *tag = has_q ? TAG_CAMS_OPEN_METEO : TAG_OPEN_METEO;
+    draw_provider_tag(80 - provider_tag_width(tag) / 2, 112, tag, plot);
+  } else if (credit) {
+    print(80, 108, fit_text_width(credit, 152, measure).c_str(), false);
   }
 }
 
 template<typename Measure, typename Print, typename Reading>
 void draw_widgets(const WidgetPage &page, Measure measure, Print print, Reading reading) {
-  draw_widgets(page, measure, print, reading, [](char, WidgetCell) {});
+  draw_widgets(page, measure, print, reading, [](char, WidgetCell) {}, [](int, int) {});
 }
 
 }  // namespace esphome::cgdn1_display

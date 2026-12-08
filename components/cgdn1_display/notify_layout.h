@@ -30,6 +30,7 @@
 #ifdef CGDN1_HAS_NOTIFY_CARD
 
 #include "ui_layout.h"
+#include "provider_tag.h"
 
 namespace esphome::cgdn1_display {
 
@@ -66,6 +67,14 @@ inline void draw_notification_card(const cgdn1_notify::Message &m, float remaini
     return mw(s) <= w ? s : ellipsize(s, w, mw);
   };
   const Hints hn = hints(m);
+  // Keeps a line for the provider tag at the foot of the body area.
+  const auto source_tag = [&](int &bottom) {
+    if (!m.source) return;
+    bottom -= PROVIDER_TAG_HEIGHT;
+    draw_provider_tag(OLED_W / 2 - provider_tag_width(m.source) / 2, bottom, m.source,
+                      [&](int x, int y) { fill_rect(x, y, 1, 1, lum.label); });
+    bottom -= 1;
+  };
 
   if (simplified) {
     constexpr int inset = 12;  // [12, 148) -> 10 px slack beyond 2 px safe margin (fits +-6 px shift)
@@ -101,6 +110,7 @@ inline void draw_notification_card(const cgdn1_notify::Message &m, float remaini
         draw_text(OLED_W - inset, hint_y, 1, 2, fit(hn.right, slot, m_small).c_str(), hint_fg);
       bottom = hint_y - 4;
     }
+    source_tag(bottom);
 
     const int max_lines = std::min(3, std::max(1, (bottom - top) / std::max(1, fm.small_pitch)));
     const std::vector<std::string> lines = wrap(m.text, inner_w - 4, max_lines, m_small, nullptr);
@@ -137,6 +147,7 @@ inline void draw_notification_card(const cgdn1_notify::Message &m, float remaini
       draw_text(OLED_W - inset - 2, y, 1, 2, fit(hn.right, slot, m_small).c_str(), lum.label);
     bottom -= 2;
   }
+  source_tag(bottom);
 
   struct Tier {
     int slot;

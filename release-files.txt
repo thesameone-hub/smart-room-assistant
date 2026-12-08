@@ -69,6 +69,7 @@ components/cgdn1_display/page_manager.h
 components/cgdn1_display/page_preferences.h
 components/cgdn1_display/productivity.h
 components/cgdn1_display/productivity_page.h
+components/cgdn1_display/provider_tag.h
 components/cgdn1_display/room_profiles.h
 components/cgdn1_display/sensor_assets.h
 components/cgdn1_display/sensor_layout.h
@@ -166,6 +167,7 @@ docs/screenshots/device/forecast.jpg
 docs/screenshots/device/notification.jpg
 docs/screenshots/device/stopwatch.jpg
 docs/screenshots/device/ventilation.jpg
+docs/screenshots/oled-renders/provider-credits.png
 examples/dashboard.example.json
 examples/infrastructure.example.json
 examples/weather.example.json

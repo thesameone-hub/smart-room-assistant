@@ -52,6 +52,8 @@ CPP_HARNESS = r"""
 #include "cgdn1_display/intelligence_pages.h"
 #include "cgdn1_display/detail_view.h"
 #include "cgdn1_display/widget_pages.h"
+#include "cgdn1_display/notify_layout.h"
+#include "cgdn1_display/provider_tag.h"
 
 using namespace esphome::cgdn1_display;
 
@@ -83,6 +85,20 @@ struct Canvas {
         f.put(px[y][x] ? char(255) : char(0));
   }
 };
+
+static bool find_tag(const Canvas &cv, const char *text) {
+  const int w = provider_tag_width(text);
+  bool want[9][96]{};
+  draw_provider_tag(1, 1, text, [&](int x, int y) { want[y][x] = true; });
+  for (int oy = 0; oy + 9 <= 128; ++oy)
+    for (int ox = 0; ox + w + 2 <= 160; ++ox) {
+      bool same = true;
+      for (int y = 0; y < 9 && same; ++y)
+        for (int x = 0; x < w + 2 && same; ++x) same = (cv.px[oy + y][ox + x] != 0) == want[y][x];
+      if (same) return true;
+    }
+  return false;
+}
 
 static void test_schema_and_migration() {
   // 1. Default appearance stays IUx05 (70 B) when V5 features active
@@ -162,8 +178,10 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
   SmartSettings p{};
   p.clock_24h = fmt24 ? 1 : 0;
 
-  if (scene == "clock_weather" || scene == "clock_classic" || scene == "clock_minimal" || scene == "clock_air" || scene == "clock_norow_mqtt") {
-    if (scene == "clock_weather" || scene == "clock_norow_mqtt") set_style_defaults(p, WEATHER_CLOCK);
+  if (scene == "clock_weather" || scene == "clock_classic" || scene == "clock_minimal" || scene == "clock_air" || scene == "clock_norow_mqtt" ||
+      scene == "clock_default_mqtt" || scene == "clock_air_only_mqtt" || scene == "clock_default_ha") {
+    if (scene == "clock_weather" || scene == "clock_norow_mqtt" || scene.rfind("clock_default", 0) == 0 ||
+        scene == "clock_air_only_mqtt") set_style_defaults(p, WEATHER_CLOCK);
     else if (scene == "clock_classic") set_style_defaults(p, CLASSIC_CLOCK);
     else if (scene == "clock_minimal") set_style_defaults(p, MINIMAL_CLOCK);
     else set_style_defaults(p, AIR_CLOCK);
@@ -171,7 +189,9 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
     ClockReadings r{};
     r.date = {"Wed, 02 Dec", "02 Dec", "02/12"};
     r.synced = true;
-    r.weather_mqtt = (scene == "clock_norow_mqtt");
+    r.weather_mqtt = scene == "clock_norow_mqtt" || scene == "clock_default_mqtt";
+    r.air_mqtt = scene == "clock_default_mqtt" || scene == "clock_air_only_mqtt";
+    if (scene == "clock_default_mqtt" || scene == "clock_air_only_mqtt") r.ambient_severity = 4;
     r.usb = false;
     r.hour = 23;
     r.minute = 41;
@@ -232,8 +252,8 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
     auto m_info = make_measure(bm_info);
     auto print_info = [&](int x, int y, int align, int role, const char *txt) {
       cv.texts.emplace_back(txt ? txt : "");
-      const UiBitmapFont *f = role == 0 ? bm_head : (role == 2 ? bm_ind : bm_info);
-      draw_bitmap_text(*f, x, y, align, txt ? txt : "", plot, false);
+      (void) role;  // the firmware prints every detail-card role in the font it measures with
+      draw_bitmap_text(*bm_info, x, y, align, txt ? txt : "", plot, false);
     };
     auto hline = [&](int x, int y, int w) { for (int i = 0; i < w; ++i) plot(x + i, y); };
     auto rect = [&](int x, int y, int w, int h) {
@@ -276,7 +296,73 @@ static void render_scene(Canvas &cv, const std::string &scene, uint8_t family, u
                    if (c == 'q') return std::make_pair("Outdoor AQI", "112");
                    return std::make_pair("Time", "23:41");
                  },
-                 [](char, WidgetCell) {}, true);
+                 [](char, WidgetCell) {}, plot, true);
+  } else if (scene == "widget3_mqtt") {
+    const UiBitmapFont *bm_w = select_bitmap_font(rfam, ROLE_BODY, TEXT_COMPACT);
+    WidgetPage wp;
+    assert(widget_page("Outdoor", 3, "pqa", 8, true, true, false, wp));
+    draw_widgets(wp, make_measure(bm_w),
+                 [&](int x, int y, const char *txt, bool) { draw_bitmap_text(*bm_w, x, y, 2, txt, plot, false); },
+                 [](char c) {
+                   if (c == 'p') return std::make_pair("Outdoor temp", "28.0 C");
+                   if (c == 'q') return std::make_pair("Outdoor AQI", "112");
+                   return std::make_pair("Time", "23:41");
+                 },
+                 [](char, WidgetCell) {}, plot, true);
+  } else if (scene == "pm25_detail_mqtt" || scene == "pm25_detail_ha") {
+    const UiBitmapFont *bm_info = select_bitmap_font(rfam, ROLE_BODY, std::min<uint8_t>(text_size, TEXT_NORMAL));
+    std::array<uint16_t, HistorySpark::SLOTS> spark;
+    for (size_t i = 0; i < spark.size(); ++i) spark[i] = static_cast<uint16_t>(10 + (i % 7) * 6);
+    SensorDetailData sd{};
+    sd.page = PM25_PAGE; sd.trend = "Rising"; sd.d15 = 4; sd.outdoor_val = 68; sd.low = 0; sd.high = 35; sd.hyst = 5;
+    sd.outdoor_mqtt = scene == "pm25_detail_mqtt";
+    sd.spark = &spark; sd.spark_sum = {10, 22, 46};
+    draw_sensor_detail(sd, 0.75f, make_measure(bm_info),
+                       [&](int x, int y, int align, int, const char *txt) {
+                         cv.texts.emplace_back(txt);
+                         draw_bitmap_text(*bm_info, x, y, align, txt, plot, false);
+                       },
+                       [&](int x, int y, int w) { for (int i = 0; i < w; ++i) plot(x + i, y); },
+                       [&](int x, int y, int w, int h) {
+                         for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) plot(x + i, y + j);
+                       },
+                       plot);
+  } else if (scene == "assistant_snooze_mqtt") {
+    // Mirrors the coordinates of the Assistant page in cgdn1_prod.yaml.
+    const UiBitmapFont *bm_info = select_bitmap_font(rfam, ROLE_BODY, std::min<uint8_t>(text_size, TEXT_NORMAL));
+    const auto line = [&](int x, int y, int align, const char *txt) {
+      draw_bitmap_text(*bm_info, x, y, align, txt, plot, false);
+    };
+    line(4, 9, 0, "ASSISTANT");
+    line(156, 9, 1, "HIGH");
+    for (int x = 4; x < 156; ++x) plot(x, 24);
+    draw_ui_icon(UI_ICON_WIND, 2, 35, plot);
+    line(22, 35, 0, "CO2 vs outdoor PM");
+    line(80, 62, 2, "CO2 1240  Out PM 68");
+    line(80, 84, 2, "Brief air or filter");
+    line(80, 104, 2, "Tap centre: snooze");
+    draw_provider_tag(156 - provider_tag_width(TAG_CAMS_OPEN_METEO), 27, TAG_CAMS_OPEN_METEO, plot);
+  } else if (scene == "notice_mqtt" || scene == "notice_simplified_mqtt" || scene == "notice_user") {
+    const UiBitmapFont *bm_info = select_bitmap_font(rfam, ROLE_BODY, std::min<uint8_t>(text_size, TEXT_NORMAL));
+    cgdn1_notify::Message m;
+    m.title = "Outdoor PM is lower";
+    m.text = "Outdoor modeled PM2.5 is lower than indoors; check thermal comfort";
+    m.labels[cgdn1_notify::TAP_LEFT] = "Dismiss";
+    m.labels[cgdn1_notify::TAP_RIGHT] = "Snooze 30m";
+    if (scene != "notice_user") m.source = TAG_CAMS_OPEN_METEO;
+    const cgdn1_notify::Measure measure = make_measure(bm_info);
+    NotifyFontMetrics fm{};
+    fm.title_lh = fm.small_lh = bm_info->line_height;
+    fm.title_pitch = fm.body_pitch = fm.small_pitch = bm_info->line_height + 2;
+    const UiLuminance lum{};
+    draw_notification_card(m, 0.75f, lum, scene == "notice_simplified_mqtt", fm, measure, measure, measure,
+                           [&](int x, int y, int align, int, const char *txt, uint8_t) {
+                             draw_bitmap_text(*bm_info, x, y, align, txt, plot, false);
+                           },
+                           [&](int x, int y, int w, uint8_t) { for (int i = 0; i < w; ++i) plot(x + i, y); },
+                           [&](int x, int y, int w, int h, uint8_t) {
+                             for (int j = 0; j < h; ++j) for (int i = 0; i < w; ++i) plot(x + i, y + j);
+                           });
   } else if (scene == "assistant_vent_mqtt") {
     draw_std_header("ASSISTANT", "OK", m_body, print_align);
     draw_ui_icon(UI_ICON_CHECK_CIRCLE, 4, 36, plot);
@@ -430,6 +516,8 @@ int main(int argc, char **argv) {
   const std::vector<std::string> credit_scenes = {
       "clock_norow_mqtt", "forecast_detail", "advice_detail_mqtt",
       "temp_detail_mqtt", "assistant_vent_mqtt", "widget_mqtt",
+      "clock_default_mqtt", "clock_air_only_mqtt", "widget3_mqtt", "pm25_detail_mqtt",
+      "assistant_snooze_mqtt", "notice_mqtt", "ventilation_mqtt",
   };
   for (uint8_t fam : {uint8_t(FONT_INTER), uint8_t(FONT_ATKINSON), uint8_t(FONT_PLEX_MONO)}) {
     for (const auto &sc : credit_scenes) {
@@ -441,10 +529,14 @@ int main(int argc, char **argv) {
           assert(cv.oob == 0);
         }
       }
+      // The Clock's two-line particle row has always reached the dot row, with or without a credit.
+      // Notification cards draw no page dots; their countdown bar sits at the bottom.
+      if (sc == "clock_default_mqtt" || sc == "clock_air_only_mqtt" || sc == "notice_mqtt") continue;
       for (int size = 0; size < 3; ++size) {
         cv.sx = 0;
         cv.sy = 2;
-        const bool is_detail = (sc == "forecast_detail" || sc == "advice_detail_mqtt" || sc == "temp_detail_mqtt");
+        const bool is_detail = (sc == "forecast_detail" || sc == "advice_detail_mqtt" || sc == "temp_detail_mqtt" ||
+                                sc == "pm25_detail_mqtt");  // all have a bottom bar
         render_scene(cv, sc, fam, static_cast<decltype(TEXT_NORMAL)>(size), NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
         // Detail cards have an existing 2 px progress bar at y 118, which reaches y 121 when shifted.
         for (int y = is_detail ? 122 : 121; y < 128; ++y)
@@ -472,6 +564,51 @@ int main(int argc, char **argv) {
             return 3;
           }
     }
+  }
+
+  // Small provider tags: present and untouched for publisher data, absent otherwise.
+  for (uint8_t fam : {uint8_t(FONT_INTER), uint8_t(FONT_ATKINSON), uint8_t(FONT_PLEX_MONO)}) {
+    for (int size = 0; size < 3; ++size) {
+      const auto tagged = [&](const char *sc, const char *tag) {
+        cv.sx = cv.sy = 0;
+        render_scene(cv, sc, fam, static_cast<decltype(TEXT_NORMAL)>(size), NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+        const bool found = find_tag(cv, tag);
+        if (!found) std::fprintf(stderr, "tag missing or touched: sc=%s fam=%u size=%d\n", sc, unsigned(fam), size);
+        return found;
+      };
+      assert(tagged("clock_default_mqtt", TAG_OPEN_METEO));
+      assert(tagged("clock_air_only_mqtt", TAG_CAMS_OPEN_METEO));
+      assert(tagged("widget3_mqtt", TAG_CAMS_OPEN_METEO));
+      assert(tagged("assistant_snooze_mqtt", TAG_CAMS_OPEN_METEO));
+      assert(tagged("ventilation_mqtt", TAG_OPEN_METEO));
+      assert(tagged("notice_mqtt", TAG_CAMS_OPEN_METEO));
+      cv.sx = cv.sy = 6;  // simplified cards move up to 6 px
+      render_scene(cv, "notice_simplified_mqtt", fam, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      assert(cv.oob == 0 && find_tag(cv, TAG_CAMS_OPEN_METEO));
+    }
+    // The dot-row pixels of the Clock's particle row are identical with and without credits.
+    cv.sx = 0;
+    cv.sy = 2;
+    for (int size = 0; size < 3; ++size) {
+      const auto tier = static_cast<decltype(TEXT_NORMAL)>(size);
+      render_scene(cv, "clock_default_ha", fam, tier, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      uint8_t low[7][160];
+      std::memcpy(low, cv.px[121], sizeof(low));
+      render_scene(cv, "clock_default_mqtt", fam, tier, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      assert(std::memcmp(low, cv.px[121], sizeof(low)) == 0);
+    }
+    cv.sx = cv.sy = 0;
+    for (const char *sc : {"clock_default_ha", "clock_weather", "ventilation", "notice_user"}) {
+      render_scene(cv, sc, fam, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      assert(!find_tag(cv, TAG_OPEN_METEO) && !find_tag(cv, TAG_CAMS_OPEN_METEO));
+    }
+    const auto credited = [&](const char *sc) {
+      render_scene(cv, sc, fam, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_OFF, true);
+      for (const auto &text : cv.texts)
+        if (text == "CAMS/Open-Meteo") return true;
+      return false;
+    };
+    assert(credited("pm25_detail_mqtt") && !credited("pm25_detail_ha"));
   }
 
   // 2. Micro-copy regression assertions
@@ -504,6 +641,11 @@ int main(int argc, char **argv) {
 
   // 3. Export native 160x128 PBM frames for comparison sheet generation
   if (!out_dir.empty()) {
+    for (const auto &sc : credit_scenes) {
+      cv.sx = cv.sy = 0;
+      render_scene(cv, sc, FONT_INTER, TEXT_NORMAL, NUM_MEDIUM, NUM_FILLED, IND_AUTO, true);
+      cv.save_pbm(out_dir + "/credit_" + sc + ".pgm");
+    }
     cv.sx = 0; cv.sy = 0;
     const uint8_t fams[] = {FONT_LEGACY, FONT_INTER, FONT_ATKINSON, FONT_PLEX_MONO};
     const char *fnames[] = {"original", "inter", "atkinson", "plex"};

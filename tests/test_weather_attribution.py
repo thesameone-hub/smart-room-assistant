@@ -7,6 +7,8 @@ import re
 import shutil
 import subprocess
 
+from test_v030 import compile_cpp
+
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD = ROOT / "integrations" / "dashboard"
 
@@ -75,7 +77,8 @@ def test_dashboard_credits_mounted_and_valid():
         assert pair in views_js, f"missing credit entry {pair} in dashboard-views.js"
 
     # Dynamic widget designer preview also receives AQI/weather credit.
-    assert "addCredit(" in pages_js and "true)" in pages_js
+    assert "addCredit(credit, true)" in pages_js
+    assert "credit.hidden = !/[pq]/.test(fields().widgets);" in pages_js
 
     # Dedicated license/credits page remains present and linked.
     credits_html = (DASHBOARD / "weather-credits.html").read_text(encoding="utf-8")
@@ -90,6 +93,27 @@ def test_dashboard_credits_mounted_and_valid():
             text=True,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_advice_credit_follows_outdoor_use(tmp_path):
+    for name in ("cgdn1_advisor", "cgdn1_display"):
+        shutil.copytree(ROOT / "components" / name, tmp_path / "esphome/components" / name)
+    compile_cpp(tmp_path, r"""
+#include <cassert>
+#include "esphome/components/cgdn1_display/assistant_copy.h"
+using namespace cgdn1_advisor;
+using esphome::cgdn1_display::advice_uses_outdoor;
+int main() {
+  for (auto code : {AdviceCode::CO2_HIGH, AdviceCode::PM25_HIGH_OPEN_WINDOW,
+                    AdviceCode::CONFLICT_BOTH_PM, AdviceCode::VENT_OPPORTUNITY}) {
+    assert(advice_uses_outdoor(code, OutdoorAir::FAVORABLE));
+    assert(!advice_uses_outdoor(code, OutdoorAir::UNKNOWN));
+  }
+  for (auto code : {AdviceCode::ALL_GOOD, AdviceCode::TEMP_HIGH, AdviceCode::HUMI_LOW,
+                    AdviceCode::PRED_CO2_APPROACHING, AdviceCode::ACTION_IN_PROGRESS})
+    assert(!advice_uses_outdoor(code, OutdoorAir::HIGH_PM));
+}
+""", tmp_path)
 
 
 def test_oled_credits_are_mqtt_only_and_mirrored_in_preview():
@@ -108,10 +132,24 @@ def test_oled_credits_are_mqtt_only_and_mirrored_in_preview():
     assert re.search(r"#ifdef USE_MQTT[\s\S]{0,400}sd\.outdoor_mqtt\s*=\s*true;", prod)
     # Air Assistant detail uses separate adv_mqtt_air / adv_mqtt_weather flags inside USE_MQTT.
     assert "adv_mqtt_air" in prod and "adv_mqtt_weather" in prod
-    assert re.search(r'rec\.code\s*==\s*AdviceCode::VENT_OPPORTUNITY[\s\S]{0,300}#ifdef USE_MQTT[\s\S]{0,300}"CAMS/Open-Meteo"', prod)
+    # The Assistant page, its pop-ups and the PM2.5 card are credited only for publisher air data.
+    assert re.search(r"bool outdoor_credit = false;\s*#ifdef USE_MQTT\s*if \(advice_uses_outdoor", prod)
+    assert prod.count("m.source = esphome::cgdn1_display::TAG_CAMS_OPEN_METEO;") == 2
+    assert "sd.outdoor_val = a.pm25; sd.outdoor_mqtt = true;" in prod
+    assert not re.search(r"set_outdoor_\w+[\s\S]{0,600}outdoor_mqtt", prod)
+    mqtt = (ROOT / "packages" / "prod_mqtt.yaml").read_text(encoding="utf-8")
+    assert "if (in.forecast.fresh) message.source = esphome::cgdn1_display::TAG_OPEN_METEO;" in mqtt
 
     # Preview mirrors the OLED credits.
     preview_js = (DASHBOARD / "oled-preview.js").read_text(encoding="utf-8")
     assert 'footer = "Open-Meteo"' in preview_js
     assert '"CAMS/Open-Meteo"' in preview_js
     assert '"Open-Meteo.com"' in preview_js
+    # The preview carries the same small-tag glyphs as the firmware.
+    header = (ROOT / "components/cgdn1_display/provider_tag.h").read_text(encoding="utf-8")
+    firmware = {c: [int(v, 16) for v in rows.split(",")]
+                for c, rows in re.findall(r"\{'(.)', \{([^}]+)\}\}", header)}
+    table = preview_js[preview_js.index("const TAG_GLYPHS"):preview_js.index("const tagWidth")]
+    preview = {c: [int(v) for v in rows.split(",")]
+               for c, rows in re.findall(r'"?([A-Z/-])"?: \[([\d,]+)\]', table)}
+    assert len(firmware) == 11 and preview == firmware

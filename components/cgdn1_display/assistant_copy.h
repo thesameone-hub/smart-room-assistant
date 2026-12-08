@@ -46,6 +46,21 @@ inline AssistantCopy assistant_copy(cgdn1_advisor::AdviceCode code,
   return {"Air status", "Waiting for data", &UI_ICON_HOURGLASS};
 }
 
+/// True when the advice text or its numbers were chosen using outdoor PM2.5.
+inline bool advice_uses_outdoor(cgdn1_advisor::AdviceCode code, cgdn1_advisor::OutdoorAir outdoor) {
+  using cgdn1_advisor::AdviceCode;
+  switch (code) {
+    case AdviceCode::CO2_VERY_HIGH: case AdviceCode::CO2_HIGH: case AdviceCode::CO2_ELEVATED:
+    case AdviceCode::PM25_ALERT: case AdviceCode::PM25_HIGH_CLOSE_WINDOW:
+    case AdviceCode::PM25_HIGH_OPEN_WINDOW: case AdviceCode::PM25_HIGH_PURIFY:
+    case AdviceCode::PM25_ELEVATED: case AdviceCode::CONFLICT_CO2_OUTDOOR_PM:
+    case AdviceCode::CONFLICT_BOTH_PM: case AdviceCode::VENT_OPPORTUNITY:
+      return outdoor != cgdn1_advisor::OutdoorAir::UNKNOWN;
+    default:
+      return false;
+  }
+}
+
 /// Hint for the actual slider position that snoozes the advice (0 left, 1 centre, 2 right).
 /// Returns "" when no position snoozes, so nothing is advertised that the slider cannot do.
 inline const char *assistant_hint(bool snoozed, int snooze_position = 2) {

@@ -36,7 +36,7 @@ Normalize weather/AQI and forecast to existing contracts, retain timestamps/TTL/
 |---|---|
 | Browser dashboard | Clickable `Weather data by Open-Meteo.com` next to every block with outdoor data; CAMS named and linked where air quality appears |
 | Dedicated credits page (`/weather-credits.html`) | Full Open-Meteo, CAMS Global acknowledgement, CC BY 4.0 license, normalization note, and API terms |
-| OLED screens | Compact `Open-Meteo` / `CAMS` credits where they fit, for MQTT-sourced values only; see the per-screen table and gaps in [Credits](CREDITS.md) |
+| OLED screens | `Open-Meteo` / `CAMS` credits on screens showing publisher values, in text or a small tag; per-screen table in [Credits](CREDITS.md) |
 | Public docs & notices | Full Open-Meteo, CAMS Global, CC BY 4.0, coordinate-privacy, noncommercial API-term, and free-tier rate-limit disclosures |
 | Synthetic previews & fixtures | Explicitly labelled synthetic |
 

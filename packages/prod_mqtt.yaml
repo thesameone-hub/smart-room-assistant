@@ -901,6 +901,7 @@ interval:
           message.id = "brief:" + std::to_string(local_day);
           message.title = overnight ? "Overnight" : "Morning";
           message.text = brief.body();
+          if (in.forecast.fresh) message.source = esphome::cgdn1_display::TAG_OPEN_METEO;
           message.timeout_s = 15;
           message.has_expiry = true;
           message.expires_at_ms = now + 30000u;

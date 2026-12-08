@@ -72,6 +72,7 @@ struct Message {
   bool wake{true};                    // light a dark panel for it
   bool track_delivery{false};         // acknowledge actual first render and distinguish lease expiry
   bool persistent{false};             // stays active until acknowledged, cleared, or rebooted (RAM only)
+  const char *source{nullptr};        // static provider tag for cards built from publisher data
 
   bool question() const {
     for (const auto &l : this->labels)

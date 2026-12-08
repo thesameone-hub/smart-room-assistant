@@ -90,7 +90,7 @@ int main() {
         assert(x >= box.x && x < box.x + box.width && y >= box.y && y < box.y + box.height);
         line.insert(160 * y + x);
       });
-    });
+    }, [](int, int) {});
     assert(!line.empty());
     for (int px : line) assert(!text.count(px));  // sparklines never overlap their labels
     std::cout << layout << "\n";
@@ -141,6 +141,7 @@ int main() {
     for (int mqtt = 0; mqtt < 2; ++mqtt) {
       std::set<int> prior;
       std::string seen;
+      int tag_pixels = 0;
       auto print = [&](int x, int y, const char *s, bool) {
         seen += s; seen += '|';
         std::set<int> ink;
@@ -154,9 +155,14 @@ int main() {
       };
       draw_widgets(wp, measure, print, [](char c) {
         return std::make_pair(c == 'q' ? "Outdoor AQI" : "Outdoor temp", c == 'p' ? "22.1 C" : "48");
-      }, [](char, WidgetCell) {}, mqtt == 1);
-      const bool expect_credit = (mqtt == 1) && (layout != 3);
-      assert((seen.find("CAMS/Open-Meteo") != std::string::npos) == expect_credit);
+      }, [](char, WidgetCell) {}, [&](int x, int y) {
+        // Small tag of the three-row layout: inside the shift margin and clear of every text pixel.
+        assert(x >= 4 && x < 156 && y >= 4 && y < 119);
+        assert(!prior.count(160 * y + x) && !prior.count(160 * (y - 1) + x));
+        ++tag_pixels;
+      }, mqtt == 1);
+      assert((seen.find("CAMS/Open-Meteo") != std::string::npos) == (mqtt == 1 && layout != 3));
+      assert((tag_pixels > 0) == (mqtt == 1 && layout == 3));
     }
   }
 }

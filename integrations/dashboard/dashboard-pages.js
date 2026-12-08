@@ -699,7 +699,8 @@
       canvas.width = 160;
       canvas.height = 128;
       canvas.setAttribute("aria-label", "Custom page layout preview");
-      root.Cgdn1Views?.addCredit(add("div","",inputs), true);
+      const credit = add("div","",inputs);
+      root.Cgdn1Views?.addCredit(credit, true);
       const zoom = select("Preview scale", ["1×","2×","3×"]);
       const dim = toggle("Dim preview");
       const dataMode = select("Preview readings", ["Current", "Sample", "Unavailable"]);
@@ -714,6 +715,8 @@
         canvas.style.width = (160 * (Number(zoom.value) + 1)) + "px";
         canvas.style.maxWidth = "100%";
         canvas.style.imageRendering = "pixelated";
+        // Credit only a draft that shows outdoor widgets (p: temperature, q: AQI).
+        credit.hidden = !/[pq]/.test(fields().widgets);
         root.Cgdn1OledPreview?.renderWidgets(canvas, fields(), widgetLabels, dim.checked,
           ctx.widgetPreviewContext(page), Number(dataMode.value), bounds.checked);
       };

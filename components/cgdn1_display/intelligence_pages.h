@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include "provider_tag.h"
 #include "infra_pages.h"
 #if __has_include("esphome/components/cgdn1_advisor/advisor.h")
 #include "esphome/components/cgdn1_advisor/advisor.h"
@@ -170,6 +171,9 @@ inline void draw_ventilation_page(const VentilationView &v, MeasureInfo &&m_info
                                   Print &&print, Plot &&plot) {
   using namespace cgdn1_advisor;
   draw_intel_header("VENTILATION", "", m_info, print);
+  // The line under the value names CAMS; Open-Meteo, which delivers it, goes above the header.
+  if (v.outdoor_mqtt && v.outdoor_fresh && std::isfinite(v.outdoor_pm25))
+    draw_provider_tag(6, 4, TAG_OPEN_METEO, plot);
 
   const UiIcon &icon = (v.state == VentState::FAVORABLE || v.state == VentState::OPPORTUNITY)
                            ? UI_ICON_WIND

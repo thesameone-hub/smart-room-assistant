@@ -2242,6 +2242,13 @@ script:
             m.led = policy.led;
             m.title = rec.headline;
             m.text = rec.detail;
+            #ifdef USE_MQTT
+            if (esphome::cgdn1_display::advice_uses_outdoor(rec.code, rec.outdoor_air)) {
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts)
+                m.source = esphome::cgdn1_display::TAG_CAMS_OPEN_METEO;
+            }
+            #endif
             const int ttl = (int) lroundf(id(notify_default_ttl).state);
             m.timeout_s = ttl > 0 ? ttl : 20;
             m.wake = policy.wake && id(notify_wake).state;
@@ -2288,6 +2295,13 @@ script:
             m.urgent = false;
             m.title = rec.ventilation.headline;
             m.text = rec.ventilation.guidance;
+            #ifdef USE_MQTT
+            if (rec.ventilation.state != cgdn1_advisor::VentState::UNAVAILABLE) {
+              const auto clk = id(wall_clock).now();
+              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts)
+                m.source = esphome::cgdn1_display::TAG_CAMS_OPEN_METEO;
+            }
+            #endif
             m.timeout_s = std::max(10, std::min(60, (int) lroundf(id(notify_default_ttl).state)));
             m.wake = false;
             if (id(notify_q).push(std::move(m))) {
@@ -3710,7 +3724,7 @@ display:
               draw_sparkline((co2_line ? id(co2_spark) : id(pm25_spark)).values(), px + box.x, box.y,
                              box.width, box.height, co2_line ? 100 : 10,
                              [&](int x, int y) { plot_gray(x, y, lum.primary); });
-            });
+            }, [&](int x, int y) { plot_gray(px + x, y, lum.secondary); });
             continue;
           }
           if (k == PRODUCTIVITY_PAGE) {
@@ -3940,7 +3954,7 @@ display:
                 if (id(outdoor_updated_ms) && now - id(outdoor_updated_ms) < 7200000u) sd.outdoor_val = id(outdoor_pm25_val);
                 #ifdef USE_MQTT
                 const auto clk = id(wall_clock).now();
-                if (clk.is_valid()) { const auto a = cgdn1_mqtt::context().air(clk.timestamp); if (a.ts) sd.outdoor_val = a.pm25; }
+                if (clk.is_valid()) { const auto a = cgdn1_mqtt::context().air(clk.timestamp); if (a.ts) { sd.outdoor_val = a.pm25; sd.outdoor_mqtt = true; } }
                 #endif
               }
               std::array<uint16_t, HistorySpark::SLOTS> spark_vals{};
@@ -4155,17 +4169,26 @@ display:
             print_font(px + W / 2, 84, TextAlign::TOP_CENTER, id(f_info), bm_info,
                        fit_text_width(sec_txt, W - 2 * (SAFE_MARGIN + 2), m_info).c_str(), false, lum.label);
 
-            // Contextual touch hint (y=104): ONLY shown when an actionable advisory can be snoozed
-            if (rec.severity >= Severity::NOTICE) {
-              print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info,
-                         assistant_hint(rec.snoozed, id(smart_navigation).position_of(SmartNavigation::Tap::Snooze)), false, lum.label);
-            } else if (rec.code == AdviceCode::VENT_OPPORTUNITY) {
-              #ifdef USE_MQTT
+            // Contextual touch hint (y=104): ONLY shown when an actionable advisory can be snoozed.
+            // Advice built on publisher air data is credited there, or by a small tag under the
+            // header while the hint needs the line.
+            const char *hint = rec.severity >= Severity::NOTICE
+                ? assistant_hint(rec.snoozed, id(smart_navigation).position_of(SmartNavigation::Tap::Snooze))
+                : "";
+            bool outdoor_credit = false;
+            #ifdef USE_MQTT
+            if (advice_uses_outdoor(rec.code, rec.outdoor_air)) {
               const auto clk = id(wall_clock).now();
-              if (clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts) {
-                print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, "CAMS/Open-Meteo", false, lum.label);
-              }
-              #endif
+              outdoor_credit = clk.is_valid() && cgdn1_mqtt::context().air(clk.timestamp).ts;
+            }
+            #endif
+            if (*hint) {
+              print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, hint, false, lum.label);
+              if (outdoor_credit)
+                draw_provider_tag(W - SAFE_MARGIN - 2 - provider_tag_width(TAG_CAMS_OPEN_METEO), 27,
+                                  TAG_CAMS_OPEN_METEO, [&](int x, int y) { plot_gray(px + x, y, lum.label); });
+            } else if (outdoor_credit) {
+              print_font(px + W / 2, 104, TextAlign::TOP_CENTER, id(f_info), bm_info, "CAMS/Open-Meteo", false, lum.label);
             }
             continue;
           }

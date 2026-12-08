@@ -209,6 +209,20 @@
     }
   }
 
+  // Same 5x7 capitals as components/cgdn1_display/provider_tag.h.
+  const TAG_GLYPHS = {
+    O: [14,17,17,17,17,17,14], P: [30,17,17,30,16,16,16], E: [31,16,16,30,16,16,31], N: [17,25,25,21,19,19,17],
+    M: [17,27,21,21,17,17,17], T: [31,4,4,4,4,4,4], C: [14,17,16,16,16,17,14], A: [14,17,17,31,17,17,17],
+    S: [15,16,16,14,1,1,30], "-": [0,0,0,14,0,0,0], "/": [1,1,2,4,8,16,16],
+  };
+  const tagWidth = text => text.length * 6 - 1;
+  function drawProviderTag(ctx, text, x, y, color) {
+    ctx.fillStyle = color || DIM;
+    [...text].forEach((ch, i) => TAG_GLYPHS[ch]?.forEach((bits, row) => {
+      for (let col = 0; col < 5; col++) if (bits & (16 >> col)) ctx.fillRect(x + i * 6 + col, y + row, 1, 1);
+    }));
+  }
+
   function drawBar(ctx, x, y, w, h, pct) {
     ctx.strokeStyle = FG;
     ctx.lineWidth = 1;
@@ -423,6 +437,7 @@
       });
     }
 
+    const weatherCredit = showOutTemp || showWeatherIcon;
     let footer = "";
     const co2 = indoor?.co2;
     const inPm = indoor?.pm25;
@@ -431,6 +446,10 @@
     const hasInPm = inRange(inPm, 0, 1000);
     const hasOutPm = inRange(outPm, 0, 1000);
     const choice = state.clockSummary?.footer || 0;
+    const airCredit = !choice && ((c.row === 0 && hasOutPm) || (c.row === 2 && inRange(aqi?.us_aqi, 0, 500)));
+    // As on the device: an empty bottom row holds the credit, otherwise a tag sits top-left.
+    if (!(c.row === 3 && !choice) && weatherCredit) drawProviderTag(ctx, "OPEN-METEO", 4, 4);
+    else if (!weatherCredit && airCredit) drawProviderTag(ctx, "CAMS/OPEN-METEO", 4, 4);
     if (choice >= 1 && choice <= 3) {
       const name = ["PM1.0", "PM2.5", "PM10"][choice - 1];
       const value = indoor?.[["pm1", "pm25", "pm10"][choice - 1]];
@@ -492,9 +511,11 @@
     drawText(ctx, metric, mx, 62, "left", 13, 600, FG);
     drawIcon(ctx, sev === "OK" ? ICONS.trendFlat : ICONS.trendUp, mx + mw + 3, 63, FG);
     drawText(ctx, detail, W / 2, 85, "center", 11, 400, DIM, W - 12);
+    const outdoorAdvice = state.aqi && (rec?.code === "VENT_OPPORTUNITY" || /window|ventilat/i.test(rec?.action || ""));
     if (["MOD", "HIGH", "ALERT"].includes(sev)) {
       drawText(ctx, rec?.snoozed ? "Snoozed" : "Tap right: snooze", W / 2, 106, "center", 11, 500, DIM);
-    } else if (sev === "OK" && state.aqi && (rec?.code === "VENT_OPPORTUNITY" || /window|ventilat/i.test(rec?.action || ""))) {
+      if (outdoorAdvice) drawProviderTag(ctx, "CAMS/OPEN-METEO", W - 4 - tagWidth("CAMS/OPEN-METEO"), 27);
+    } else if (outdoorAdvice) {
       drawText(ctx, "CAMS/Open-Meteo", W / 2, 104, "center", 11, 500, DIM);
     }
     return Boolean(indoor || rec);
@@ -773,6 +794,7 @@
       headline: "Air briefly, purify",
     };
     drawHeader(ctx, "VENTILATION", "");
+    if (state.aqi?.pm25 != null) drawProviderTag(ctx, "OPEN-METEO", 6, 4);
     drawIcon(ctx, v.conflict ? ICONS.windowShut : (v.favorable ? ICONS.wind : ICONS.purifier), 4, 34, FG);
     drawText(ctx, v.headline || "Ventilation outlook", 24, 34, "left", 12, 700, FG, 132);
     const inPm = state.indoor?.pm25 ?? intel?.trends?.pm25?.current ?? 16;
@@ -937,9 +959,13 @@
       "OK","Air room later","USB","88%","Focus Running 540 s","34 s","Take a break","22.1 C","48",
       "2 active","64%","42%","Completed","Up","3/3 online","CGDN1","max 1180","max 31","720 (600-1180)","14 (6-31)"];
     const sampleLine = [4,4,5,5,6,8,9,11,12,11,9,7,null,null,5,5,6,6,7,8,8,7,6,6];
+    // Three rows move up 3 px when they need the provider tag underneath.
+    const lift = page.layout === 3 && mode !== 2 && Array.from(page.widgets).some(source =>
+      (source === "p" || source === "q") && (mode === 1 ||
+        String(values[source.charCodeAt(0)-97] ?? "Unavailable") !== "Unavailable")) ? 3 : 0;
     let hasP = false, hasQ = false;
     for (const [i,source] of Array.from(page.widgets).entries()) {
-      const cells = [[8,24,144,90],[8,24+46*i,144,44],[8+74*i,24,70,90],[8,24+31*i,144,29],
+      const cells = [[8,24,144,90],[8,24+46*i,144,44],[8+74*i,24,70,90],[8,24+31*i-lift,144,29],
         [8+74*(i%2),24+46*Math.floor(i/2),70,44],i ? [8+74*(i-1),75,70,39] : [8,24,144,49]];
       const [left,top,w,h] = cells[page.layout];
       const x = left + w/2, y = top + Math.floor((h-28)/2), index = source >= "a" ? source.charCodeAt(0)-97 : 26+Number(source);
@@ -965,7 +991,10 @@
       }
       drawText(ctx,textVal,x,y+14,"center",11,500,fg,w);
     }
-    if (page.layout !== 3 && (hasP || hasQ)) {
+    if (page.layout === 3 && (hasP || hasQ)) {
+      const tag = hasQ ? "CAMS/OPEN-METEO" : "OPEN-METEO";
+      drawProviderTag(ctx, tag, 80 - Math.floor(tagWidth(tag) / 2), 112, secondary);
+    } else if (hasP || hasQ) {
       drawText(ctx, hasQ ? "CAMS/Open-Meteo" : "Open-Meteo", W / 2, 108, "center", 11, 500, secondary);
     }
     if (bounds) {

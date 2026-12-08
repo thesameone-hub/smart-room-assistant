@@ -2,7 +2,7 @@
 
 Device photographs and dashboard screenshots are separated below and clearly distinguish **private-build hardware photos and sanitized real browser captures** from **synthetic-data captures**.
 
-Photos and captures predate the provider credit lines now shown on several OLED screens and under outdoor data in the dashboard ([Credits](CREDITS.md)).
+Weather data by [Open-Meteo.com](https://open-meteo.com/); air quality from CAMS via Open-Meteo, CC BY 4.0 ([Credits](CREDITS.md)). The device photographs and sanitized live captures predate the credit lines now shown on the OLED and in the dashboard. The synthetic captures and OLED renders include them.
 
 ## Device photographs (maintainer's private `CGDN1` build)
 
@@ -31,6 +31,12 @@ Captured from the live `1.0.0-rc3` browser dashboard showing **real room reading
 - **Settings:** ![Real dashboard Settings capture](screenshots/dashboard/settings.png)
 
 *Excluded real captures:* The live `System health` and `Screens` captures are omitted because they displayed personal network topology and storage details, and the live `History` capture because it showed several days of room activity. Those views are covered instead by the synthetic capture tool below.
+
+## Computer-generated OLED renders
+
+![Computer-generated renders of the OLED provider credits](screenshots/oled-renders/provider-credits.png)
+
+Produced by the host render tests from sample values. They show layout only and are not hardware verification.
 
 ## Synthetic demonstration captures
 

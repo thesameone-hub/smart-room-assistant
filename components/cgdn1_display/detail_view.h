@@ -230,7 +230,10 @@ inline void draw_sensor_detail(const SensorDetailData &d, float remaining, Measu
     else std::snprintf(r2, sizeof(r2), "%u (%u-%u)", unsigned(d.spark_sum.mean),
                        unsigned(d.spark_sum.low), unsigned(d.spark_sum.high));
     detail_internal::draw_kv_row(63, "6h avg", r2, false, measure, print);
-    draw_sparkline(*d.spark, 6, 82, 148, 24, d.page == CO2_PAGE ? 100 : 10, plot);
+    // The outdoor PM2.5 in the first row came from the publisher: shorten the line and credit it.
+    const bool credit = d.page == PM25_PAGE && d.outdoor_mqtt && std::isfinite(d.outdoor_val);
+    draw_sparkline(*d.spark, 6, 82, 148, credit ? 18 : 24, d.page == CO2_PAGE ? 100 : 10, plot);
+    if (credit) print(80, 103, 2, 2, "CAMS/Open-Meteo");
     detail_internal::draw_progress_bar(remaining, fill_rect);
     return;
   }

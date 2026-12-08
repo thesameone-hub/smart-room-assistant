@@ -4,6 +4,7 @@
 #include "ui_icons.h"
 #include "page_manager.h"
 #include "productivity.h"
+#include "provider_tag.h"
 
 namespace esphome::cgdn1_display {
 
@@ -148,9 +149,23 @@ void draw_clock(const PageSettings &prefs, const ClockReadings &r, Measure measu
   const bool has_mid = temp || humidity || battery;
   const bool minimal_center = clock_minimal_centered(prefs, r);
   const int time_y = minimal_center ? 44 : 36;
+  // Credit only values that came from the MQTT publisher and are on screen this frame.
+  const bool weather_credit = r.synced && r.weather_mqtt && r.outdoor >= -40.0f && r.outdoor <= 60.0f &&
+      ((prefs.clock_fields & SHOW_OUTDOOR_TEMP) ||
+       ((prefs.clock_fields & SHOW_WEATHER_ICON) && r.wmo >= 0 && r.wmo <= 99));
+  const bool air_credit = r.air_mqtt && r.summary_footer == nullptr &&
+      ((prefs.bottom_row == PARTICLE_ROW && valid_clock_pm25(r.outdoor_pm)) ||
+       (prefs.bottom_row == AQI_ROW && r.aqi >= 0));
+  // An empty bottom row holds a normal-size credit; otherwise a small tag sits in the top-left corner.
+  const bool footer_credit = weather_credit && prefs.bottom_row == NO_ROW && r.summary_footer == nullptr;
+  const char *tag = footer_credit ? nullptr : weather_credit ? TAG_OPEN_METEO
+      : air_credit ? TAG_CAMS_OPEN_METEO : nullptr;
+  if (tag) draw_provider_tag(4, 4, tag, plot);
   if (r.ambient_severity && !minimal_center) {
     const int radius = r.ambient_severity >= 4 ? 12 : r.ambient_severity >= 2 ? 9 : 6;
-    for (int y = 5; y < 8; ++y)
+    // The long tag reaches the centre, so the severity bar moves below it.
+    const int bar_y = tag == TAG_CAMS_OPEN_METEO ? 12 : 5;
+    for (int y = bar_y; y < bar_y + 3; ++y)
       for (int x = width / 2 - radius; x < width / 2 + radius; ++x) plot(x, y);
   }
 
@@ -243,10 +258,7 @@ void draw_clock(const PageSettings &prefs, const ClockReadings &r, Measure measu
     std::snprintf(footer, sizeof(footer), "CO2 %.0f ppm", r.co2);
   else if (prefs.bottom_row == AQI_ROW && r.aqi >= 0)
     std::snprintf(footer, sizeof(footer), "US AQI %s %d", r.air_mqtt ? "CAMS" : "model", r.aqi);
-  else if (prefs.bottom_row == NO_ROW && r.synced && r.weather_mqtt &&
-           r.outdoor >= -40.0f && r.outdoor <= 60.0f &&
-           ((prefs.clock_fields & SHOW_OUTDOOR_TEMP) ||
-            ((prefs.clock_fields & SHOW_WEATHER_ICON) && r.wmo >= 0 && r.wmo <= 99))) {
+  else if (footer_credit) {
     small(width / 2, 105, true, "Open-Meteo");
     return;
   }
